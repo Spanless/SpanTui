@@ -59,8 +59,8 @@ QString linkInLine(const Line &line, int column)
 {
     if (column < 0 || column >= line.cells.size()) return {};
     int owner = column;
-    while (owner > 0 && line.cells.at(owner).continuation) --owner;
-    const QString explicitLink = line.cells.at(owner).style.hyperlink;
+    while (owner > 0 && line.cells.at(owner).continuation()) --owner;
+    const QString explicitLink = line.cellHyperlink(owner);
     if (!explicitLink.isEmpty()) return explicitLink;
 
     QString text;
@@ -68,13 +68,17 @@ QString linkInLine(const Line &line, int column)
     QVector<int> ends(line.cells.size());
     for (int index = 0; index < line.cells.size(); ++index) {
         const Cell &cell = line.cells.at(index);
-        if (cell.continuation) {
+        if (cell.continuation()) {
             starts[index] = index > 0 ? starts.at(index - 1) : int(text.size());
             ends[index] = index > 0 ? ends.at(index - 1) : int(text.size());
             continue;
         }
         starts[index] = int(text.size());
-        text += cell.text.isEmpty() ? QStringLiteral(" ") : cell.text;
+        if (cell.isEmptyText()) {
+            text.append(QLatin1Char(' '));
+        } else {
+            line.appendCellText(index, text);
+        }
         ends[index] = int(text.size());
     }
     static const QRegularExpression urlPattern(QStringLiteral(R"(\bhttps?://[^\s<>\"']+)"),
@@ -644,15 +648,17 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const
         if (cursor && cursor->row >= 0 && cursorLine < frame().lines.size()) {
             const Line &line = frame().lines.at(cursorLine);
             int column = 0;
-            for (const Cell &cell : line.cells) {
-                if (cell.width <= 0) {
+            for (int i = 0; i < line.cells.size(); ++i) {
+                const Cell &cell = line.cells.at(i);
+                if (cell.width() <= 0) {
                     continue;
                 }
+                const qsizetype before = lineText.size();
+                line.appendCellText(i, lineText);
                 if (column < cursor->column) {
-                    cursorInLine += cell.text.size();
+                    cursorInLine += int(lineText.size() - before);
                 }
-                lineText += cell.text;
-                column += std::max(1, cell.width);
+                column += std::max(1, cell.width());
             }
             cursorInLine = std::clamp(cursorInLine, 0, int(lineText.size()));
         }

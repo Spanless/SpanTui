@@ -24,9 +24,14 @@ constexpr Qt::KeyboardModifiers None = Qt::NoModifier;
 QString lineText(const Line &line)
 {
     QString text;
-    for (const Cell &cell : line.cells) {
-        if (cell.continuation) continue;
-        text.append(cell.text.isEmpty() ? QStringLiteral(" ") : cell.text);
+    for (int col = 0; col < line.cells.size(); ++col) {
+        const Cell &cell = line.cells.at(col);
+        if (cell.continuation()) continue;
+        if (cell.isEmptyText()) {
+            text.append(QLatin1Char(' '));
+        } else {
+            line.appendCellText(col, text);
+        }
     }
     while (text.endsWith(QLatin1Char(' '))) text.chop(1);
     return text;
@@ -139,6 +144,7 @@ private slots:
     void childColorsOverrideTheTheme();
     void carriesTextAttributes();
     void marksSoftWrapsAndHyperlinks();
+    void preservesMultiCodepointGraphemesAndDeduplicatedHyperlinks();
     void scrollsTheViewportThroughHistory();
     void reflowsHistoryWhenColumnsChange();
     void clearDisplayDropsHistory();
@@ -172,11 +178,11 @@ void GhosttyEngineTest::readsTextAndWideCells()
     QCOMPARE(frame.rows, 4);
     const Line &line = frame.lines.at(frame.viewportRow);
     QCOMPARE(line.cells.size(), 20);
-    QCOMPARE(line.cells.at(0).text, QStringLiteral("a"));
-    QCOMPARE(line.cells.at(1).text, QString(QChar(0x4e2d)));
-    QCOMPARE(line.cells.at(1).width, 2);
-    QVERIFY(line.cells.at(2).continuation);
-    QCOMPARE(line.cells.at(3).text, QStringLiteral("b"));
+    QCOMPARE(line.cellText(0), QStringLiteral("a"));
+    QCOMPARE(line.cellText(1), QString(QChar(0x4e2d)));
+    QCOMPARE(line.cells.at(1).width(), 2);
+    QVERIFY(line.cells.at(2).continuation());
+    QCOMPARE(line.cellText(3), QStringLiteral("b"));
     QVERIFY(!line.id.isNull());
     QVERIFY(line.revision > 0);
     QCOMPARE(frame.cursor.row, 0);
@@ -193,17 +199,17 @@ void GhosttyEngineTest::keepsThemeColorsSemantic()
     const Line &line = frame.lines.at(0);
 
     // Theme slots stay palette indices, so a theme switch recolours them.
-    QCOMPARE(line.cells.at(0).style.foregroundPaletteIndex, 1);
-    QVERIFY(!line.cells.at(0).style.defaultForeground);
+    QCOMPARE(line.cells.at(0).style.foregroundPaletteIndex(), 1);
+    QVERIFY(!line.cells.at(0).style.defaultForeground());
     // The 256-colour cube and true colour are plain colours.
-    QCOMPARE(line.cells.at(1).style.foregroundPaletteIndex, -1);
-    QVERIFY(line.cells.at(1).style.foreground.isValid());
-    QCOMPARE(line.cells.at(2).style.foreground, QColor(1, 2, 3));
-    QCOMPARE(line.cells.at(2).style.foregroundPaletteIndex, -1);
+    QCOMPARE(line.cells.at(1).style.foregroundPaletteIndex(), -1);
+    QVERIFY(line.cells.at(1).style.foreground.toQColor().isValid());
+    QCOMPARE(line.cells.at(2).style.foreground.toQColor(), QColor(1, 2, 3));
+    QCOMPARE(line.cells.at(2).style.foregroundPaletteIndex(), -1);
     // Default colours stay default.
-    QVERIFY(line.cells.at(3).style.defaultForeground);
-    QVERIFY(line.cells.at(3).style.defaultBackground);
-    QCOMPARE(line.cells.at(4).style.backgroundPaletteIndex, 4);
+    QVERIFY(line.cells.at(3).style.defaultForeground());
+    QVERIFY(line.cells.at(3).style.defaultBackground());
+    QCOMPARE(line.cells.at(4).style.backgroundPaletteIndex(), 4);
 }
 
 void GhosttyEngineTest::childColorsOverrideTheTheme()
@@ -214,10 +220,10 @@ void GhosttyEngineTest::childColorsOverrideTheTheme()
     terminal.feed("\x1b]4;1;rgb:12/34/56\x07\x1b]10;rgb:ff/80/00\x07\x1b[31mr\x1b[0md");
     const Frame frame = terminal.engine.frame();
     const Line &line = frame.lines.at(0);
-    QCOMPARE(line.cells.at(0).style.foregroundPaletteIndex, -1);
-    QCOMPARE(line.cells.at(0).style.foreground, QColor(0x12, 0x34, 0x56));
-    QVERIFY(!line.cells.at(1).style.defaultForeground);
-    QCOMPARE(line.cells.at(1).style.foreground, QColor(0xff, 0x80, 0x00));
+    QCOMPARE(line.cells.at(0).style.foregroundPaletteIndex(), -1);
+    QCOMPARE(line.cells.at(0).style.foreground.toQColor(), QColor(0x12, 0x34, 0x56));
+    QVERIFY(!line.cells.at(1).style.defaultForeground());
+    QCOMPARE(line.cells.at(1).style.foreground.toQColor(), QColor(0xff, 0x80, 0x00));
 
     // Queries answer with the colours in force.
     const QByteArray reply = terminal.feed("\x1b]10;?\x07\x1b]11;?\x07");
@@ -233,19 +239,20 @@ void GhosttyEngineTest::carriesTextAttributes()
                   "\x1b[7mi\x1b[0m\x1b[8mj\x1b[0m");
     const Frame frame = terminal.engine.frame();
     const Line &line = frame.lines.at(0);
-    QVERIFY(line.cells.at(0).style.bold);
-    QVERIFY(line.cells.at(1).style.faint);
-    QVERIFY(line.cells.at(2).style.italic);
-    QCOMPARE(line.cells.at(3).style.underline, UnderlineStyle::Curly);
-    QCOMPARE(line.cells.at(4).style.underline, UnderlineStyle::Single);
-    QCOMPARE(line.cells.at(4).style.underlineColor, QColor(255, 0, 0));
-    QVERIFY(line.cells.at(5).style.overline);
-    QVERIFY(line.cells.at(6).style.strike);
-    QVERIFY(line.cells.at(7).style.blink);
+    QVERIFY(line.cells.at(0).style.bold());
+    QVERIFY(line.cells.at(1).style.faint());
+    QVERIFY(line.cells.at(2).style.italic());
+    QCOMPARE(line.cells.at(3).style.underline(), UnderlineStyle::Curly);
+    QCOMPARE(line.cells.at(4).style.underline(), UnderlineStyle::Single);
+    QCOMPARE(line.cells.at(4).style.underlineColor.toQColor(), QColor(255, 0, 0));
+    QVERIFY(line.cells.at(5).style.overline());
+    QVERIFY(line.cells.at(6).style.strike());
+    QVERIFY(line.cells.at(7).style.blink());
+    QVERIFY(line.hasBlink);
     // Reverse and conceal stay attributes until paint.
-    QVERIFY(line.cells.at(8).style.reverse);
-    QVERIFY(line.cells.at(8).style.defaultForeground);
-    QVERIFY(line.cells.at(9).style.conceal);
+    QVERIFY(line.cells.at(8).style.reverse());
+    QVERIFY(line.cells.at(8).style.defaultForeground());
+    QVERIFY(line.cells.at(9).style.conceal());
 }
 
 void GhosttyEngineTest::marksSoftWrapsAndHyperlinks()
@@ -257,9 +264,53 @@ void GhosttyEngineTest::marksSoftWrapsAndHyperlinks()
     QVERIFY(!frame.lines.at(1).softWrapped);
     QCOMPARE(lineText(frame.lines.at(1)), QStringLiteral("KL"));
     const Line &links = frame.lines.at(2);
-    QCOMPARE(links.cells.at(0).style.hyperlink, QStringLiteral("https://example.com"));
-    QCOMPARE(links.cells.at(3).style.hyperlink, QStringLiteral("https://example.com"));
-    QVERIFY(links.cells.at(5).style.hyperlink.isEmpty());
+    QCOMPARE(links.cellHyperlink(0), QStringLiteral("https://example.com"));
+    QCOMPARE(links.cellHyperlink(3), QStringLiteral("https://example.com"));
+    QVERIFY(links.cellHyperlink(5).isEmpty());
+}
+
+void GhosttyEngineTest::preservesMultiCodepointGraphemesAndDeduplicatedHyperlinks()
+{
+    Terminal terminal(30, 4);
+    const QByteArray acuteE = QByteArrayLiteral("e\xcc\x81");
+    const QByteArray familyEmoji =
+        QByteArrayLiteral("\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7");
+    terminal.feed("\x1b[?2027h" + acuteE + familyEmoji + "x" + "\x1b]8;;https://one.example\x1b\\AB\x1b]8;;\x1b\\" + " "
+                  + "\x1b]8;;https://two.example\x1b\\CD\x1b]8;;\x1b\\"
+                  + "\x1b]8;;https://one.example\x1b\\E\x1b]8;;\x1b\\");
+    const Frame frame = terminal.engine.frame();
+    const Line &line = frame.lines.at(frame.viewportRow);
+
+    QVERIFY(line.cells.at(0).isGraphemeCluster());
+    QCOMPARE(line.cells.at(0).width(), 1);
+    QCOMPARE(line.cellText(0), QString::fromUtf8(acuteE));
+
+    QVERIFY(line.cells.at(1).isGraphemeCluster());
+    QCOMPARE(line.cells.at(1).width(), 2);
+    QCOMPARE(line.cellText(1), QString::fromUtf8(familyEmoji));
+    QVERIFY(line.cells.at(2).continuation());
+
+    QVERIFY(line.cells.at(3).isSingleCodepoint());
+    QVERIFY(!line.cells.at(3).isGraphemeCluster());
+    QCOMPARE(quint32(line.cells.at(3).codepoint()), quint32('x'));
+    QCOMPARE(line.cellText(3), QStringLiteral("x"));
+    QCOMPARE(line.graphemes.size(), 2);
+
+    QCOMPARE(line.cellHyperlink(4), QStringLiteral("https://one.example"));
+    QCOMPARE(line.cellHyperlink(5), QStringLiteral("https://one.example"));
+    QVERIFY(line.cells.at(4).style.hyperlinkIndex > 0);
+    QCOMPARE(line.cells.at(4).style.hyperlinkIndex, line.cells.at(5).style.hyperlinkIndex);
+    QCOMPARE(line.cells.at(6).style.hyperlinkIndex, quint16(0));
+    QVERIFY(line.cellHyperlink(6).isEmpty());
+    QCOMPARE(line.cellHyperlink(7), QStringLiteral("https://two.example"));
+    QCOMPARE(line.cellHyperlink(8), QStringLiteral("https://two.example"));
+    QCOMPARE(line.cells.at(7).style.hyperlinkIndex, line.cells.at(8).style.hyperlinkIndex);
+    QVERIFY(line.cells.at(7).style.hyperlinkIndex != line.cells.at(4).style.hyperlinkIndex);
+    QCOMPARE(line.cellHyperlink(9), QStringLiteral("https://one.example"));
+    QCOMPARE(line.cells.at(9).style.hyperlinkIndex, line.cells.at(4).style.hyperlinkIndex);
+    QCOMPARE(line.hyperlinks.size(), 2);
+
+    QCOMPARE(lineText(line), QString::fromUtf8(acuteE + familyEmoji) + QStringLiteral("xAB CDE"));
 }
 
 void GhosttyEngineTest::scrollsTheViewportThroughHistory()

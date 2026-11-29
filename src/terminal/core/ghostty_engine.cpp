@@ -1126,57 +1126,57 @@ TerminalSearchStatus GhosttyEngine::searchStatus() const
 }
 
 bool GhosttyEngine::resolveColor(const GhosttyStyleColor &color, const GhosttyRenderStateColors &colors,
-                                 QColor *resolved, int *paletteIndex) const
+                                 PackedColor *resolved) const
 {
-    *paletteIndex = -1;
     switch (color.tag) {
     case GHOSTTY_STYLE_COLOR_PALETTE: {
         const int index = color.value.palette;
         const GhosttyColorRgb rgb = colors.palette[index];
-        *resolved = toColor(rgb);
         // A theme slot the child did not redefine (OSC 4) stays semantic, so
         // a theme switch recolours it.
         if (index < 16) {
             const GhosttyColorRgb base = basePaletteColor(index);
-            if (rgb.r == base.r && rgb.g == base.g && rgb.b == base.b) *paletteIndex = index;
+            if (rgb.r == base.r && rgb.g == base.g && rgb.b == base.b) {
+                *resolved = PackedColor::palette(index, rgb.r, rgb.g, rgb.b);
+                return true;
+            }
         }
+        *resolved = PackedColor::rgb(rgb.r, rgb.g, rgb.b);
         return true;
     }
-    case GHOSTTY_STYLE_COLOR_RGB: *resolved = toColor(color.value.rgb); return true;
-    default: return false;
+    case GHOSTTY_STYLE_COLOR_RGB:
+        *resolved = PackedColor::rgb(color.value.rgb.r, color.value.rgb.g, color.value.rgb.b);
+        return true;
+    default: *resolved = PackedColor::defaultColor(); return false;
     }
 }
 
 void GhosttyEngine::convertStyle(const GhosttyStyle &style, const GhosttyRenderStateColors &colors,
                                  CellStyle *cellStyle) const
 {
-    if (resolveColor(style.fg_color, colors, &cellStyle->foreground, &cellStyle->foregroundPaletteIndex)) {
-        cellStyle->defaultForeground = false;
-    } else if (m_defaultForeground.isValid() && !sameColor(colors.foreground, m_defaultForeground)) {
+    if (!resolveColor(style.fg_color, colors, &cellStyle->foreground) && m_defaultForeground.isValid()
+        && !sameColor(colors.foreground, m_defaultForeground)) {
         // OSC 10 replaced the default: the child's colour, not the theme's.
-        cellStyle->foreground = toColor(colors.foreground);
-        cellStyle->defaultForeground = false;
+        cellStyle->foreground = PackedColor::rgb(colors.foreground.r, colors.foreground.g, colors.foreground.b);
     }
-    if (resolveColor(style.bg_color, colors, &cellStyle->background, &cellStyle->backgroundPaletteIndex)) {
-        cellStyle->defaultBackground = false;
-    } else if (m_defaultBackground.isValid() && !sameColor(colors.background, m_defaultBackground)) {
-        cellStyle->background = toColor(colors.background);
-        cellStyle->defaultBackground = false;
+    if (!resolveColor(style.bg_color, colors, &cellStyle->background) && m_defaultBackground.isValid()
+        && !sameColor(colors.background, m_defaultBackground)) {
+        cellStyle->background = PackedColor::rgb(colors.background.r, colors.background.g, colors.background.b);
     }
-    resolveColor(style.underline_color, colors, &cellStyle->underlineColor, &cellStyle->underlineColorPaletteIndex);
-    if (cellStyle->underlineColorPaletteIndex >= 0) cellStyle->underlineColor = QColor();
-    cellStyle->bold = style.bold;
-    cellStyle->faint = style.faint;
-    cellStyle->italic = style.italic;
-    cellStyle->underline = underlineStyle(style.underline);
-    cellStyle->overline = style.overline;
-    cellStyle->strike = style.strikethrough;
-    cellStyle->blink = style.blink;
-    cellStyle->reverse = style.inverse;
-    cellStyle->conceal = style.invisible;
+    resolveColor(style.underline_color, colors, &cellStyle->underlineColor);
+    cellStyle->setBold(style.bold);
+    cellStyle->setFaint(style.faint);
+    cellStyle->setItalic(style.italic);
+    cellStyle->setUnderline(underlineStyle(style.underline));
+    cellStyle->setOverline(style.overline);
+    cellStyle->setStrike(style.strikethrough);
+    cellStyle->setBlink(style.blink);
+    cellStyle->setReverse(style.inverse);
+    cellStyle->setConceal(style.invisible);
 }
 
-void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Cell *cell) const
+void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Line *line,
+                             Cell *cell) const
 {
     GhosttyCell raw = 0;
     ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
@@ -1192,20 +1192,24 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
 
     *cell = Cell{};
     if (wide == GHOSTTY_CELL_WIDE_WIDE) {
-        cell->width = 2;
+        cell->setWidth(2);
     } else if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) {
-        cell->width = 0;
-        cell->continuation = true;
+        cell->setWidth(0);
+        cell->setContinuation(true);
     }
     if (hasText) {
         uint32_t length = 0;
         ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &length);
-        if (length > 0) {
-            QVarLengthArray<uint32_t, 4> codepoints(qsizetype(length), 0u);
+        if (length == 1) {
+            uint32_t cp = 0;
+            ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &cp);
+            cell->setCodepoint(char32_t(cp));
+        } else if (length > 1) {
+            QVarLengthArray<uint32_t, 8> codepoints(qsizetype(length), 0u);
             ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
                                                codepoints.data());
-            cell->text =
-                QString::fromUcs4(reinterpret_cast<const char32_t *>(codepoints.constData()), qsizetype(length));
+            cell->setGraphemeIndex(line->internGrapheme(
+                QString::fromUcs4(reinterpret_cast<const char32_t *>(codepoints.constData()), qsizetype(length))));
         }
     }
     if (hasStyling) {
@@ -1215,7 +1219,12 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
             convertStyle(style, colors, &cell->style);
         }
     } else {
-        convertStyle(GHOSTTY_INIT_SIZED(GhosttyStyle), colors, &cell->style);
+        if (m_defaultForeground.isValid() && !sameColor(colors.foreground, m_defaultForeground)) {
+            cell->style.foreground = PackedColor::rgb(colors.foreground.r, colors.foreground.g, colors.foreground.b);
+        }
+        if (m_defaultBackground.isValid() && !sameColor(colors.background, m_defaultBackground)) {
+            cell->style.background = PackedColor::rgb(colors.background.r, colors.background.g, colors.background.b);
+        }
     }
     // Background-only cells (erased with a coloured background) keep the
     // colour in the cell, not in a style.
@@ -1228,8 +1237,7 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
             background.tag = GHOSTTY_STYLE_COLOR_RGB;
             ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_RGB, &background.value.rgb);
         }
-        if (resolveColor(background, colors, &cell->style.background, &cell->style.backgroundPaletteIndex))
-            cell->style.defaultBackground = false;
+        resolveColor(background, colors, &cell->style.background);
     }
     if (hasHyperlink) {
         if (const std::optional<GhosttyGridRef> ref = screenRef(screenRow, column)) {
@@ -1242,19 +1250,25 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
                 result = ghostty_grid_ref_hyperlink_uri(&*ref, reinterpret_cast<uint8_t *>(uri.data()),
                                                         size_t(uri.size()), &length);
             }
-            if (result == GHOSTTY_SUCCESS)
-                cell->style.hyperlink = QString::fromUtf8(uri.constData(), qsizetype(length));
+            if (result == GHOSTTY_SUCCESS) {
+                cell->style.hyperlinkIndex =
+                    line->internHyperlink(QString::fromUtf8(uri.constData(), qsizetype(length)));
+            }
         }
     }
+    if (!cell->continuation() && cell->style.blink()) line->hasBlink = true;
 }
 
 void GhosttyEngine::readLine(qint64 screenRow, const GhosttyRenderStateColors &colors, Line *line) const
 {
+    line->graphemes.resize(0);
+    line->hyperlinks.resize(0);
+    line->hasBlink = false;
     line->cells.resize(m_columns);
     int column = 0;
     bool spacerHead = false;
     while (column < m_columns && ghostty_render_state_row_cells_next(m_cells)) {
-        readCell(screenRow, column, colors, &line->cells[column]);
+        readCell(screenRow, column, colors, line, &line->cells[column]);
         spacerHead = false;
         if (column == m_columns - 1) {
             GhosttyCell raw = 0;
@@ -1264,6 +1278,9 @@ void GhosttyEngine::readLine(qint64 screenRow, const GhosttyRenderStateColors &c
             spacerHead = wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
         }
         ++column;
+    }
+    for (; column < m_columns; ++column) {
+        line->cells[column] = Cell{};
     }
     GhosttyRow raw = 0;
     bool wrapped = false;
@@ -1451,31 +1468,48 @@ Frame GhosttyEngine::frame()
             const TerminalRowId id{rawId.bits[0], rawId.bits[1]};
             const qint64 screenRow = result.scrollbar.offset + viewportY;
 
-            auto cached = m_lines.find(id);
-            Line line;
-            if (cached != m_lines.end() && !dirty && frameDirty != GHOSTTY_RENDER_STATE_DIRTY_FULL) {
-                line = cached->line;
-            } else {
-                line.id = id;
-                if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &m_cells)
-                    == GHOSTTY_SUCCESS) {
-                    readLine(screenRow, colors, &line);
-                } else {
-                    line.cells.resize(m_columns);
-                }
-                // libghostty marks rows dirty generously; only a real change
-                // costs the view a new prepared row.
-                const bool same = cached != m_lines.end() && cached->line.cells == line.cells
-                    && cached->line.softWrapped == line.softWrapped && cached->line.wrapColumns == line.wrapColumns;
-                line.revision = same ? cached->line.revision : m_nextRevision++;
-            }
             GhosttyRenderStateRowSelection selection = GHOSTTY_INIT_SIZED(GhosttyRenderStateRowSelection);
             if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &selection)
                 == GHOSTTY_SUCCESS) {
                 result.selection.push_back({int(result.lines.size()), selection.start_x, selection.end_x + 1, false});
             }
-            m_lines.insert(id, CachedLine{line, true});
-            result.lines.push_back(std::move(line));
+
+            auto cached = m_lines.find(id);
+            if (cached != m_lines.end() && !dirty && frameDirty != GHOSTTY_RENDER_STATE_DIRTY_FULL) {
+                cached->seen = true;
+                result.lines.push_back(cached->line);
+            } else {
+                m_scratchLine.id = id;
+                m_scratchLine.revision = 0;
+                m_scratchLine.graphemes.resize(0);
+                m_scratchLine.hyperlinks.resize(0);
+                m_scratchLine.softWrapped = false;
+                m_scratchLine.hasBlink = false;
+                m_scratchLine.wrapColumns = -1;
+                if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &m_cells)
+                    == GHOSTTY_SUCCESS) {
+                    readLine(screenRow, colors, &m_scratchLine);
+                } else {
+                    m_scratchLine.cells.resize(m_columns);
+                    std::fill(m_scratchLine.cells.begin(), m_scratchLine.cells.end(), Cell{});
+                }
+                // libghostty marks rows dirty generously; only a real change
+                // costs the view a new prepared row.
+                if (cached != m_lines.end() && cached->line.sameContent(m_scratchLine)) {
+                    cached->seen = true;
+                    result.lines.push_back(cached->line);
+                } else {
+                    m_scratchLine.revision = m_nextRevision++;
+                    Line line = std::move(m_scratchLine);
+                    if (cached != m_lines.end()) {
+                        cached->line = line;
+                        cached->seen = true;
+                    } else {
+                        m_lines.insert(id, CachedLine{line, true});
+                    }
+                    result.lines.push_back(std::move(line));
+                }
+            }
         }
         result.viewportRow = rowsAbove;
     }

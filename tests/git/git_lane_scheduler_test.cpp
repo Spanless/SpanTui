@@ -45,13 +45,6 @@ QString failureDetail(const QByteArray &stderrBytes)
     return QStringLiteral("detail:") + QString::fromUtf8(stderrBytes).trimmed();
 }
 
-// Contents of `path`; empty when it cannot be read.
-QByteArray readFile(const QString &path)
-{
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
-}
-
 struct Result {
     bool called = false;
     bool ok = false;
@@ -140,7 +133,7 @@ private slots:
     void silentRequestNeverTakesOverVisibleOwner();
     void invalidatedResultsAreReportedStale();
     void cancelAllDropsQueueAndKillsRunning();
-    void historyOutputGoesToTakenTempFile();
+    void historyOutputStreamsInMemoryAndResetClearsBusy();
 
 private:
     QString newGate() { return m_repository.filePath(QStringLiteral("gate-%1").arg(++m_gates)); }
@@ -596,37 +589,28 @@ void GitLaneSchedulerTest::cancelAllDropsQueueAndKillsRunning()
     QVERIFY(!scheduler.cancelAll());
 }
 
-void GitLaneSchedulerTest::historyOutputGoesToTakenTempFile()
+void GitLaneSchedulerTest::historyOutputStreamsInMemoryAndResetClearsBusy()
 {
     Recorder recorder;
     GitLaneScheduler scheduler(failureDetail);
     recorder.attach(scheduler);
-    QString stdoutFile;
-    QByteArray fileContents;
     Result result;
     QVERIFY(scheduler.run(m_repository.path(), quick(), QStringLiteral("history"),
-                          [&](bool ok, const QByteArray &out, const QByteArray &err) {
-                              result = {true, ok, out, err};
-                              stdoutFile = scheduler.takeStdoutFile(Lane::History);
-                              fileContents = readFile(stdoutFile);
-                          },
-                          true));
+                          recorder.capture(QStringLiteral("history"), result), true));
     QTRY_VERIFY_WITH_TIMEOUT(result.called, 10000);
     QVERIFY(result.ok);
-    // History can be huge: it streams to a file instead of memory.
-    QVERIFY(result.out.isEmpty());
-    QVERIFY(!stdoutFile.isEmpty());
-    QCOMPARE(fileContents.trimmed(), QByteArray("true"));
-    // Taking hands ownership to the caller exactly once.
-    QVERIFY(scheduler.takeStdoutFile(Lane::History).isEmpty());
-    QVERIFY(QFile::exists(stdoutFile));
-    QFile::remove(stdoutFile);
+    QVERIFY(!scheduler.outputLimitExceeded(Lane::History));
+    // History streams directly in memory under the 128 MiB cap.
+    QCOMPARE(result.out.trimmed(), QByteArray("true"));
+    QVERIFY(result.err.isEmpty());
 
     // reset() forgets busy state the history completion still owned.
     QVERIFY(scheduler.laneBusy(Lane::History));
+    QVERIFY(scheduler.busy());
     scheduler.reset();
     QVERIFY(!scheduler.laneBusy(Lane::History));
     QVERIFY(!scheduler.busy());
+    QVERIFY(scheduler.laneOperation(Lane::History).isEmpty());
 }
 
 QTEST_GUILESS_MAIN(GitLaneSchedulerTest)

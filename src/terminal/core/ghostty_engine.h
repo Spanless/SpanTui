@@ -173,10 +173,10 @@ private:
     std::optional<GhosttyGridRef> screenRef(qint64 screenRow, int column) const;
     std::optional<GhosttyPointCoordinate> screenPoint(const GhosttyGridRef &ref) const;
     void readLine(qint64 screenRow, const GhosttyRenderStateColors &colors, Line *line) const;
-    void readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Cell *cell) const;
+    void readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Line *line, Cell *cell) const;
     void convertStyle(const GhosttyStyle &style, const GhosttyRenderStateColors &colors, CellStyle *cellStyle) const;
-    bool resolveColor(const GhosttyStyleColor &color, const GhosttyRenderStateColors &colors, QColor *resolved,
-                      int *paletteIndex) const;
+    bool resolveColor(const GhosttyStyleColor &color, const GhosttyRenderStateColors &colors,
+                      PackedColor *resolved) const;
     void readSearchMatches(Frame &frame, qint64 firstScreenRow) const;
     void readGraphics(Frame &frame);
     void readCursor(Frame &frame) const;
@@ -226,6 +226,7 @@ private:
 
     // Converted rows by id, from the previous frame.
     QHash<TerminalRowId, CachedLine> m_lines;
+    Line m_scratchLine;
     quint64 m_nextRevision = 1;
     quint64 m_graphicsRevision = 1;
     quint64 m_placementsGeneration = 0;

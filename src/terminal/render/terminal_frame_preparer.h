@@ -5,7 +5,6 @@
 #include "terminal/render/terminal_glyph_atlas.h"
 #include "terminal/render/terminal_row_geometry.h"
 
-#include <QColor>
 #include <QMutex>
 #include <QObject>
 #include <QVector>
@@ -14,25 +13,11 @@
 
 namespace span::terminal {
 
-// Everything outside the snapshot that decides how a row is laid out. The
-// generation changes whenever any field does; a prepared frame is only
-// presented under the generation it was built for.
-struct TerminalRenderStyle {
-    quint64 generation = 0;
-    TerminalFontSet fonts;
-    QColor foreground;
-    QColor background;
-    QVector<QColor> ansiPalette;
-};
-
 // Immutable once published: what the scene graph uploads for one row, drawn
 // with one material over `geometry.atlas`. Rows whose content did not change
 // are shared by pointer between consecutive prepared frames.
 struct TerminalPreparedRow {
     TerminalRowGeometry geometry;
-    // `geometry.vertices` with blinking cells transparent, for the same
-    // indices; only set when `hasBlink`.
-    QVector<TerminalCellVertex> blinkHiddenVertices;
     // Text, box-drawing, block and braille cells painted.
     int glyphCount = 0;
     bool hasBlink = false;
@@ -52,10 +37,10 @@ struct TerminalPreparedFrame {
     bool hasBlink = false;
 };
 
-// Prepares on one thread shared by every view: layout, rasterization and
-// vertices happen there, so the GUI thread only swaps a pointer. Each
-// preparer keeps its own glyph cache. Only the newest submitted snapshot is
-// prepared.
+// Prepares on one thread shared by every view: single-pass layout,
+// rasterization and vertex emission happen there, so the GUI thread only swaps
+// a pointer. Preparers share a glyph cache per (font, DPR, metrics) on the
+// preparation thread. Only the newest submitted snapshot is prepared.
 class TerminalFramePreparer final : public QObject {
     Q_OBJECT
 
@@ -72,7 +57,9 @@ public:
                                                                 const TerminalRenderStyle &style,
                                                                 TerminalGlyphCache *glyphs = nullptr);
 
-    // GUI-thread API. All calls are cheap and never wait for preparation.
+    // Thread-safe submission and GUI-thread style/control API. All calls are
+    // cheap and never wait for preparation. `submit()` may be called from any
+    // thread (including the terminal core worker thread).
     void setStyle(const TerminalRenderStyle &style);
     void submit(std::shared_ptr<const TerminalFrameSnapshot> snapshot);
     std::shared_ptr<const TerminalPreparedFrame> latest() const;
@@ -86,11 +73,11 @@ signals:
 
 private:
     class Worker;
-    void ensureWorker();
     void scheduleLocked();
     void run();
 
-    // Deleted on the preparation thread, after this preparer.
+    // Eagerly created in the constructor and moved to the preparation thread;
+    // deleted on the preparation thread, after this preparer.
     Worker *m_worker = nullptr;
     mutable QMutex m_mutex;
     TerminalRenderStyle m_style;

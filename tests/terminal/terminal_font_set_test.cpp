@@ -106,7 +106,7 @@ void TerminalFontSetTest::keepsRegularWhenBoldFaceIsUnavailable() {
     QVERIFY(!fonts.boldFaceAvailable());
 
     CellStyle bold;
-    bold.bold = true;
+    bold.setBold(true);
     QVERIFY(!fonts.fontForStyle(bold).bold());
 }
 
@@ -160,9 +160,9 @@ void TerminalFontSetTest::usesOneStableCellMetricForEveryGlyph() {
 
     // Resolving styled faces never changes the grid every glyph shares.
     CellStyle bold;
-    bold.bold = true;
+    bold.setBold(true);
     CellStyle italic;
-    italic.italic = true;
+    italic.setItalic(true);
     const QFont boldFont = fonts.fontForStyle(bold);
     fonts.fontForStyle(italic);
     QCOMPARE(fonts.cellWidth(), width);

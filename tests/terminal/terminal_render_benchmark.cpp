@@ -143,7 +143,7 @@ QByteArray historyLine(int number)
         break;
     case 2:
         body = QByteArrayLiteral(
-            "\x1b[31m-    let layout = TerminalRowLayoutBuilder::build(line, fonts, foreground, background);");
+            "\x1b[31m-    let geometry = TerminalRowGeometryBuilder::build(line, style, glyphs, &glyphCount);");
         break;
     case 3:
         body = QByteArrayLiteral("\x1b[32m+    let layout = row_layout::build(&line, &style, PaletteMode::Resolved, ")

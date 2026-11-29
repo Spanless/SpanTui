@@ -44,6 +44,30 @@ std::shared_ptr<const TerminalFrameSnapshot> TerminalFrameStore::latestShared() 
     return m_latest;
 }
 
+void TerminalFrameStore::setDirectConsumer(DirectConsumer consumer)
+{
+    QMutexLocker locker(&m_consumerMutex);
+    m_directConsumer = std::move(consumer);
+}
+
+bool TerminalFrameStore::deliverDirect() const
+{
+    QMutexLocker consumerLocker(&m_consumerMutex);
+    if (!m_directConsumer) {
+        return false;
+    }
+    std::shared_ptr<const TerminalFrameSnapshot> snapshot;
+    {
+        QMutexLocker locker(&m_mutex);
+        snapshot = m_latest;
+    }
+    if (!snapshot || snapshot->sequence == 0) {
+        return false;
+    }
+    m_directConsumer(std::move(snapshot));
+    return true;
+}
+
 FrameNotificationDisposition TerminalFrameStore::acknowledgeNotification(
     quint64 consumedSequence) {
     QMutexLocker locker(&m_mutex);

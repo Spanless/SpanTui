@@ -4,19 +4,14 @@
 #include "core/external_tools.h"
 #include "git/git_constants.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QLatin1String>
 #include <QProcessEnvironment>
-#include <QUuid>
 
 #include <utility>
 
 namespace {
 constexpr qsizetype kDefaultOutputLimit = qsizetype(16) * 1024 * 1024;
 constexpr qsizetype kHistoryOutputLimit = qsizetype(128) * 1024 * 1024;
-constexpr int kOutputFileWatchdogMs = 500;
 } // namespace
 
 const QProcessEnvironment &GitLaneScheduler::environment()
@@ -38,14 +33,10 @@ GitLaneScheduler::GitLaneScheduler(FailureDetail failureDetail)
 {
     for (int i = 0; i < int(Lane::Count); ++i)
         wireLane(Lane(i));
-    m_outputFileWatchdog.setInterval(kOutputFileWatchdogMs);
-    connect(&m_outputFileWatchdog, &QTimer::timeout, this,
-            &GitLaneScheduler::checkOutputFileLimits);
 }
 
 GitLaneScheduler::~GitLaneScheduler()
 {
-    m_outputFileWatchdog.stop();
     for (LaneState &lane : m_lanes) {
         disconnect(&lane.process, nullptr, this, nullptr);
         lane.completion = {};
@@ -54,8 +45,7 @@ GitLaneScheduler::~GitLaneScheduler()
             lane.process.kill();
             lane.process.waitForFinished(span::core::kProcessKillWaitMs);
         }
-        lane.process.setStandardOutputFile(QString());
-        removeStdoutFile(lane);
+        releaseBuffers(lane);
     }
 }
 
@@ -150,11 +140,6 @@ bool GitLaneScheduler::outputLimitExceeded(Lane lane) const
     return laneState(lane).outputLimitExceeded;
 }
 
-QString GitLaneScheduler::takeStdoutFile(Lane lane)
-{
-    return std::exchange(laneState(lane).stdoutFile, QString());
-}
-
 bool GitLaneScheduler::run(const QString &directory, const QStringList &arguments,
                            const QString &operation, Completion completion, bool reportBusy)
 {
@@ -178,6 +163,7 @@ bool GitLaneScheduler::cancelAll()
     for (LaneState &lane : m_lanes) {
         lane.queue.clear();
         lane.completion = {};
+        releaseBuffers(lane);
         if (lane.process.state() != QProcess::NotRunning) {
             lane.cancelRequested = true;
             lane.process.kill();
@@ -191,8 +177,7 @@ void GitLaneScheduler::reset()
 {
     bool busyStateChanged = false;
     for (LaneState &lane : m_lanes) {
-        lane.process.setStandardOutputFile(QString());
-        removeStdoutFile(lane);
+        releaseBuffers(lane);
         lane.queue.clear();
         busyStateChanged = busyStateChanged || lane.busy || !lane.operation.isEmpty();
         lane.busy = false;
@@ -203,35 +188,12 @@ void GitLaneScheduler::reset()
         laneBusyStateChanged();
 }
 
-void GitLaneScheduler::removeStdoutFile(LaneState &lane)
+void GitLaneScheduler::releaseBuffers(LaneState &lane)
 {
-    if (lane.stdoutFile.isEmpty())
-        return;
-    QFile::remove(lane.stdoutFile);
-    lane.stdoutFile.clear();
-    for (const LaneState &other : m_lanes) {
-        if (!other.stdoutFile.isEmpty())
-            return;
-    }
-    m_outputFileWatchdog.stop();
-}
-
-void GitLaneScheduler::checkOutputFileLimits()
-{
-    bool anyStdoutFile = false;
-    for (LaneState &lane : m_lanes) {
-        if (lane.stdoutFile.isEmpty())
-            continue;
-        anyStdoutFile = true;
-        if (lane.outputLimitExceeded)
-            continue;
-        if (QFileInfo(lane.stdoutFile).size() > lane.outputLimit) {
-            lane.outputLimitExceeded = true;
-            lane.process.kill();
-        }
-    }
-    if (!anyStdoutFile)
-        m_outputFileWatchdog.stop();
+    lane.stdoutBytes.clear();
+    lane.stdoutBytes.squeeze();
+    lane.stderrBytes.clear();
+    lane.stderrBytes.squeeze();
 }
 
 void GitLaneScheduler::wireLane(Lane id)
@@ -239,19 +201,27 @@ void GitLaneScheduler::wireLane(Lane id)
     LaneState &state = laneState(id);
     connect(&state.process, &QProcess::readyReadStandardOutput, this, [this, id]() {
         LaneState &lane = laneState(id);
-        if (!lane.stdoutFile.isEmpty())
+        if (lane.cancelRequested || lane.superseded || lane.outputLimitExceeded) {
+            lane.process.readAllStandardOutput();
             return;
+        }
         lane.stdoutBytes += lane.process.readAllStandardOutput();
         if (lane.stdoutBytes.size() > lane.outputLimit) {
             lane.outputLimitExceeded = true;
+            releaseBuffers(lane);
             lane.process.kill();
         }
     });
     connect(&state.process, &QProcess::readyReadStandardError, this, [this, id]() {
         LaneState &lane = laneState(id);
+        if (lane.cancelRequested || lane.superseded || lane.outputLimitExceeded) {
+            lane.process.readAllStandardError();
+            return;
+        }
         lane.stderrBytes += lane.process.readAllStandardError();
         if (lane.stderrBytes.size() > lane.outputLimit) {
             lane.outputLimitExceeded = true;
+            releaseBuffers(lane);
             lane.process.kill();
         }
     });
@@ -279,8 +249,7 @@ void GitLaneScheduler::failStart(Lane id)
         lane.superseded = false;
         lane.completion = {};
         lane.reportBusy = false;
-        lane.process.setStandardOutputFile(QString());
-        removeStdoutFile(lane);
+        releaseBuffers(lane);
         startNextQueued(id);
         return;
     }
@@ -290,12 +259,11 @@ void GitLaneScheduler::failStart(Lane id)
     const bool reportBusy = lane.reportBusy;
     const QString operation = lane.runningOperation;
     lane.reportBusy = false;
+    releaseBuffers(lane);
     if (reportBusy)
         emit errorReported(message);
     if (completion)
         completion(false, {}, message.toUtf8());
-    lane.process.setStandardOutputFile(QString());
-    removeStdoutFile(lane);
     if (reportBusy && lane.busy)
         finishLaneTask(id, operation, span::core::OperationOutcome::Failed, message);
     startNextQueued(id);
@@ -352,6 +320,7 @@ bool GitLaneScheduler::enqueue(Lane lane, const QString &directory,
     if (runningSameKind) {
         state.superseded = true;
         state.completion = {};
+        releaseBuffers(state);
         state.process.kill();
     }
     if (!laneRunning(lane))
@@ -399,8 +368,7 @@ bool GitLaneScheduler::startProcess(Lane lane, const QString &directory,
     if (reportBusy)
         emit errorReported(QString());
     const bool history = operation == QLatin1String("history");
-    state.stdoutBytes.clear();
-    state.stderrBytes.clear();
+    releaseBuffers(state);
     state.completion = std::move(completion);
     state.cancelRequested = false;
     state.superseded = false;
@@ -410,21 +378,12 @@ bool GitLaneScheduler::startProcess(Lane lane, const QString &directory,
     state.reportBusy = reportBusy;
     state.operation = operation;
     state.runningOperation = operation;
-    state.process.setStandardOutputFile(QString());
-    removeStdoutFile(state);
     QStringList args {QStringLiteral("-c"), QStringLiteral("core.quotepath=false"),
                       QStringLiteral("-c"), QStringLiteral("core.editor=true"),
                       QStringLiteral("-C"), directory};
     args.append(arguments);
     state.process.setProcessEnvironment(environment());
     state.process.setProcessChannelMode(QProcess::SeparateChannels);
-    if (history) {
-        state.stdoutFile = QDir::temp().filePath(
-            QStringLiteral("spantui-gitlog-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        state.process.setStandardOutputFile(state.stdoutFile);
-        m_outputFileWatchdog.start();
-    }
     // Always an absolute path (never a bare "git", which CreateProcess would
     // also look up in the opened folder); empty while Git is unavailable.
     state.process.start(span::core::toolExecutable(span::core::ExternalTool::Git), args,
@@ -441,12 +400,9 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
     LaneState &lane = laneState(id);
     if (lane.superseded) {
         lane.superseded = false;
-        lane.stdoutBytes.clear();
-        lane.stderrBytes.clear();
+        releaseBuffers(lane);
         lane.completion = {};
         lane.reportBusy = false;
-        lane.process.setStandardOutputFile(QString());
-        removeStdoutFile(lane);
         if (lane.cancelRequested) {
             lane.cancelRequested = false;
             dropQueue(id, tr("Git operation cancelled."));
@@ -455,21 +411,21 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
         startNextQueued(id);
         return;
     }
-    if (lane.stdoutFile.isEmpty())
+    const bool stale = lane.processGeneration != m_generation;
+    if (!lane.cancelRequested && !stale && !lane.outputLimitExceeded) {
         lane.stdoutBytes += lane.process.readAllStandardOutput();
-    lane.stderrBytes += lane.process.readAllStandardError();
-    // A child that writes past the limit can exit before kill() lands; the
-    // limit holds on what it left behind, not on whether the kill won.
-    const qint64 stdoutSize = lane.stdoutFile.isEmpty() ? lane.stdoutBytes.size()
-                                                        : QFileInfo(lane.stdoutFile).size();
-    if (stdoutSize > lane.outputLimit || lane.stderrBytes.size() > lane.outputLimit)
-        lane.outputLimitExceeded = true;
+        lane.stderrBytes += lane.process.readAllStandardError();
+        // A child that writes past the limit can exit before kill() lands; the
+        // limit holds on what it left behind, not on whether the kill won.
+        if (lane.stdoutBytes.size() > lane.outputLimit || lane.stderrBytes.size() > lane.outputLimit)
+            lane.outputLimitExceeded = true;
+    }
     if (lane.outputLimitExceeded) {
+        releaseBuffers(lane);
         lane.stderrBytes = lane.outputLimit > kDefaultOutputLimit
             ? tr("The Git history exceeds the 128 MiB safety limit.").toUtf8()
             : tr("The selected diff exceeds the 16 MiB display limit.").toUtf8();
     }
-    const bool stale = lane.processGeneration != m_generation;
     const bool ok = !lane.cancelRequested && !stale && !lane.outputLimitExceeded
         && status == QProcess::NormalExit && exitCode == 0;
     Completion completion = std::move(lane.completion);
@@ -480,8 +436,7 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
     if (reportBusy && !completionOwnsBusy(operation))
         setLaneBusy(id, false, operation);
     if (stale) {
-        lane.process.setStandardOutputFile(QString());
-        removeStdoutFile(lane);
+        releaseBuffers(lane);
         if (reportBusy) {
             finishLaneTask(id, operation, span::core::OperationOutcome::Cancelled,
                            tr("Repository changed while the operation was running."));
@@ -493,8 +448,7 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
         return;
     }
     if (lane.cancelRequested) {
-        lane.process.setStandardOutputFile(QString());
-        removeStdoutFile(lane);
+        releaseBuffers(lane);
         const QString message = tr("Git operation cancelled.");
         emit errorReported(message);
         if (reportBusy)
@@ -503,8 +457,9 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
         dropQueue(id, message);
         return;
     }
-    const QByteArray stdoutBytes = lane.stdoutBytes;
-    const QByteArray stderrBytes = lane.stderrBytes;
+    const QByteArray stdoutBytes = std::exchange(lane.stdoutBytes, {});
+    const QByteArray stderrBytes = std::exchange(lane.stderrBytes, {});
+    releaseBuffers(lane);
     if (completion)
         completion(ok, stdoutBytes, stderrBytes);
     if (reportBusy && !lane.busy) {

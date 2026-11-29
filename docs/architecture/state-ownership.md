@@ -40,10 +40,9 @@
 | 所有者 | 源码 | 状态 |
 |---|---|---|
 | `TerminalSession` | `src/terminal/api/terminal_session.*` | 进程与 Core 生命周期、输出队列与帧存储、最新视口与 viewport epoch、OSC 9;4 进度 |
-| `TerminalSessionInput` | `src/terminal/api/terminal_session_input.*` | 粘贴与输入积压、分片定时器、括号粘贴状态 |
 | `WinConPtyProcess` | `src/terminal/platform/windows/win_conpty_process.*` | ConPTY 句柄、线程池 I/O、未交付写入队列、最新待提交 resize |
-| `MacPtyProcess` | `src/terminal/platform/macos/mac_pty_process.*` | pty 主端、子进程 pid、I/O 与等待线程、未交付写入队列 |
-| `TerminalCoreWorker` | `src/terminal/core/terminal_core_worker.*` | 独占 `GhosttyEngine`；输出消费、同步更新合并、发布时机、查找推进、transport epoch；网格变化后通知进程 resize |
+| `MacPtyProcess` | `src/terminal/platform/macos/mac_pty_process.*` | pty 主端、子进程 pid、共享 `kqueue` 多路复用、未交付写入队列 |
+| `TerminalCoreWorker` | `src/terminal/core/terminal_core_worker.*` | 独占 `GhosttyEngine`；输出消费、同步更新合并、发布时机、查找推进、transport epoch；粘贴分片、括号粘贴状态、引擎输出直写与积压；网格变化后通知进程 resize |
 | `GhosttyEngine` | `src/terminal/core/ghostty_engine.*` | libghostty 实例：屏幕、历史、视口、选区、查找结果、Kitty 图像、标题栈、提示符标记、协议模式；只在 Core 线程访问 |
 | `TerminalView` | `src/terminal/render/terminal_view.*` | 键鼠与 IME 输入、Scene Graph 渲染；经 `TerminalScrollModel` 持有带小数的滚动位置；选区与查找只发请求 |
 | `TerminalOutputQueue` / `TerminalFrameStore` | `src/terminal/shared/` | 跨线程输出字节与不可变帧发布、`fullRefresh` 合并、通知 ACK |

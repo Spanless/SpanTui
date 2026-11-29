@@ -1,7 +1,8 @@
 #pragma once
 
 #include "terminal/api/terminal_types.h"
-#include "terminal/api/terminal_session_input.h"
+#include "terminal/api/terminal_input_transaction.h"
+#include "terminal/shared/terminal_frame_store.h"
 #include "terminal/shared/terminal_paste.h"
 #include "terminal/terminal_constants.h"
 
@@ -23,7 +24,6 @@ namespace span::terminal {
 
 class GhosttyEngine;
 class TerminalCoreWorker;
-class TerminalFrameStore;
 class TerminalOutputQueue;
 class TerminalProcess;
 
@@ -95,6 +95,7 @@ public:
     bool ownsRenderConsumer(quint64 token) const;
     void detachRenderConsumer(quint64 token);
     void setRenderConsumer(quint64 token, bool active, int maximumFramesPerSecond);
+    void setDirectFrameConsumer(quint64 token, TerminalFrameStore::DirectConsumer consumer);
     // Viewport and selection are owned by the core; each call shows up in a
     // later snapshot. Returns the id that snapshot carries in scrollRequest,
     // 0 when nothing was queued.
@@ -192,7 +193,6 @@ private:
     void handleTitleChanged(const QString &title);
     void handleHostEvent(const TerminalHostEvent &event);
     void setProgress(TerminalProgressState state, int value);
-    void writeToPty(const QByteArray &bytes, const TerminalInputToken &token);
     void markActivity();
     void clearActivity();
     void abandonQueuedWork();
@@ -204,7 +204,6 @@ private:
     void postCore(const std::function<void(TerminalCoreWorker *)> &operation);
 
     QString m_id;
-    TerminalSessionInput m_input;
     QString m_cwd;
     QString m_title;
     QString m_commandLine;
@@ -247,6 +246,7 @@ private:
     bool m_needsNewTransportEpoch = false;
     std::shared_ptr<TerminalOutputQueue> m_outputQueue;
     std::shared_ptr<TerminalFrameStore> m_frameStore;
+    TerminalFrameStore::DirectConsumer m_directFrameConsumer;
     QThread *m_coreThread = nullptr;
     TerminalCoreWorker *m_core = nullptr;
     ProcessFactory m_processFactory;

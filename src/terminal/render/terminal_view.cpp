@@ -186,6 +186,9 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
 }
 
 TerminalView::~TerminalView() {
+    // Clear direct frame delivery first so any in-flight CoreWorker push
+    // completes before m_preparer is destroyed.
+    updateDirectFrameConsumer(false);
     // ~QQuickItem still emits windowChanged/visibleChanged/activeFocusChanged
     // after these members are gone; disconnect first, the session's too.
     disconnect(this, nullptr, this, nullptr);
@@ -222,6 +225,7 @@ void TerminalView::setSession(TerminalSession *session) {
          {QStringLiteral("width"), width()}, {QStringLiteral("height"), height()}});
     if (m_session) {
         clearImeComposition(true);
+        updateDirectFrameConsumer(false);
         m_session->detachRenderConsumer(m_renderConsumerToken);
         disconnect(m_session, nullptr, this, nullptr);
     }
@@ -268,6 +272,9 @@ void TerminalView::setSession(TerminalSession *session) {
             }
             if (m_session && !m_session->running()) {
                 clearImeComposition(true);
+            }
+            if (m_session && m_renderConsumerActive && (m_session->running() || m_session->starting())) {
+                updateDirectFrameConsumer(true);
             }
             updateInputMethodQueries(Qt::ImEnabled);
             updateCursorAnimation();
@@ -1062,6 +1069,11 @@ void TerminalView::requestPreparation() {
     if (!snapshot || snapshot->sequence == 0 || snapshot == m_submittedSnapshot) {
         return;
     }
+    const std::shared_ptr<const TerminalPreparedFrame> prepared = m_preparer->latest();
+    if (prepared && prepared->snapshot == snapshot) {
+        m_submittedSnapshot = snapshot;
+        return;
+    }
     m_submittedSnapshot = snapshot;
     m_preparer->submit(std::move(snapshot));
 }
@@ -1160,11 +1172,28 @@ void TerminalView::syncRenderConsumer() {
          {QStringLiteral("lifecycle"), int(state)},
          {QStringLiteral("presentedSequence"), qint64(m_lastSnapshotSequence)}});
     if (m_session) {
+        updateDirectFrameConsumer(active);
         m_session->setRenderConsumer(m_renderConsumerToken, active, m_maximumFrameRate);
     }
     if (active) {
         commitViewport();
     }
+}
+
+void TerminalView::updateDirectFrameConsumer(bool enabled)
+{
+    if (!m_session) {
+        return;
+    }
+    if (enabled && m_preparer) {
+        TerminalFramePreparer *preparer = m_preparer.get();
+        m_session->setDirectFrameConsumer(m_renderConsumerToken,
+                                          [preparer](std::shared_ptr<const TerminalFrameSnapshot> snapshot) {
+                                              preparer->submit(std::move(snapshot));
+                                          });
+        return;
+    }
+    m_session->setDirectFrameConsumer(m_renderConsumerToken, {});
 }
 
 bool TerminalView::ownsRenderConsumer() const {

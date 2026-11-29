@@ -67,19 +67,6 @@ TerminalSession::TerminalSession(QString id, QString cwd, QVariantMap options, Q
                                  ProcessFactory processFactory, EngineFactory engineFactory)
     : QObject(parent),
       m_id(std::move(id)),
-      m_input(TerminalSessionInput::Sink{
-                  [this](const std::function<void(TerminalCoreWorker *)> &operation, TerminalInputKind kind) {
-                      postInput(operation, kind);
-                  },
-                  [this](const QByteArray &bytes, TerminalInputKind kind) {
-                      return m_process && m_process->write(bytes, kind);
-                  },
-                  [this]() { return m_process ? m_process->pendingWriteBytes() : qsizetype(0); },
-                  [this]() { return m_running; },
-                  [this]() { return m_processStarting; },
-                  [this](const QString &message) { emit errorOccurred(message); },
-              },
-              this),
       m_cwd(std::move(cwd)),
       m_commandLine(options.value(kSessionCommandLineKey).toString()),
       m_environment(environmentOption(options)),
@@ -151,8 +138,12 @@ void TerminalSession::connectCore() {
     connect(core, &TerminalCoreWorker::frameAvailable, this, [this, core]() {
         if (core == m_core) handleFrameAvailable();
     }, Qt::QueuedConnection);
-    connect(core, &TerminalCoreWorker::outputRequested, this, &TerminalSession::writeToPty,
-            Qt::QueuedConnection);
+    connect(
+        core, &TerminalCoreWorker::inputErrorOccurred, this,
+        [this, core](const QString &message) {
+            if (core == m_core) emit errorOccurred(message);
+        },
+        Qt::QueuedConnection);
     connect(core, &TerminalCoreWorker::outputActivity, this,
             [this, core](const TerminalInputToken &token) {
         if (core == m_core && token.valid() && m_running) markActivity();
@@ -184,6 +175,10 @@ TerminalSession::~TerminalSession() {
     {
         const std::lock_guard lock(m_callbackState->mutex);
         m_callbackState->owner = nullptr;
+    }
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
     }
     abandonQueuedWork();
     m_running = false;
@@ -257,6 +252,10 @@ QList<quint32> TerminalSession::jobProcessIds() const {
 
 quint64 TerminalSession::attachRenderConsumer(QObject *owner) {
     if (!owner || owner->thread() != thread()) return 0;
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
+    }
     const quint64 token = ++m_nextRenderConsumerToken;
     m_renderConsumerOwner = owner;
     m_renderConsumerToken = token;
@@ -275,6 +274,10 @@ bool TerminalSession::ownsRenderConsumer(quint64 token) const {
 
 void TerminalSession::detachRenderConsumer(quint64 token) {
     if (!token || token != m_renderConsumerToken) return;
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
+    }
     m_renderConsumerToken = 0;
     m_renderConsumerOwner.clear();
     m_renderOwnership->store(0, std::memory_order_release);
@@ -386,6 +389,15 @@ void TerminalSession::setRenderConsumer(quint64 token, bool active, int maximumF
     });
 }
 
+void TerminalSession::setDirectFrameConsumer(quint64 token, TerminalFrameStore::DirectConsumer consumer)
+{
+    if (!ownsRenderConsumer(token)) return;
+    m_directFrameConsumer = std::move(consumer);
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer(m_directFrameConsumer);
+    }
+}
+
 void TerminalSession::setDefaultColors(const QColor &foreground, const QColor &background) {
     if (m_defaultForeground == foreground && m_defaultBackground == background) {
         return;
@@ -425,8 +437,11 @@ QString TerminalSession::colorFgBg() const {
 
 void TerminalSession::acknowledgeFrame(quint64 token, quint64 sequence) {
     if (!ownsRenderConsumer(token) || !m_frameStore || sequence == 0) return;
-    if (m_frameStore->acknowledgeNotification(sequence) == FrameNotificationDisposition::NotifyAgain)
-        QMetaObject::invokeMethod(this, &TerminalSession::handleFrameAvailable, Qt::QueuedConnection);
+    if (m_frameStore->acknowledgeNotification(sequence) == FrameNotificationDisposition::NotifyAgain) {
+        if (!m_frameStore->deliverDirect()) {
+            QMetaObject::invokeMethod(this, &TerminalSession::handleFrameAvailable, Qt::QueuedConnection);
+        }
+    }
 }
 
 
@@ -508,6 +523,9 @@ void TerminalSession::beginStartAttempt() {
         shutdownCore();
         m_outputQueue = std::make_shared<TerminalOutputQueue>();
         m_frameStore = std::make_shared<TerminalFrameStore>();
+        if (m_directFrameConsumer) {
+            m_frameStore->setDirectConsumer(m_directFrameConsumer);
+        }
         m_coreThread = new QThread(this);
         m_core = new TerminalCoreWorker(m_id, columns(), rows(), m_maxScrollback,
                                         m_outputQueue, m_frameStore, nullptr, m_engineFactory);
@@ -645,6 +663,10 @@ void TerminalSession::handleProcessStarted(const std::shared_ptr<TerminalProcess
 void TerminalSession::stop() {
     const bool wasRunning = m_running || starting();
     m_retryTimer.stop();
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
+    }
     abandonQueuedWork();
     ++m_processGeneration;
     transitionTo(Lifecycle::Stopped);
@@ -676,7 +698,7 @@ void TerminalSession::paste(const QString &text) {
         return;
     }
     markActivity();
-    m_input.paste(text);
+    postInput([text](TerminalCoreWorker *core) { core->paste(text); }, TerminalInputKind::User);
 }
 
 void TerminalSession::pasteClipboard(const QString &text, const QByteArray &png)
@@ -686,7 +708,8 @@ void TerminalSession::pasteClipboard(const QString &text, const QByteArray &png)
     }
     if (!text.isEmpty()) {
         markActivity();
-        m_input.paste(text, {{{QByteArray(kPasteMimeText.data(), kPasteMimeText.size()), text.toUtf8()}}, {}});
+        const TerminalPasteOffer offer{{{QByteArray(kPasteMimeText.data(), kPasteMimeText.size()), text.toUtf8()}}, {}};
+        postInput([text, offer](TerminalCoreWorker *core) { core->paste(text, offer); }, TerminalInputKind::User);
         return;
     }
     if (png.size() > kPasteImageMaxBytes) {
@@ -713,7 +736,7 @@ void TerminalSession::pasteClipboard(const QString &text, const QByteArray &png)
             fallback = pastePaths({path}, quoting);
         }
     }
-    m_input.paste(fallback, offer);
+    postInput([fallback, offer](TerminalCoreWorker *core) { core->paste(fallback, offer); }, TerminalInputKind::User);
 }
 
 void TerminalSession::pasteFiles(const QStringList &paths)
@@ -750,8 +773,8 @@ void TerminalSession::interrupt() {
     }
     markActivity();
     m_inputEpoch->userSerial.fetch_add(1, std::memory_order_acq_rel);
-    // cancelQueued() closes an open bracketed-paste context itself.
-    m_input.cancelQueued(false);
+    // cancelQueuedInput() closes an open bracketed-paste context itself.
+    postCore([](TerminalCoreWorker *core) { core->cancelQueuedInput(false); });
     if (!m_process->cancelPendingWritesAndInterrupt()) {
         emit errorOccurred(tr("Could not deliver interrupt to the terminal process."));
     }
@@ -897,11 +920,6 @@ void TerminalSession::completeExit(quint32 exitCode, quint64 generation)
     clearActivity();
 }
 
-void TerminalSession::writeToPty(const QByteArray &bytes, const TerminalInputToken &token) {
-    m_input.writeFromEngine(bytes, token);
-}
-
-
 void TerminalSession::markActivity() {
     if (!m_active) {
         m_active = true;
@@ -924,7 +942,9 @@ void TerminalSession::abandonQueuedWork() {
         const std::lock_guard lock(m_inputEpoch->outputMutex);
         m_inputEpoch->active.store(false, std::memory_order_release);
     }
-    m_input.cancelQueued();
+    if (m_core && m_coreThread && m_coreThread->isRunning()) {
+        postCore([](TerminalCoreWorker *core) { core->cancelQueuedInput(true); });
+    }
 }
 
 void TerminalSession::stopAcceptingOutput() {
@@ -951,6 +971,9 @@ void TerminalSession::beginCoreTransportEpoch() {
 void TerminalSession::shutdownCore() {
     if (!m_core) {
         return;
+    }
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
     }
     disconnect(m_core, nullptr, this, nullptr);
     if (m_outputQueue) {

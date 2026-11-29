@@ -91,9 +91,10 @@ public:
         return true;
     }
 
+    void setAcceptWrites(bool accept) { m_acceptWrites.store(accept, std::memory_order_release); }
     bool write(const QByteArray &bytes, TerminalInputKind = TerminalInputKind::User) override
     {
-        if (!isRunning()) {
+        if (!isRunning() || !m_acceptWrites.load(std::memory_order_acquire)) {
             return false;
         }
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -155,6 +156,7 @@ private:
     ExitCallback m_exit;
     std::shared_ptr<QSemaphore> m_startGate;
     std::atomic_bool m_running{false};
+    std::atomic_bool m_acceptWrites{true};
     std::atomic_int m_clears{0};
     int m_startColumns = 0;
     int m_startRows = 0;
@@ -182,9 +184,15 @@ QString frameText(const Frame &frame)
 {
     QString result;
     for (const Line &line : frame.lines) {
-        for (const Cell &cell : line.cells) {
-            if (!cell.continuation) {
-                result.append(cell.text.isEmpty() ? QStringLiteral(" ") : cell.text);
+        for (int col = 0; col < line.cells.size(); ++col) {
+            const Cell &cell = line.cells.at(col);
+            if (cell.continuation()) {
+                continue;
+            }
+            if (cell.isEmptyText()) {
+                result.append(QLatin1Char(' '));
+            } else {
+                line.appendCellText(col, result);
             }
         }
         result.append(QLatin1Char('\n'));
@@ -212,8 +220,8 @@ bool waitForChildOutput(const TerminalSession &session, const QString &marker, i
 bool frameContainsHyperlink(const Frame &frame, const QString &url)
 {
     for (const Line &line : frame.lines) {
-        for (const Cell &cell : line.cells) {
-            if (cell.style.hyperlink == url) {
+        for (int col = 0; col < line.cells.size(); ++col) {
+            if (line.cellHyperlink(col) == url) {
                 return true;
             }
         }
@@ -238,7 +246,7 @@ int coloredBackgroundCells(const Frame &frame)
 {
     int count = 0;
     for (const Line &line : frame.lines) {
-        for (const Cell &cell : line.cells) count += !cell.continuation && !cell.style.defaultBackground;
+        for (const Cell &cell : line.cells) count += !cell.continuation() && !cell.style.defaultBackground();
     }
     return count;
 }
@@ -495,10 +503,13 @@ void TerminalSessionTest::interruptRevokesQueuedAndReturnedInput()
     QVERIFY(delivered.startsWith(QByteArray(1, char(0x03))));
     QVERIFY(!delivered.contains("old"));
 
-    session.sendText(QStringLiteral("returned-old"));
-    // Core has encoded the input; its queued GUI delivery has not run yet.
+    process.load()->setAcceptWrites(false);
+    session.sendText(QStringLiteral("backed-up-old"));
+    // Core has encoded the input and queued it in its write backlog because the
+    // backend refused it.
     QMetaObject::invokeMethod(dispatcher, []() {}, Qt::BlockingQueuedConnection);
     session.interrupt();
+    process.load()->setAcceptWrites(true);
     session.sendText(QStringLiteral("new"));
     QTRY_VERIFY_WITH_TIMEOUT(process.load()->writtenBytes().join("").endsWith("new"), 1000);
     delivered = process.load()->writtenBytes().join("");
@@ -1177,7 +1188,7 @@ void TerminalSessionTest::viewRendersDecorationsSearchAndMouse()
                                  .contains(QStringLiteral("needle haystack")), 5000);
 
     // The view takes a new palette and foreground while rows are on screen;
-    // how cells map onto palette colors is terminal_row_layout_test's.
+    // how cells map onto palette colors belongs to row geometry rendering.
     QSignalSpy recolored(&view, &TerminalView::colorsChanged);
     view.setAnsiPalette(huePalette());
     view.setForegroundColor(QColor(Qt::yellow));

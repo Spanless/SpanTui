@@ -92,6 +92,7 @@ private slots:
     void stopEndsAForegroundJobThatIgnoresTheHangup();
     void refusesMissingExecutable();
     void refusesMissingWorkingDirectory();
+    void multipleSessionsRunConcurrentlyOnSharedMultiplexer();
 };
 
 void MacPtyProcessTest::inputEchoesBackThroughTheTerminal()
@@ -287,6 +288,78 @@ void MacPtyProcessTest::refusesMissingWorkingDirectory()
     QString error;
     QVERIFY(!process.start(options, events.outputCallback(), events.exitCallback(), &error));
     QVERIFY2(error.contains(QStringLiteral("Working directory")), qPrintable(error));
+}
+
+void MacPtyProcessTest::multipleSessionsRunConcurrentlyOnSharedMultiplexer()
+{
+    ProcessEvents firstEvents;
+    ProcessEvents secondEvents;
+    ProcessEvents thirdEvents;
+    ProcessEvents fourthEvents;
+    MacPtyProcess first;
+    MacPtyProcess second;
+    MacPtyProcess third;
+    MacPtyProcess fourth;
+    QString error;
+
+    QVERIFY2(first.start(command(QStringLiteral("/bin/sh -c \"read line; echo first:$line; exit 11\"")),
+                         firstEvents.outputCallback(), firstEvents.exitCallback(), &error),
+             qPrintable(error));
+    QVERIFY2(second.start(command(QStringLiteral("/bin/sh -c \"read line; echo second:$line; exit 12\"")),
+                          secondEvents.outputCallback(), secondEvents.exitCallback(), &error),
+             qPrintable(error));
+    QVERIFY2(third.start(command(QStringLiteral("/bin/cat")), thirdEvents.outputCallback(), thirdEvents.exitCallback(),
+                         &error),
+             qPrintable(error));
+    QVERIFY2(fourth.start(command(QStringLiteral("/bin/cat")), fourthEvents.outputCallback(),
+                          fourthEvents.exitCallback(), &error),
+             qPrintable(error));
+
+    QVERIFY(first.isRunning());
+    QVERIFY(second.isRunning());
+    QVERIFY(third.isRunning());
+    QVERIFY(fourth.isRunning());
+    QVERIFY(first.processId() != 0);
+    QVERIFY(second.processId() != 0);
+    QVERIFY(third.processId() != 0);
+    QVERIFY(fourth.processId() != 0);
+
+    QVERIFY(first.write("payload-alpha\n"));
+    QVERIFY(second.write("payload-beta\n"));
+    QVERIFY(third.write("payload-gamma\n"));
+    QVERIFY(fourth.write("payload-delta\n"));
+
+    QVERIFY2(thirdEvents.waitForOutput("payload-gamma"), thirdEvents.received().constData());
+    QVERIFY2(fourthEvents.waitForOutput("payload-delta"), fourthEvents.received().constData());
+
+    QVERIFY(firstEvents.waitForExit());
+    QCOMPARE(firstEvents.exitCode, quint32(11));
+    QVERIFY2(firstEvents.received().contains("first:payload-alpha"), firstEvents.received().constData());
+    QVERIFY(!firstEvents.received().contains("payload-beta"));
+    QVERIFY(!first.isRunning());
+
+    QVERIFY(secondEvents.waitForExit());
+    QCOMPARE(secondEvents.exitCode, quint32(12));
+    QVERIFY2(secondEvents.received().contains("second:payload-beta"), secondEvents.received().constData());
+    QVERIFY(!secondEvents.received().contains("payload-alpha"));
+    QVERIFY(!second.isRunning());
+
+    QVERIFY(third.isRunning());
+    QVERIFY(fourth.isRunning());
+    const pid_t thirdPid = pid_t(third.processId());
+    const pid_t fourthPid = pid_t(fourth.processId());
+
+    third.stop();
+    fourth.stop();
+
+    QVERIFY(!third.isRunning());
+    QVERIFY(!fourth.isRunning());
+    QCOMPARE(third.processId(), quint32(0));
+    QCOMPARE(fourth.processId(), quint32(0));
+    QCOMPARE(::kill(thirdPid, 0), -1);
+    QCOMPARE(::kill(fourthPid, 0), -1);
+    QVERIFY(!thirdEvents.exited);
+    QVERIFY(!fourthEvents.exited);
 }
 
 QTEST_GUILESS_MAIN(MacPtyProcessTest)

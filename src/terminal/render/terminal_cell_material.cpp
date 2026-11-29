@@ -62,9 +62,10 @@ public:
 
     bool updateUniformData(RenderState &state, QSGMaterial *newMaterial, QSGMaterial *) override
     {
-        // std140 block: mat4 modelViewMatrix, mat4 projectionMatrix, float
-        // qt_Opacity, float dpr, float maskSize. The shader snaps rows to
-        // device pixels between the two matrices, so they travel apart.
+        // std140 block (144 bytes): mat4 modelViewMatrix, mat4 projectionMatrix,
+        // float qt_Opacity, float dpr, float maskSize, float blinkOpacity. The
+        // shader snaps the mesh origin to device pixels between the two
+        // matrices, so they travel apart.
         QByteArray *buffer = state.uniformData();
         bool changed = false;
         if (state.isMatrixDirty()) {
@@ -77,8 +78,13 @@ public:
             std::memcpy(buffer->data() + 128, &opacity, sizeof(opacity));
             changed = true;
         }
-        const TerminalGlyphAtlas *atlas = static_cast<TerminalCellMaterial *>(newMaterial)->mask()->atlas();
-        const float constants[] = {float(state.devicePixelRatio()), float(atlas->size(TerminalGlyphAtlas::Page::Mask))};
+        const auto *material = static_cast<TerminalCellMaterial *>(newMaterial);
+        const TerminalGlyphAtlas *atlas = material->mask()->atlas();
+        const float constants[] = {
+            float(state.devicePixelRatio()),
+            float(atlas->size(TerminalGlyphAtlas::Page::Mask)),
+            material->blinkVisible() ? 1.0f : 0.0f,
+        };
         if (std::memcmp(buffer->data() + 132, constants, sizeof(constants)) != 0) {
             std::memcpy(buffer->data() + 132, constants, sizeof(constants));
             changed = true;
@@ -202,6 +208,13 @@ const QSGGeometry::AttributeSet &TerminalCellMaterial::attributes()
     return set;
 }
 
+bool TerminalCellMaterial::setBlinkVisible(bool visible)
+{
+    if (m_blinkVisible == visible) return false;
+    m_blinkVisible = visible;
+    return true;
+}
+
 QSGMaterialType *TerminalCellMaterial::type() const
 {
     static QSGMaterialType greyscale;
@@ -217,9 +230,11 @@ QSGMaterialShader *TerminalCellMaterial::createShader(QSGRendererInterface::Rend
 int TerminalCellMaterial::compare(const QSGMaterial *other) const
 {
     // The two pages of one atlas always go together.
+    const auto *rhs = static_cast<const TerminalCellMaterial *>(other);
     const qint64 left = m_mask->comparisonKey();
-    const qint64 right = static_cast<const TerminalCellMaterial *>(other)->m_mask->comparisonKey();
-    return left == right ? 0 : left < right ? -1 : 1;
+    const qint64 right = rhs->m_mask->comparisonKey();
+    if (left != right) return left < right ? -1 : 1;
+    return int(m_blinkVisible) - int(rhs->m_blinkVisible);
 }
 
 TerminalCellRasterizer::TerminalCellRasterizer(std::shared_ptr<const TerminalGlyphAtlas> atlas)
@@ -232,8 +247,8 @@ TerminalCellRasterizer::TerminalCellRasterizer(std::shared_ptr<const TerminalGly
     m_colors.fill(Qt::transparent);
 }
 
-QImage TerminalCellRasterizer::paint(const QVector<TerminalCellVertex> &vertices, const QVector<quint16> &indices,
-                                     qreal devicePixelRatio, QRectF *bounds)
+QImage TerminalCellRasterizer::paint(const QVector<TerminalCellVertex> &vertices, const QVector<quint32> &indices,
+                                     qreal devicePixelRatio, QRectF *bounds, bool blinkVisible)
 {
     const auto mirror = [this](TerminalGlyphAtlas::Page page, QImage &texels, quint64 &revision) {
         const int depth = texels.depth() / 8;
@@ -253,6 +268,7 @@ QImage TerminalCellRasterizer::paint(const QVector<TerminalCellVertex> &vertices
     float right = std::numeric_limits<float>::lowest();
     float bottom = right;
     for (const TerminalCellVertex &vertex : vertices) {
+        if (!blinkVisible && vertex.blink != 0) continue;
         left = std::min(left, vertex.x * dpr);
         top = std::min(top, vertex.y * dpr);
         right = std::max(right, vertex.x * dpr);
@@ -285,6 +301,7 @@ QImage TerminalCellRasterizer::paint(const QVector<TerminalCellVertex> &vertices
     for (qsizetype index = 0; index + 2 < indices.size(); index += 3) {
         const TerminalCellVertex *corner[3] = {&vertices.at(indices.at(index)), &vertices.at(indices.at(index + 1)),
                                                &vertices.at(indices.at(index + 2))};
+        if (!blinkVisible && corner[0]->blink != 0) continue;
         const bool field = corner[0]->field != 0;
         const bool color = corner[0]->color != 0;
         float x[3];

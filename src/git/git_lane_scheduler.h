@@ -6,7 +6,6 @@
 #include <QObject>
 #include <QProcess>
 #include <QStringList>
-#include <QTimer>
 
 #include <functional>
 
@@ -44,7 +43,7 @@ public:
     void invalidateResults();
     // True while killed processes are still unwinding.
     bool cancelAll();
-    // Forgets queues, temp output and busy state; running processes are left
+    // Forgets queues, buffered output and busy state; running processes are left
     // to finish.
     void reset();
 
@@ -58,8 +57,6 @@ public:
     // instead of chaining.
     bool refreshQueued() const;
     bool outputLimitExceeded(Lane lane) const;
-    // History output goes to a temp file; the caller deletes it once read.
-    QString takeStdoutFile(Lane lane);
 
     void setLaneBusy(Lane lane, bool value, const QString &operation = {});
     void finishLaneTask(Lane lane, const QString &operation,
@@ -91,7 +88,6 @@ private:
         QList<PendingGit> queue;
         QByteArray stdoutBytes;
         QByteArray stderrBytes;
-        QString stdoutFile;
         // The lane's busy task. A queued visible request takes it over while
         // another process still runs; runningOperation names that process.
         QString operation;
@@ -127,8 +123,7 @@ private:
     void failStart(Lane lane);
     void startNextQueued(Lane lane);
     void dropQueue(Lane lane, const QString &message);
-    void removeStdoutFile(LaneState &lane);
-    void checkOutputFileLimits();
+    static void releaseBuffers(LaneState &lane);
     // Before a supersede, so busy can never leak.
     void settleSupersededBusy(Lane lane);
     void emitLaneProgressFinished(Lane lane, const QString &operation,
@@ -139,7 +134,4 @@ private:
     LaneState m_lanes[int(Lane::Count)];
     bool m_busy = false;
     quint64 m_generation = 0;
-    // History stdout goes to a file the in-memory limit cannot see; polled so
-    // a huge repository cannot fill the temp volume.
-    QTimer m_outputFileWatchdog;
 };

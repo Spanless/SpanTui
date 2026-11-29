@@ -33,12 +33,12 @@ macOS（Apple Silicon，本机构建，不签名、不公证、无 CI）与 Wind
 - **启动**：命令行按 `QProcess::splitCommand` 拆分（与 Windows 的 MSVC 规则不同）；裸程序名按 PATH 查找；工作目录不存在时启动失败，为空时取主目录。
 - **子进程**（`fork` 之后只调用异步信号安全函数）：恢复信号掩码与全部信号处置，设置 `IUTF8`，切换目录后 `execve`；失败的 `errno` 经 `CLOEXEC` 管道报告给父进程，`start()` 返回系统错误文本。
 - **环境**：继承进程环境，去掉其他终端的会话变量（`TERM_SESSION_ID`、`ITERM_SESSION_ID`、`LC_TERMINAL*`），设置 `TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM`、`COLORFGBG`；三个区域变量都没有时补 `LANG=<系统区域>.UTF-8`；最后叠加调用方的变量。
-- **I/O**：主端非阻塞；I/O 线程以 `select()` 等待主端与唤醒管道（macOS 的 `poll()` 不支持设备文件），写入积压上限 1 MiB；等待线程阻塞在 `waitpid`。退出码在最后一段输出之后回调；被信号终止时为 `128 + 信号`。`select()` 非 `EINTR` 失败时会话按挂断结束：停止写入、挂断子进程，宽限后 `SIGKILL`，仍照常回调退出。
+- **I/O**：主端非阻塞，全部活跃会话共享一个按需启停的单线程 `kqueue` 多路复用器（活跃会话由 0 增至 1 时启动工作线程，归零时退出），以 `EVFILT_READ` 读输出、按需一次性 `EVFILT_WRITE` 续写积压、`EVFILT_PROC`（`NOTE_EXIT`）监听子进程退出并以 `EVFILT_USER` 唤醒，不占额外唤醒管道且无 `FD_SETSIZE` 上限。写入优先走直接非阻塞写快路径（写入积压上限 1 MiB），仅在 `EAGAIN` 时才注册 `EVFILT_WRITE`；启动注册后立即非阻塞 `waitpid` 避免极快退出的子进程漏收退出事件。退出码在排空剩余输出之后回调；被信号终止时为 `128 + 信号`。`kevent()` 非 `EINTR` 失败时活跃会话按挂断结束：停止写入、挂断子进程，宽限后 `SIGKILL`，仍照常回调退出。
 - **中断**：丢弃积压写入并写入 `^C`，由行规程向前台作业发 `SIGINT`。
 - **停止**：关闭主端前先记下前台进程组（`tcgetpgrp`），向 shell 的进程组与前台作业的进程组发 `SIGHUP`、关闭主端，250 ms 后 shell 仍在则 `SIGKILL`，并对与 shell 不同的前台作业进程组同样 `SIGKILL`——忽略 `SIGHUP` 的前台作业（`set -m` 下的作业不在 shell 的进程组）不会残留；`stop()` 之后不再回调退出。
 - **按键**：Qt 在 macOS 上把 ⌘ 报为 Control、Control 报为 Meta；终端在 `translateKey` 换回物理修饰键（未设置 `AA_MacDontSwapCtrlAndMeta` 时），⌘ 组合键留给应用快捷键，未绑定终端动作的 ⌘ 组合键不经 ShortcutOverride 认领，菜单栏的键等价项（⌘Q 退出、⌘H 隐藏）在终端获焦时照常生效，Option 组合出字符时作为文本输入。
 
-测试：`mac_pty_process_test`（回显、初始尺寸与调整、工作目录、环境、退出码与信号退出、中断、停止、停止时结束忽略挂断的前台作业、启动失败）。
+测试：`mac_pty_process_test`（回显、初始尺寸与调整、工作目录、环境、退出码与信号退出、中断、停止、停止时结束忽略挂断的前台作业、启动失败、多会话并发共享多路复用器）。
 
 ## 3. 凭据保护的局限
 
