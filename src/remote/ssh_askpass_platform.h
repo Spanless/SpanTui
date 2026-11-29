@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QString>
+#include <QStringList>
 
 // Operating-system side of the askpass bridge (ssh_askpass.cpp). The helper
 // runs before any Qt application object exists, so none of this needs one.
@@ -23,5 +24,10 @@ QString promptArgument(int argc, char **argv);
 bool exchange(const QString &endpoint, const QByteArray &request, QByteArray *reply);
 
 bool writeStandardOutput(const QByteArray &bytes);
+
+// Formats a program and argv into the single command line the platform's
+// terminal backend parses (Windows: CreateProcess / MSVC rules; macOS:
+// QProcess::splitCommand).
+QString terminalProcessCommandLine(const QString &program, const QStringList &arguments);
 
 } // namespace span::remote::askpass_platform

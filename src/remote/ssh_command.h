@@ -45,6 +45,10 @@ QStringList sftpBatchArguments(const SshEndpoint &endpoint);
 
 // CreateProcess command line with MSVC argv quoting.
 QString windowsCommandLine(const QString &program, const QStringList &arguments);
+// Command line formatted for Qt's QProcess::splitCommand (used by macOS PTY
+// launch): wraps empty or whitespace/quote-containing tokens in `"..."` and
+// encodes literal `"` as `"""` without backslash escaping.
+QString posixSplitCommandLine(const QString &program, const QStringList &arguments);
 // Single-quoted POSIX shell word.
 QString shellQuote(const QString &value);
 // Double-quoted sftp batch word; only " and \ are escaped. sftp itself

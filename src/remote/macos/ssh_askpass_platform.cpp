@@ -1,5 +1,7 @@
 #include "remote/ssh_askpass_platform.h"
 
+#include "remote/ssh_command.h"
+
 #include <QFile>
 
 #include <cerrno>
@@ -82,6 +84,11 @@ bool exchange(const QString &endpoint, const QByteArray &request, QByteArray *re
 bool writeStandardOutput(const QByteArray &bytes)
 {
     return writeAll(STDOUT_FILENO, bytes);
+}
+
+QString terminalProcessCommandLine(const QString &program, const QStringList &arguments)
+{
+    return posixSplitCommandLine(program, arguments);
 }
 
 } // namespace span::remote::askpass_platform

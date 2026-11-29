@@ -20,6 +20,9 @@ constexpr quint16 kVirtualKeyDown = 0x28;
 constexpr quint16 kScanCodeUp = 0x48;
 constexpr quint16 kScanCodeDown = 0x50;
 
+constexpr Qt::KeyboardModifiers kProtocolModifiers =
+    Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier;
+
 // The macOS (cocoa) platform plugin reports Command as Ctrl and Control as
 // Meta, so that portable "Ctrl+…" shortcuts mean Command there. Strokes
 // carry the physical keys: Ctrl is Control, Meta is Command (Super). Option
@@ -29,9 +32,9 @@ bool cocoaKeyboard()
     return QGuiApplication::platformName() == QLatin1String("cocoa");
 }
 
-Qt::KeyboardModifiers physicalModifiers(Qt::KeyboardModifiers modifiers)
+Qt::KeyboardModifiers physicalModifiers(Qt::KeyboardModifiers modifiers, bool cocoa = cocoaKeyboard())
 {
-    if (!cocoaKeyboard() || QCoreApplication::testAttribute(Qt::AA_MacDontSwapCtrlAndMeta)) {
+    if (!cocoa || QCoreApplication::testAttribute(Qt::AA_MacDontSwapCtrlAndMeta)) {
         return modifiers;
     }
     const bool command = modifiers.testFlag(Qt::ControlModifier);
@@ -246,6 +249,16 @@ TerminalMouseButton TerminalInputRouting::mouseButton(Qt::MouseButton button)
     return TerminalMouseButton::Left;
 }
 
+Qt::KeyboardModifiers TerminalInputRouting::physicalMouseModifiers(Qt::KeyboardModifiers modifiers)
+{
+    return physicalMouseModifiers(modifiers, cocoaKeyboard());
+}
+
+Qt::KeyboardModifiers TerminalInputRouting::physicalMouseModifiers(Qt::KeyboardModifiers modifiers, bool cocoa)
+{
+    return physicalModifiers(modifiers, cocoa) & kProtocolModifiers;
+}
+
 std::optional<TerminalKeyStroke> TerminalInputRouting::translateKey(const QKeyEvent *event,
                                                                    bool altGrActive,
                                                                    TerminalKeyEvent keyEvent)
@@ -256,8 +269,7 @@ std::optional<TerminalKeyStroke> TerminalInputRouting::translateKey(const QKeyEv
     TerminalKeyStroke result;
     result.event = keyEvent;
     result.native = nativeKey(event);
-    result.modifiers = physicalModifiers(event->modifiers())
-        & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+    result.modifiers = physicalModifiers(event->modifiers()) & kProtocolModifiers;
     TerminalKey key = TerminalKey::Enter;
     if (functionalKey(event->key(), &key, &result.functionNumber)) {
         if (event->key() == Qt::Key_Backtab) {

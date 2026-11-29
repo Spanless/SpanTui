@@ -1,5 +1,6 @@
 #include "terminal/render/terminal_input_routing.h"
 
+#include <QCoreApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QtTest>
@@ -64,6 +65,18 @@ QStringList strokeSummaries(const QVector<TerminalKeyStroke> &strokes)
     return summaries;
 }
 
+struct ScopedDontSwapCtrlAndMeta final {
+    explicit ScopedDontSwapCtrlAndMeta(bool enabled)
+        : m_previous(QCoreApplication::testAttribute(Qt::AA_MacDontSwapCtrlAndMeta))
+    {
+        QCoreApplication::setAttribute(Qt::AA_MacDontSwapCtrlAndMeta, enabled);
+    }
+    ~ScopedDontSwapCtrlAndMeta() { QCoreApplication::setAttribute(Qt::AA_MacDontSwapCtrlAndMeta, m_previous); }
+
+private:
+    bool m_previous = false;
+};
+
 } // namespace
 
 class TerminalInputRoutingTest final : public QObject {
@@ -84,6 +97,9 @@ private slots:
     void leavesUnboundSuperChordsToTheSystem();
     void mouseStaysLocalUnlessProgramTracksIt();
     void mapsMouseButtons();
+    void mapsPhysicalMouseModifiers_data();
+    void mapsPhysicalMouseModifiers();
+    void physicalMouseModifiersRespectDontSwapAttribute();
     void marksKeypadKeys();
     void scrollsAlternateScreenWithCursorKeys();
 };
@@ -449,6 +465,56 @@ void TerminalInputRoutingTest::mapsMouseButtons()
     QCOMPARE(int(TerminalInputRouting::mouseButton(Qt::MiddleButton)), int(TerminalMouseButton::Middle));
     QCOMPARE(int(TerminalInputRouting::mouseButton(Qt::RightButton)), int(TerminalMouseButton::Right));
     QCOMPARE(int(TerminalInputRouting::mouseButton(Qt::BackButton)), int(TerminalMouseButton::Left));
+}
+
+void TerminalInputRoutingTest::mapsPhysicalMouseModifiers_data()
+{
+    QTest::addColumn<Qt::KeyboardModifiers>("reported");
+    QTest::addColumn<bool>("cocoa");
+    QTest::addColumn<Qt::KeyboardModifiers>("expected");
+
+    const Qt::KeyboardModifiers none = Qt::NoModifier;
+    const Qt::KeyboardModifiers shift = Qt::ShiftModifier;
+    const Qt::KeyboardModifiers ctrl = Qt::ControlModifier;
+    const Qt::KeyboardModifiers alt = Qt::AltModifier;
+    const Qt::KeyboardModifiers meta = Qt::MetaModifier;
+    const Qt::KeyboardModifiers extra = Qt::KeypadModifier | Qt::GroupSwitchModifier;
+
+    // Cocoa swaps Command (reported as Ctrl) and Control (reported as Meta).
+    QTest::newRow("cocoa-control-to-meta") << ctrl << true << meta;
+    QTest::newRow("cocoa-meta-to-control") << meta << true << ctrl;
+    QTest::newRow("cocoa-combo-strips-extra") << (meta | shift | alt | extra) << true << (ctrl | shift | alt);
+    QTest::newRow("cocoa-both-swapped") << (ctrl | meta) << true << (ctrl | meta);
+    QTest::newRow("cocoa-none") << none << true << none;
+    // Non-Cocoa platforms already report physical keys; non-protocol flags are masked.
+    QTest::newRow("non-cocoa-control") << (ctrl | extra) << false << ctrl;
+    QTest::newRow("non-cocoa-meta") << (meta | shift | extra) << false << (meta | shift);
+}
+
+void TerminalInputRoutingTest::mapsPhysicalMouseModifiers()
+{
+    QFETCH(Qt::KeyboardModifiers, reported);
+    QFETCH(bool, cocoa);
+    QFETCH(Qt::KeyboardModifiers, expected);
+    const ScopedDontSwapCtrlAndMeta allowSwap(false);
+    QCOMPARE(TerminalInputRouting::physicalMouseModifiers(reported, cocoa).toInt(), expected.toInt());
+}
+
+void TerminalInputRoutingTest::physicalMouseModifiersRespectDontSwapAttribute()
+{
+    // Platform-independent flags pass through the default overload unchanged.
+    QCOMPARE(TerminalInputRouting::physicalMouseModifiers(Qt::ShiftModifier | Qt::AltModifier | Qt::KeypadModifier
+                                                          | Qt::GroupSwitchModifier)
+                 .toInt(),
+             (Qt::ShiftModifier | Qt::AltModifier).toInt());
+
+    const ScopedDontSwapCtrlAndMeta keepPhysical(true);
+    QCOMPARE(TerminalInputRouting::physicalMouseModifiers(Qt::ControlModifier, true).toInt(),
+             Qt::KeyboardModifiers(Qt::ControlModifier).toInt());
+    QCOMPARE(TerminalInputRouting::physicalMouseModifiers(Qt::MetaModifier, true).toInt(),
+             Qt::KeyboardModifiers(Qt::MetaModifier).toInt());
+    QCOMPARE(TerminalInputRouting::physicalMouseModifiers(Qt::MetaModifier | Qt::KeypadModifier, true).toInt(),
+             Qt::KeyboardModifiers(Qt::MetaModifier).toInt());
 }
 
 void TerminalInputRoutingTest::marksKeypadKeys()

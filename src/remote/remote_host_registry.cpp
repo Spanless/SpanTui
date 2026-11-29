@@ -5,6 +5,7 @@
 #include "platform/credential_protection.h"
 #include "remote/remote_host_context.h"
 #include "remote/ssh_askpass.h"
+#include "remote/ssh_askpass_platform.h"
 
 #include <QDebug>
 #include <QDir>
@@ -444,7 +445,7 @@ QString RemoteHostRegistry::terminalCommandLine(const QString &hostId) const
     if (program.isEmpty()) {
         program = core::executableFileName(core::toolId(core::ExternalTool::Ssh));
     }
-    return windowsCommandLine(program, sshTerminalArguments(launchEndpoint(m_hosts.at(row))));
+    return askpass_platform::terminalProcessCommandLine(program, sshTerminalArguments(launchEndpoint(m_hosts.at(row))));
 }
 
 QVariantMap RemoteHostRegistry::terminalEnvironment(const QString &hostId)

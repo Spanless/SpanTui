@@ -1,9 +1,11 @@
 #include "remote/remote_transfer_queue.h"
+#include "remote/ssh_askpass_platform.h"
 #include "remote/ssh_command.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -25,6 +27,9 @@ private slots:
     void shellArgumentsRunPosixShellWithoutTty();
     void sftpKeepsAskpassUsableInBatchMode();
     void windowsCommandLineQuotesLikeMsvc();
+    void posixSplitCommandLineFormatsTokens();
+    void posixSplitCommandLineRoundTrips_data();
+    void posixSplitCommandLineRoundTrips();
     void shellQuoteSurvivesSingleQuotes();
     void sftpBracketsIpv6Hosts();
     void sftpQuoteEscapesOnlyQuoteAndBackslash();
@@ -183,6 +188,53 @@ void SshCommandTest::windowsCommandLineQuotesLikeMsvc()
     // Backslashes before a quote and at the end are doubled.
     QCOMPARE(windowsCommandLine(QStringLiteral("x"), {QStringLiteral("a\\\"b"), QStringLiteral("c d\\")}),
              QStringLiteral("x \"a\\\\\\\"b\" \"c d\\\\\""));
+}
+
+void SshCommandTest::posixSplitCommandLineFormatsTokens()
+{
+    QCOMPARE(posixSplitCommandLine(QStringLiteral("/usr/bin/ssh"), {QStringLiteral("-p"), QStringLiteral("22")}),
+             QStringLiteral("/usr/bin/ssh -p 22"));
+    QCOMPARE(posixSplitCommandLine(QStringLiteral("/Users/a b/ssh"), {QStringLiteral("a b"), QString()}),
+             QStringLiteral("\"/Users/a b/ssh\" \"a b\" \"\""));
+    // QProcess::splitCommand uses triple quotes for literal `"` and treats `\`
+    // as a plain character (unlike MSVC rules, backslashes are never doubled).
+    QCOMPARE(posixSplitCommandLine(QStringLiteral("x"), {QStringLiteral("a\\\"b"), QStringLiteral("c d\\")}),
+             QStringLiteral("x \"a\\\"\"\"b\" \"c d\\\""));
+    QCOMPARE(askpass_platform::terminalProcessCommandLine(QStringLiteral("ssh"),
+                                                          {QStringLiteral("-p"), QStringLiteral("22")}),
+             QStringLiteral("ssh -p 22"));
+}
+
+void SshCommandTest::posixSplitCommandLineRoundTrips_data()
+{
+    QTest::addColumn<QString>("program");
+    QTest::addColumn<QStringList>("arguments");
+
+    QTest::newRow("plain") << QStringLiteral("/usr/bin/ssh")
+                           << QStringList{QStringLiteral("-p"), QStringLiteral("22"), QStringLiteral("--"),
+                                          QStringLiteral("host")};
+    QTest::newRow("spaces-and-tabs") << QStringLiteral("/Users/me/My Tools/ssh")
+                                     << QStringList{QStringLiteral("-i"),
+                                                    QStringLiteral("/Users/me/key dir/id\ted25519"),
+                                                    QStringLiteral("hello world")};
+    QTest::newRow("embedded-and-edge-quotes")
+        << QStringLiteral("ssh")
+        << QStringList{QStringLiteral("a\"b"), QStringLiteral("\"lead"), QStringLiteral("trail\""),
+                       QStringLiteral("\"\""), QStringLiteral("\" \""),  QStringLiteral("\"")};
+    QTest::newRow("backslashes-and-single-quotes")
+        << QStringLiteral("/opt/bin/ssh")
+        << QStringList{QStringLiteral("a\\\"b"), QStringLiteral("c d\\"), QStringLiteral("it's"),
+                       QStringLiteral("'single'"), QStringLiteral("path\\\\dir\\")};
+}
+
+void SshCommandTest::posixSplitCommandLineRoundTrips()
+{
+    QFETCH(QString, program);
+    QFETCH(QStringList, arguments);
+    const QString commandLine = posixSplitCommandLine(program, arguments);
+    QStringList expected{program};
+    expected += arguments;
+    QCOMPARE(QProcess::splitCommand(commandLine), expected);
 }
 
 void SshCommandTest::shellQuoteSurvivesSingleQuotes()

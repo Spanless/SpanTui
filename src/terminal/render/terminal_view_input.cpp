@@ -483,8 +483,9 @@ void TerminalView::wheelEvent(QWheelEvent *event)
         const TerminalViewportCell point = liveCellAt(event->position());
         // Qt reports a leftward tilt as a positive x delta.
         const TerminalMouseButton button = steps > 0 ? TerminalMouseButton::WheelLeft : TerminalMouseButton::WheelRight;
+        const int modifiers = int(TerminalInputRouting::physicalMouseModifiers(event->modifiers()));
         for (int index = 0; index < std::abs(steps); ++index) {
-            m_session->sendMouseButton(int(button), true, point.row, point.column, int(event->modifiers()));
+            m_session->sendMouseButton(int(button), true, point.row, point.column, modifiers);
         }
         event->accept();
         return;
@@ -502,8 +503,9 @@ void TerminalView::wheelEvent(QWheelEvent *event)
         m_protocolWheelStepRemainder -= steps;
         const TerminalViewportCell point = liveCellAt(event->position());
         const TerminalMouseButton button = steps > 0 ? TerminalMouseButton::WheelUp : TerminalMouseButton::WheelDown;
+        const int modifiers = int(TerminalInputRouting::physicalMouseModifiers(event->modifiers()));
         for (int index = 0; index < std::abs(steps); ++index) {
-            m_session->sendMouseButton(int(button), true, point.row, point.column, int(event->modifiers()));
+            m_session->sendMouseButton(int(button), true, point.row, point.column, modifiers);
         }
         event->accept();
         return;
@@ -808,8 +810,9 @@ void TerminalView::forwardMouse(QMouseEvent *event, bool pressed)
 {
     if (!ownsRenderConsumer()) return;
     const TerminalViewportCell point = liveCellAt(event->position());
+    const int modifiers = int(TerminalInputRouting::physicalMouseModifiers(event->modifiers()));
     if (event->button() == Qt::NoButton) {
-        m_session->sendMouseMove(point.row, point.column, int(event->modifiers()));
+        m_session->sendMouseMove(point.row, point.column, modifiers);
         return;
     }
     const TerminalMouseButton button = TerminalInputRouting::mouseButton(event->button());
@@ -819,7 +822,7 @@ void TerminalView::forwardMouse(QMouseEvent *event, bool pressed)
         // a left click.
         return;
     }
-    m_session->sendMouseButton(int(button), pressed, point.row, point.column, int(event->modifiers()));
+    m_session->sendMouseButton(int(button), pressed, point.row, point.column, modifiers);
 }
 
 QString TerminalView::linkAt(const GridPoint &point) const
@@ -839,7 +842,8 @@ void TerminalView::hoverMoveEvent(QHoverEvent *event)
     setCursor(linkAt(pointAt(event->position())).isEmpty() ? Qt::IBeamCursor : Qt::PointingHandCursor);
     if (!useLocalMouse(event) && m_session) {
         const TerminalViewportCell point = liveCellAt(event->position());
-        m_session->sendMouseMove(point.row, point.column, int(event->modifiers()));
+        m_session->sendMouseMove(point.row, point.column,
+                                 int(TerminalInputRouting::physicalMouseModifiers(event->modifiers())));
     }
     event->accept();
 }

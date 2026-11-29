@@ -3,11 +3,13 @@
 #include "git_test_support.h"
 
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 #include <QVariantMap>
 
 using span::tests::git::importCommits;
@@ -154,6 +156,25 @@ void requestBaseContentWhileLoading(GitRepositoryService &service, bool *request
             service.requestBaseContent(QDir(service.repositoryRoot()).filePath(QStringLiteral("tracked.txt")));
         }
     });
+}
+
+// Waits on a real event loop until `predicate()` holds or `timeoutMs` elapses.
+// QTest::qWaitFor sleeps 10 ms between processEvents() ticks, which throttles
+// POSIX QProcess pipe reads to one 64 KiB chunk per tick on >16 MiB diffs.
+template <typename Predicate> bool waitForDiffLines(GitRepositoryService &service, Predicate &&predicate, int timeoutMs)
+{
+    if (predicate()) return true;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    const auto connection = QObject::connect(&service, &GitRepositoryService::diffLinesChanged, &loop, [&]() {
+        if (predicate()) loop.quit();
+    });
+    timer.start(timeoutMs);
+    loop.exec();
+    QObject::disconnect(connection);
+    return predicate();
 }
 
 } // namespace
@@ -707,9 +728,11 @@ void GitRepositoryReadTest::servesDiffBodiesBeforeFirstCommit()
     service.refresh();
     GIT_TRY_VERIFY(!service.busy(), 5000);
     service.requestDiffLines(changes, {QStringLiteral("staged.txt"), QStringLiteral("crlf.txt")});
-    GIT_TRY_VERIFY(
-        body(changes, QStringLiteral("crlf.txt")).value(QStringLiteral("tooLarge")).toBool(), 5000);
-    GIT_TRY_VERIFY(lines(changes, QStringLiteral("staged.txt")).size() >= 2, 5000);
+    QVERIFY(waitForDiffLines(
+        service, [&]() { return body(changes, QStringLiteral("crlf.txt")).value(QStringLiteral("tooLarge")).toBool(); },
+        5000));
+    QVERIFY(
+        waitForDiffLines(service, [&]() { return lines(changes, QStringLiteral("staged.txt")).size() >= 2; }, 5000));
     QVERIFY(lines(changes, QStringLiteral("crlf.txt")).isEmpty());
 }
 
