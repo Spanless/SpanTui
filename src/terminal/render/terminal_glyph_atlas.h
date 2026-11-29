@@ -2,7 +2,6 @@
 
 #include "terminal/render/terminal_font_set.h"
 #include "terminal/render/terminal_glyph_rasterizer.h"
-#include "terminal/render/terminal_row_layout.h"
 
 #include <QFont>
 #include <QHash>
@@ -14,8 +13,6 @@
 
 #include <memory>
 #include <optional>
-
-class QThreadPool;
 
 namespace span::terminal {
 
@@ -78,18 +75,22 @@ private:
     Sheet m_sheets[2];
 };
 
-// One per preparer; not thread-safe (the atlas it hands out is). The thread
-// that uses it must destroy it: its rasterizer holds that thread's fonts.
+// Shared across preparers on the preparation thread per (font, DPR, metrics);
+// not thread-safe (the atlas it hands out is). The thread that acquires and
+// uses a cache must also release it: its rasterizer holds that thread's fonts.
 class TerminalGlyphCache final {
 public:
     TerminalGlyphCache();
     ~TerminalGlyphCache();
 
+    // Preparation-thread shared cache keyed by font, DPR and cell metrics.
+    static std::shared_ptr<TerminalGlyphCache> acquire(const TerminalFontSet &fonts);
+
     void setFonts(const TerminalFontSet &fonts);
 
-    // Rasterizes missing glyphs, on several threads when there are many.
+    // Rasterizes missing glyphs, on a shared helper pool when there are many.
     // May replace the atlas.
-    void load(const QVector<const TerminalRowLayout *> &rows);
+    void load(const QVector<TerminalGlyphCell> &cells);
 
     // May replace the atlas.
     const TerminalGlyph &glyph(const TerminalGlyphCell &cell);
@@ -129,7 +130,6 @@ private:
 
     TerminalFontSet m_fonts;
     std::optional<TerminalGlyphRasterizer> m_rasterizer;
-    std::unique_ptr<QThreadPool> m_pool;
     std::shared_ptr<TerminalGlyphAtlas> m_atlas;
     QVector<QFont> m_fontTable;
     int m_lastFont = -1;

@@ -45,7 +45,7 @@ askpass 管道无法监听时（告警），ssh 用自己的控制台提示：�
 
 ## 4. 远程终端
 
-`WorkspaceController::createRemoteSession(hostId)` 新建会话。`connectSessionTerminals` 为远程作用域注入 `commandLine`（MSVC 引号规则）与 `environment`（askpass 变量 + `TERM=xterm-256color`，服务器通常没有本地终端的 terminfo）。`hostsChanged` 时 `TerminalManager::synchronize` 更新会话的启动参数，运行中进程不受影响，重连即用新端点。
+`WorkspaceController::createRemoteSession(hostId)` 新建会话。`connectSessionTerminals` 为远程作用域注入 `commandLine`（Windows 按 MSVC 引号规则、macOS 按 `QProcess::splitCommand` 规则，经 `askpass_platform::terminalProcessCommandLine` 分发）与 `environment`（askpass 变量 + `TERM=xterm-256color`，服务器通常没有本地终端的 terminfo）。`hostsChanged` 时 `TerminalManager::synchronize` 更新会话的启动参数，运行中进程不受影响，重连即用新端点。
 
 ## 5. 远程文件浏览
 

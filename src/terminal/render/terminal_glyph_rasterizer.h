@@ -1,19 +1,32 @@
 #pragma once
 
 #include "terminal/render/terminal_font_set.h"
-#include "terminal/render/terminal_row_layout.h"
 
+#include <QFont>
 #include <QHash>
 #include <QImage>
 #include <QPoint>
 #include <QRawFont>
 #include <QRectF>
+#include <QString>
 
 #include <optional>
 
 class QTextLayout;
 
 namespace span::terminal {
+
+struct TerminalGlyphCell {
+    QString text;
+    QFont font;
+    QRectF cell;
+    int columns = 1;
+};
+
+struct TerminalCustomGlyph {
+    QString text;
+    QRectF cell;
+};
 
 // Where a cell's glyph is drawn, relative to the cell's top-left corner, and
 // which atlas texels it shows. An empty quad draws nothing.

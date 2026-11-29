@@ -12,9 +12,86 @@ endif()
 
 find_program(SPANTUI_SCCACHE_EXECUTABLE NAMES sccache)
 if(SPANTUI_SCCACHE_EXECUTABLE)
-    set(CMAKE_C_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
-    message(STATUS "Compiler cache: ${SPANTUI_SCCACHE_EXECUTABLE}")
+    if("$ENV{SPANTUI_SCCACHE}" STREQUAL "external")
+        set(CMAKE_C_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
+        if(APPLE)
+            set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
+        endif()
+        message(STATUS "Compiler cache: ${SPANTUI_SCCACHE_EXECUTABLE} (external)")
+    else()
+        # sccache unpacks the originating checkout's cached -MF depfile verbatim on
+        # cross-worktree hits, which would make Ninja record headers from another
+        # checkout in .ninja_deps. Wrap sccache in a tiny native launcher that
+        # rewrites foreign source/build prefixes back to this checkout before Ninja
+        # ingests the depfile.
+        set(_spantui_launcher_src "${CMAKE_CURRENT_SOURCE_DIR}/tools/sccache_launcher.cpp")
+        set(_spantui_launcher_hdr "${CMAKE_CURRENT_SOURCE_DIR}/tools/sccache_launcher_core.h")
+        set(_spantui_launcher_bin
+            "${CMAKE_BINARY_DIR}/CMakeFiles/spantui-sccache-launcher${CMAKE_EXECUTABLE_SUFFIX}")
+        set(_spantui_launcher_rebuild FALSE)
+        if(NOT EXISTS "${_spantui_launcher_bin}")
+            set(_spantui_launcher_rebuild TRUE)
+        elseif("${_spantui_launcher_src}" IS_NEWER_THAN "${_spantui_launcher_bin}"
+               OR "${_spantui_launcher_hdr}" IS_NEWER_THAN "${_spantui_launcher_bin}")
+            set(_spantui_launcher_rebuild TRUE)
+        endif()
+        if(_spantui_launcher_rebuild)
+            file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/CMakeFiles")
+            set(_spantui_launcher_cmd "${CMAKE_CXX_COMPILER}" -std=c++17 -O2)
+            if(MINGW)
+                list(APPEND _spantui_launcher_cmd -static-libgcc -static-libstdc++)
+            endif()
+            list(APPEND _spantui_launcher_cmd "${_spantui_launcher_src}" -o "${_spantui_launcher_bin}")
+            if(WIN32)
+                list(APPEND _spantui_launcher_cmd -lshell32)
+            endif()
+            execute_process(
+                COMMAND ${_spantui_launcher_cmd}
+                RESULT_VARIABLE _spantui_launcher_rc
+                ERROR_VARIABLE _spantui_launcher_err
+            )
+            if(NOT _spantui_launcher_rc EQUAL 0)
+                message(FATAL_ERROR "Failed to build spantui-sccache-launcher: ${_spantui_launcher_err}")
+            endif()
+        endif()
+
+        if(NOT "$ENV{SCCACHE_DIR}" STREQUAL "")
+            file(TO_CMAKE_PATH "$ENV{SCCACHE_DIR}" _spantui_sccache_dir)
+            set(_spantui_basedirs_file "${_spantui_sccache_dir}/spantui-basedirs.txt")
+            set(_spantui_basedirs_content "")
+            if(EXISTS "${_spantui_basedirs_file}")
+                file(READ "${_spantui_basedirs_file}" _spantui_basedirs_content)
+            endif()
+            string(REPLACE "\r\n" "\n" _spantui_basedirs_lines "${_spantui_basedirs_content}")
+            string(REPLACE "\n" ";" _spantui_basedirs_list "${_spantui_basedirs_lines}")
+            set(_spantui_append_lines "")
+            foreach(_spantui_entry "S ${CMAKE_SOURCE_DIR}" "B ${CMAKE_BINARY_DIR}")
+                list(FIND _spantui_basedirs_list "${_spantui_entry}" _spantui_found)
+                if(_spantui_found EQUAL -1)
+                    string(APPEND _spantui_append_lines "${_spantui_entry}\n")
+                endif()
+            endforeach()
+            if(NOT "${_spantui_append_lines}" STREQUAL "")
+                file(MAKE_DIRECTORY "${_spantui_sccache_dir}")
+                file(APPEND "${_spantui_basedirs_file}" "${_spantui_append_lines}")
+            endif()
+        endif()
+
+        set(_spantui_launcher_list
+            "${_spantui_launcher_bin}"
+            "--source-dir=${CMAKE_SOURCE_DIR}"
+            "--binary-dir=${CMAKE_BINARY_DIR}"
+            "--"
+            "${SPANTUI_SCCACHE_EXECUTABLE}"
+        )
+        set(CMAKE_C_COMPILER_LAUNCHER "${_spantui_launcher_list}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${_spantui_launcher_list}")
+        if(APPLE)
+            set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${_spantui_launcher_list}")
+        endif()
+        message(STATUS "Compiler cache: ${SPANTUI_SCCACHE_EXECUTABLE} (depfile-rewriting launcher)")
+    endif()
 else()
     message(STATUS "Compiler cache: none (sccache not on PATH)")
 endif()
@@ -601,6 +678,20 @@ spantui_add_library_test(update_service_test
     tests/update/update_service_test.cpp LIBS SpanUpdate)
 spantui_add_library_test(product_paths_test
     tests/core/product_paths_test.cpp LIBS SpanCore)
+
+add_executable(spantui_sccache_launcher tools/sccache_launcher.cpp)
+set_target_properties(spantui_sccache_launcher PROPERTIES
+    WIN32_EXECUTABLE FALSE
+    AUTOMOC OFF
+    AUTORCC OFF
+)
+if(WIN32)
+    target_link_libraries(spantui_sccache_launcher PRIVATE shell32)
+endif()
+spantui_add_library_test(sccache_launcher_test
+    tests/core/sccache_launcher_test.cpp LIBS SpanCore)
+target_include_directories(sccache_launcher_test PRIVATE tools)
+add_dependencies(sccache_launcher_test spantui_sccache_launcher)
 spantui_add_library_test(gpu_engine_metrics_test
     tests/monitoring/gpu_engine_metrics_test.cpp LIBS SpanMonitoring)
 spantui_add_library_test(resource_monitor_test
@@ -640,7 +731,6 @@ spantui_add_terminal_test(terminal_core_worker_test tests/terminal/terminal_core
 spantui_add_terminal_test(terminal_manager_test tests/terminal/terminal_manager_test.cpp)
 spantui_add_terminal_test(terminal_input_routing_test tests/terminal/terminal_input_routing_test.cpp)
 spantui_add_terminal_test(terminal_paste_test tests/terminal/terminal_paste_test.cpp)
-spantui_add_terminal_test(terminal_session_input_test tests/terminal/terminal_session_input_test.cpp)
 
 spantui_add_library_test(markdown_gfm_adapter_test
     tests/markdown/markdown_gfm_adapter_test.cpp LIBS SpanDocuments)
@@ -743,8 +833,8 @@ endif()
 set(SPANTUI_CORE_TESTS
     ghostty_engine_test
     terminal_core_worker_test terminal_manager_test
-    terminal_input_routing_test terminal_paste_test terminal_session_input_test
-    workspace_database_migration_test settings_test product_paths_test
+    terminal_input_routing_test terminal_paste_test
+    workspace_database_migration_test settings_test product_paths_test sccache_launcher_test
     document_manager_test workspace_layout_test workspace_controller_test
     workspace_startup_smoke single_instance_router_test update_service_test
     message_center_test message_center_wiring_test)

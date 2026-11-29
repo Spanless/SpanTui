@@ -1,5 +1,7 @@
 #include "remote/ssh_askpass_platform.h"
 
+#include "remote/ssh_command.h"
+
 #include <qt_windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -101,6 +103,11 @@ bool writeStandardOutput(const QByteArray &bytes)
 {
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     return output != nullptr && output != INVALID_HANDLE_VALUE && writeAll(output, bytes);
+}
+
+QString terminalProcessCommandLine(const QString &program, const QStringList &arguments)
+{
+    return windowsCommandLine(program, arguments);
 }
 
 } // namespace span::remote::askpass_platform

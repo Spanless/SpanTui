@@ -110,13 +110,12 @@ signals:
 private:
     void refresh();
     void applyEffectiveInterval();
-    void pollSampleCompletion();
+    void handleSampleCompletion();
     void applySample(const ResourceSampleProvider::Result &sample);
     struct CallbackState;
     struct SampleLane;
     SessionTargetSource m_targetSource;
     QTimer *m_timer = nullptr;
-    QTimer *m_completionTimer = nullptr;
     QElapsedTimer m_elapsed;
     double m_cpuPercent = 0;
     double m_gpuPercent = 0;

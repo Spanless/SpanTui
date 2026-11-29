@@ -57,8 +57,9 @@ private:
 // Draws TerminalCellVertex triangles: atlas texel times the vertex colour,
 // and text glyphs' distance fields the way Qt Quick draws its text
 // (TerminalFieldText), with subpixel coverage where the backend blends
-// dual-source. Rows are never merged into one batch, so scrolling moves a
-// row by its matrix and uploads no vertices.
+// dual-source. Smooth fractional scroll moves the unified viewport mesh by its
+// transform matrix, and text blink toggles the `blinkOpacity` uniform without
+// re-uploading vertices.
 class TerminalCellMaterial final : public QSGMaterial {
 public:
     // The textures of one atlas's mask and colour pages.
@@ -70,6 +71,8 @@ public:
 
     TerminalAtlasTexture *mask() const { return m_mask; }
     TerminalAtlasTexture *colors() const { return m_colors; }
+    bool blinkVisible() const { return m_blinkVisible; }
+    bool setBlinkVisible(bool visible);
 
     QSGMaterialType *type() const override;
     QSGMaterialShader *createShader(QSGRendererInterface::RenderMode renderMode) const override;
@@ -79,6 +82,7 @@ private:
     TerminalAtlasTexture *m_mask;
     TerminalAtlasTexture *m_colors;
     bool m_subpixel;
+    bool m_blinkVisible = true;
 };
 
 // CPU twin of the greyscale shader for the software scene graph, which
@@ -89,8 +93,8 @@ public:
 
     // The triangles in device pixels on a transparent image; `bounds` gets
     // the logical rectangle the image covers. Null when nothing is drawn.
-    QImage paint(const QVector<TerminalCellVertex> &vertices, const QVector<quint16> &indices, qreal devicePixelRatio,
-                 QRectF *bounds);
+    QImage paint(const QVector<TerminalCellVertex> &vertices, const QVector<quint32> &indices, qreal devicePixelRatio,
+                 QRectF *bounds, bool blinkVisible = true);
 
 private:
     std::shared_ptr<const TerminalGlyphAtlas> m_atlas;

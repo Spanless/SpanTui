@@ -16,6 +16,62 @@ QString normalizedGitPath(QString path) {
     return path.replace('\\', '/');
 }
 
+struct LexicalPathParts {
+    QString root;
+    QStringList segments;
+    bool caseInsensitive = false;
+};
+
+LexicalPathParts splitLexicalPath(const QString &raw)
+{
+    const QString cleaned = QDir::cleanPath(normalizedGitPath(raw));
+    LexicalPathParts parts;
+    QString rest = cleaned;
+    if (cleaned.size() >= 2 && cleaned.at(0).isLetter() && cleaned.at(1) == QLatin1Char(':')
+        && (cleaned.size() == 2 || cleaned.at(2) == QLatin1Char('/'))) {
+        parts.root = cleaned.left(2).toUpper();
+        parts.caseInsensitive = true;
+        rest = cleaned.mid(cleaned.size() > 2 ? 3 : 2);
+    } else if (cleaned.startsWith(QLatin1String("//"))) {
+        const qsizetype shareEnd = cleaned.indexOf(QLatin1Char('/'), cleaned.indexOf(QLatin1Char('/'), 2) + 1);
+        parts.root = (shareEnd < 0 ? cleaned : cleaned.left(shareEnd)).toUpper();
+        parts.caseInsensitive = true;
+        rest = shareEnd < 0 ? QString() : cleaned.mid(shareEnd + 1);
+    } else if (cleaned.startsWith(QLatin1Char('/'))) {
+        parts.root = QStringLiteral("/");
+        rest = cleaned.mid(1);
+    }
+    parts.segments = rest.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    return parts;
+}
+
+// Pure-lexical relative path supporting both POSIX `/...` and Windows `X:/...`
+// roots identically on every host OS (POSIX `QDir` treats `D:/...` as relative).
+QString lexicalRelativePath(const QString &base, const QString &target)
+{
+    const LexicalPathParts from = splitLexicalPath(base);
+    const LexicalPathParts to = splitLexicalPath(target);
+    if (from.root != to.root) {
+        return target;
+    }
+    const Qt::CaseSensitivity sensitivity =
+        (from.caseInsensitive || to.caseInsensitive) ? Qt::CaseInsensitive : Qt::CaseSensitive;
+    qsizetype common = 0;
+    const qsizetype limit = std::min(from.segments.size(), to.segments.size());
+    while (common < limit && QString::compare(from.segments.at(common), to.segments.at(common), sensitivity) == 0) {
+        ++common;
+    }
+    QStringList relative;
+    relative.reserve((from.segments.size() - common) + (to.segments.size() - common));
+    for (qsizetype i = common; i < from.segments.size(); ++i) {
+        relative.append(QStringLiteral(".."));
+    }
+    for (qsizetype i = common; i < to.segments.size(); ++i) {
+        relative.append(to.segments.at(i));
+    }
+    return relative.isEmpty() ? QStringLiteral(".") : relative.join(QLatin1Char('/'));
+}
+
 QString decode(const QByteArray &bytes) {
     return QString::fromUtf8(bytes);
 }
@@ -324,7 +380,7 @@ QVariantList GitRepositoryService::parseWorktrees(const QByteArray &output)
             // Linked worktrees read shorter from the main one (a sibling is
             // `..\name`); the main one itself has no relative form.
             const QString relativePath =
-                result.isEmpty() ? QString() : QDir::toNativeSeparators(QDir(mainPath).relativeFilePath(path));
+                result.isEmpty() ? QString() : QDir::toNativeSeparators(lexicalRelativePath(mainPath, path));
             result.push_back(QVariantMap{
                 {QStringLiteral("path"), path},
                 {QStringLiteral("displayPath"), QDir::toNativeSeparators(path)},

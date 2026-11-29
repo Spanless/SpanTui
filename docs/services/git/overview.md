@@ -5,14 +5,14 @@
 ## 1. 结构
 
 - `GitRepositoryService`（`src/git/git_repository_service.*`）：仓库发现、刷新编排（`git_repository_refresh.cpp`：状态、统计、分支、历史、监视与轮询）、Diff 正文（`git_repository_diff.cpp`）、解析（`git_repository_parsers.cpp`）。
-- `GitLaneScheduler`（`git_lane_scheduler.*`）：只管进程——车道、排队与顶替、输出上限、临时输出文件、busy 标志与 `taskStarted`/`taskFinished`/`busyChanged`。不认识仓库，只接收工作目录；错误经 `errorReported` 交给服务。
+- `GitLaneScheduler`（`git_lane_scheduler.*`）：只管进程——车道、排队与顶替、内存流式输出与上限（完成、重置、取消或顶替后立即释放缓冲）、busy 标志与 `taskStarted`/`taskFinished`/`busyChanged`。不认识仓库，只接收工作目录；错误经 `errorReported` 交给服务。
 - 切换仓库：服务先 `invalidateResults()` 作废在跑结果，再 `cancelAll()`；作废进程退出时 `staleLaneFinished` 通知服务补做发现。
 
 ### 车道
 
 | 车道 | 操作 | 说明 |
 |---|---|---|
-| `History` (0) | log、rev-list、branches、worktrees | 分页读取（见 [历史](reads-history-diff.md#2-提交历史)），输出上限 128 MB；`branches` 与 `worktrees` 是静默的引用类读取（见 [引用与工作树](reads-history-diff.md#4-引用与工作树)） |
+| `History` (0) | log、rev-list、branches、worktrees | 分页读取（见 [历史](reads-history-diff.md#2-提交历史)），内存流式接收，输出上限 128 MiB；`branches` 与 `worktrees` 是静默的引用类读取（见 [引用与工作树](reads-history-diff.md#4-引用与工作树)） |
 | `Status` (1) | status、discover、base-content | 只有前台项目轮询（见 [状态](reads-history-diff.md#1-状态与轮询)）；未知操作也落在这里 |
 | `Diff` (2) | 工作区统计、提交文件列表 | 只含元数据，不带 diff 行 |
 | `Peek` (3) | `commit-preview` | 悬停卡片；静默，新顶旧；独立成道以免排在提交加载之后 |
@@ -22,7 +22,7 @@
 ### 调度规则
 
 - 每车道同时一个进程，其余按序排队。新请求只顶替**同种**请求（`supersedeKey`：一般为操作名；`discover` 与 `refresh` 同种；`commit-details`/`commit-files`/`commit-files-stats` 同种）：杀掉在跑的同种、原位替换排队的同种；不同种只排队，不互相中断。静默请求不顶替同种的可见请求。
-- 输出越限即杀进程；进程抢在 kill 前退出时按留下的输出再判一次，越限仍报失败（`outputLimitExceeded`）。
+- 所有车道的 stdout/stderr 均在内存中流式接收（默认上限 16 MiB，`history` 上限 128 MiB），完成、`reset()`、取消或顶替后立即清空并 `squeeze()` 归还缓冲；输出越限即杀进程，进程抢在 kill 前退出时按留下的输出再判一次，越限仍报失败（`outputLimitExceeded`）。
 - **进度配对**：每个可见进程以自己的操作名报开始与结束，被顶替的报 `Cancelled`；busy 只由置忙的操作清除，没有"清除当前操作"的入口。`busyChanged` 在任一车道的 busy 或操作名变化时发出，`historyViewLoading`/`commitViewLoading`/`changesViewLoading` 依赖它。
 
 ### 工作树写操作

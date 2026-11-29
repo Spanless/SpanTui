@@ -406,15 +406,15 @@ QFont TerminalFontSet::fontForStyle(const CellStyle &style) const {
     // Preserve the user's configured base weight. ANSI bold may only advance
     // to a heavier weight when the resolved primary family exposes a native
     // bold face; never synthesize bold or reset a configured light/medium face.
-    if (style.bold && !m_boldStyleName.isEmpty()) {
+    if (style.bold() && !m_boldStyleName.isEmpty()) {
         styled.setStyleName(m_boldStyleName);
         styled.setWeight(m_boldWeight);
     }
-    styled.setItalic(style.italic);
+    styled.setItalic(style.italic());
     // Underline variants are painted explicitly by TerminalView so Qt does
     // not flatten double/curly underlines into a single line.
     styled.setUnderline(false);
-    styled.setStrikeOut(style.strike);
+    styled.setStrikeOut(style.strike());
     return styled;
 }
 

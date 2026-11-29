@@ -18,6 +18,10 @@ class TerminalInputRouting final {
 public:
     static bool useLocalMouse(int mouseMode, const QInputEvent *event);
     static TerminalMouseButton mouseButton(Qt::MouseButton button);
+    // Physical modifier flags carried by mouse and wheel reports: un-swaps
+    // Qt's Cocoa Ctrl/Meta remap and masks out non-protocol flags.
+    static Qt::KeyboardModifiers physicalMouseModifiers(Qt::KeyboardModifiers modifiers);
+    static Qt::KeyboardModifiers physicalMouseModifiers(Qt::KeyboardModifiers modifiers, bool cocoa);
     // Press and release share the translation, so a release names the key its
     // press reported. Empty for modifier-only keys and Win chords.
     static std::optional<TerminalKeyStroke> translateKey(const QKeyEvent *event,

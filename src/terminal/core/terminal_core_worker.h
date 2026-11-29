@@ -13,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QObject>
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -31,8 +32,8 @@ class TerminalProcess;
 // declaring a 2026 transaction around it.
 enum class SynchronizedUpdateBoundary : quint8 { None, Begin, End, RedrawBegin };
 
-struct SynchronizedUpdateSegment {
-    QByteArray bytes;
+struct SynchronizedUpdateSpan {
+    QByteArrayView bytes;
     SynchronizedUpdateBoundary boundaryAfter = SynchronizedUpdateBoundary::None;
     // DECSET 9001 (win32-input-mode): libghostty does not know the mode.
     std::optional<bool> win32InputAfter;
@@ -44,7 +45,8 @@ struct SynchronizedUpdateSegment {
 // between calls, so malformed input cannot grow its state.
 class SynchronizedUpdateParser final {
 public:
-    QVector<SynchronizedUpdateSegment> push(QByteArrayView bytes);
+    using SpanCallback = std::function<void(const SynchronizedUpdateSpan &)>;
+    void scan(QByteArrayView bytes, const SpanCallback &callback);
     QByteArray flushPending();
 
 private:
@@ -95,6 +97,8 @@ public slots:
     void clearDisplay();
     void sendKeyStroke(const TerminalKeyStroke &stroke);
     void sendText(const QString &text);
+    void paste(const QString &text, const span::terminal::TerminalPasteOffer &offer = {});
+    void cancelQueuedInput(bool includeProtocol = true);
     // Opens a paste: the offer goes to a child that takes paste events, else
     // `hasText` opens the bracket its body and endPaste() fill and close. A
     // taken offer swallows the body.
@@ -112,8 +116,6 @@ public slots:
     void selectionEvent(const span::terminal::TerminalSelectionEvent &event);
     void selectAll();
     void clearSelection();
-    // Synchronous: the GUI asks for it with a blocking queued call.
-    QString selectedText() const;
     // Matches are counted in bounded steps between output chunks.
     void setSearchNeedle(const QString &needle);
     void selectSearchMatch(bool newer);
@@ -124,7 +126,7 @@ signals:
     // The backend's copy of the screen is cleared next.
     void displayCleared();
     void frameAvailable();
-    void outputRequested(const QByteArray &bytes, const TerminalInputToken &token);
+    void inputErrorOccurred(const QString &message);
     void outputActivity(const TerminalInputToken &token);
     void titleChanged(const QString &title, const TerminalInputToken &token);
     void clipboardWriteRequested(const QString &text, const TerminalInputToken &token);
@@ -153,9 +155,32 @@ private:
     void scheduleSearchStep();
     void searchStep();
     void autoscrollTick();
+    void syncSelectedText();
+    void clearSelectedTextCache();
     // Narrow while scroll requests jump past the overscan (a dragged
     // scrollbar), wide again once they settle.
     void adaptOverscan(bool jumped);
+    void writeEngineOutput(const QByteArray &bytes, const TerminalInputToken &token);
+    void drainEngineWrites();
+    void drainPaste();
+    void flushDeferredAfterPaste();
+
+    struct PendingEngineWrite {
+        QByteArray bytes;
+        TerminalInputToken token;
+    };
+    struct PendingPaste {
+        QString text;
+        TerminalPasteOffer offer;
+        TerminalInputToken token;
+    };
+    struct DeferredAfterPaste {
+        enum class Kind : quint8 { KeyStroke, Text };
+        Kind kind = Kind::Text;
+        TerminalKeyStroke stroke;
+        QString text;
+        TerminalInputToken token;
+    };
 
     QString m_sessionId;
     int m_columns = kDefaultColumns;
@@ -188,6 +213,8 @@ private:
     QTimer *m_autoscrollTimer = nullptr;
     QTimer *m_compressTimer = nullptr;
     QTimer *m_overscanTimer = nullptr;
+    QTimer *m_pasteTimer = nullptr;
+    QTimer *m_engineWriteTimer = nullptr;
     QElapsedTimer m_clock;
     QElapsedTimer m_activityClock;
     TerminalPresentationScheduler m_scheduler;
@@ -196,6 +223,8 @@ private:
     bool m_initializationFailed = false;
     bool m_shuttingDown = false;
     bool m_rendererActive = false;
+    bool m_selectionCacheActive = false;
+    bool m_selectionTextDirty = false;
     int m_viewportTraceFrames = 8;
     quint64 m_receivedOutputBytes = 0;
     // Publications that cut a producer write short (diagnostics).
@@ -204,6 +233,13 @@ private:
     bool m_pasteActive = false;
     // The open paste's bracket; false while a taken offer swallows the body.
     bool m_pasteBracketed = false;
+    std::deque<PendingEngineWrite> m_pendingEngineWrites;
+    qsizetype m_pendingEngineWriteBytes = 0;
+    std::deque<PendingPaste> m_pastes;
+    std::deque<DeferredAfterPaste> m_deferredAfterPaste;
+    qsizetype m_pendingPasteUnits = 0;
+    int m_pasteOffset = 0;
+    bool m_pasteOpen = false;
     TerminalInputToken m_inputToken;
 };
 

@@ -491,6 +491,43 @@ function ConvertTo-SpanTuiSccachePath([string]$Path) {
     return ($Path.Trim() -replace '\\', '/').TrimEnd('/').ToLowerInvariant() + '/'
 }
 
+# Writes any missing source/build root entries to <SCCACHE_DIR>\spantui-basedirs.txt
+# so tools/sccache_launcher.cpp can rewrite foreign depfile paths back to the
+# current checkout on cross-worktree cache hits.
+function Update-SpanTuiSccacheBaseDirsRegistry {
+    param(
+        [Parameter(Mandatory = $true)][string]$CacheDirectory,
+        [Parameter(Mandatory = $true)][string[]]$Checkouts
+    )
+    $desired = [System.Collections.Generic.List[string]]::new()
+    foreach ($checkout in $Checkouts) {
+        $normCheckout = ($checkout -replace '\\', '/').TrimEnd('/')
+        $desired.Add("S $normCheckout")
+        $build = Resolve-SpanTuiBuildDirectory -Root $checkout
+        foreach ($tree in @($build, (Join-Path $build 'release'), (Join-Path $build 'coverage'))) {
+            $normTree = ($tree -replace '\\', '/').TrimEnd('/')
+            $desired.Add("B $normTree")
+        }
+    }
+    $registryPath = Join-Path $CacheDirectory 'spantui-basedirs.txt'
+    $existing = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $registryPath -PathType Leaf) {
+        foreach ($line in [System.IO.File]::ReadAllLines($registryPath)) {
+            $trimmed = $line.Trim()
+            if ($trimmed.Length -gt 0) { [void]$existing.Add($trimmed) }
+        }
+    }
+    $missing = @($desired | Where-Object { -not $existing.Contains($_) } | Select-Object -Unique)
+    if ($missing.Count -eq 0) { return }
+    try {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($registryPath, (($missing -join "`n") + "`n"), $utf8NoBom)
+    } catch {
+        # Best-effort: another checkout may be updating the file concurrently;
+        # CMake configure and $in deduction also cover the current checkout.
+    }
+}
+
 # Points this process (and the compiles it starts) at the repository's sccache
 # server and makes sure the server knows every checkout. The server reads its
 # base directories once, at start: when the checkouts changed it is restarted,
@@ -507,9 +544,14 @@ function Use-SpanTuiCompilerCache {
     if (-not $sccache) { return }
     $config = Get-SpanTuiCompilerCacheConfig -Root $Root
     New-Item -ItemType Directory -Force -Path $config.Directory | Out-Null
+    Update-SpanTuiSccacheBaseDirsRegistry -CacheDirectory $config.Directory -Checkouts $config.Checkouts
     $env:SCCACHE_SERVER_PORT = "$($config.Port)"
     $env:SCCACHE_DIR = $config.Directory
     $env:SCCACHE_BASEDIRS = $config.BaseDirs -join ';'
+    # Disable preprocessor cache mode: its manifest stores absolute header paths
+    # from the originating checkout, which causes cross-worktree false hits when
+    # another worktree modifies headers.
+    $env:SCCACHE_DIRECT = 'false'
 
     # Starts the server with the variables above when none listens yet.
     $server = Get-SpanTuiCompilerCacheServer $sccache.Source
@@ -525,7 +567,7 @@ function Use-SpanTuiCompilerCache {
     $actual = @($server.BaseDirs | ForEach-Object { ConvertTo-SpanTuiSccachePath $_ } | Sort-Object)
     $sameDirs = ($wanted -join "`n") -ceq ($actual -join "`n")
     $sameCache = (ConvertTo-SpanTuiSccachePath $server.Directory) -ceq (ConvertTo-SpanTuiSccachePath $config.Directory)
-    if ($sameDirs -and $sameCache) { return }
+    if ($sameDirs -and $sameCache -and -not $server.DirectMode) { return }
 
     $self = (Get-SpanTuiCheckout -Root $Root).Root
     $busy = @($config.Checkouts | Where-Object { $_ -ine $self -and (Test-SpanTuiCheckoutBusy $_) })
@@ -551,8 +593,13 @@ function Get-SpanTuiCompilerCacheServer([string]$Sccache) {
     # Assigned, not taken from an if expression, which would turn [] into $null.
     $baseDirs = $null
     if ($stats.PSObject.Properties['basedirs']) { $baseDirs = @($stats.basedirs) }
+    $directMode = $false
+    if ($stats.PSObject.Properties['use_preprocessor_cache_mode']) {
+        $directMode = [bool]$stats.use_preprocessor_cache_mode
+    }
     return [pscustomobject]@{
         BaseDirs = $baseDirs
+        DirectMode = $directMode
         Directory = $directory
         Hits = & $count $stats.stats.cache_hits
         Misses = & $count $stats.stats.cache_misses

@@ -370,20 +370,14 @@ void GitRepositoryService::startHistoryPage(const QString &ref, int skip, const 
          // ambiguous argument and the whole history load fails.
          QStringLiteral("--")},
         kGitOperationHistory,
-        [this, reportBusy, request, first, graph](bool ok, const QByteArray &, const QByteArray &err) {
-            const QString stdoutFile = m_git.takeStdoutFile(GitLane::History);
-            auto removeLogFile = [stdoutFile]() {
-                if (!stdoutFile.isEmpty()) QFile::remove(stdoutFile);
-            };
+        [this, reportBusy, request, first, graph](bool ok, const QByteArray &out, const QByteArray &err) {
             const QString operation = kGitOperationHistory;
             if (request != m_historyRequestGeneration) {
-                removeLogFile();
                 if (reportBusy)
                     m_git.finishLaneTask(GitLane::History, operation, span::core::OperationOutcome::Cancelled);
                 return;
             }
             if (!ok) {
-                removeLogFile();
                 m_historyLoading = false;
                 if (reportBusy) {
                     setError(cleanError(err));
@@ -418,17 +412,10 @@ void GitRepositoryService::startHistoryPage(const QString &ref, int skip, const 
                         }
                         finishHistoryParse(span::core::OperationOutcome::Succeeded, reportBusy);
                     });
-            watcher->setFuture(QtConcurrent::run([stdoutFile, graph]() {
-                QByteArray data;
-                if (!stdoutFile.isEmpty()) {
-                    QFile file(stdoutFile);
-                    if (file.open(QIODevice::ReadOnly)) data = file.readAll();
-                    file.close();
-                    QFile::remove(stdoutFile);
-                }
+            watcher->setFuture(QtConcurrent::run([out, graph]() {
                 HistoryPage page;
                 page.graph = graph;
-                page.rows = parseHistoryPage(data, &page.graph);
+                page.rows = parseHistoryPage(out, &page.graph);
                 return page;
             }));
         },

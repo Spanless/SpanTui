@@ -29,8 +29,6 @@ add_library(SpanTerminal STATIC
     api/terminal_manager.h
     api/terminal_session.cpp
     api/terminal_session.h
-    api/terminal_session_input.cpp
-    api/terminal_session_input.h
     api/terminal_input_transaction.h
     api/terminal_process.h
     api/platform_terminal.h
@@ -62,8 +60,6 @@ add_library(SpanTerminal STATIC
     render/terminal_glyph_rasterizer.h
     render/terminal_drawn_glyphs.cpp
     render/terminal_drawn_glyphs.h
-    render/terminal_row_layout.cpp
-    render/terminal_row_layout.h
     render/terminal_row_geometry.cpp
     render/terminal_row_geometry.h
     render/terminal_triangle_raster.h

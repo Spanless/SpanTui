@@ -481,6 +481,32 @@ void GitParsersTest::parsesWorktreeList()
     QVERIFY(model.replace(items));
     QCOMPARE(model.count(), 4);
     QVERIFY(GitRepositoryService::parseWorktrees(QByteArray()).isEmpty());
+
+    // Cross-drive Windows paths and POSIX paths both resolve lexically regardless of host OS.
+    const QByteArray crossDrive = "worktree D:/repos/main\n"
+                                  "HEAD 0123456789abcdef0123456789abcdef01234567\n"
+                                  "\n"
+                                  "worktree d:/repos/sibling\n"
+                                  "HEAD fedcba9876543210fedcba9876543210fedcba98\n"
+                                  "\n"
+                                  "worktree E:/other/wt\n"
+                                  "HEAD 1111111111111111111111111111111111111111\n";
+    const QVariantList crossDriveItems = GitRepositoryService::parseWorktrees(crossDrive);
+    QCOMPARE(crossDriveItems.size(), 3);
+    QCOMPARE(crossDriveItems.at(1).toMap().value(QStringLiteral("relativePath")).toString(),
+             QDir::toNativeSeparators(QStringLiteral("../sibling")));
+    QCOMPARE(crossDriveItems.at(2).toMap().value(QStringLiteral("relativePath")).toString(),
+             QDir::toNativeSeparators(QStringLiteral("E:/other/wt")));
+
+    const QByteArray posix = "worktree /Users/dev/repos/main\n"
+                             "HEAD 0123456789abcdef0123456789abcdef01234567\n"
+                             "\n"
+                             "worktree /Users/dev/repos/wt-1\n"
+                             "HEAD fedcba9876543210fedcba9876543210fedcba98\n";
+    const QVariantList posixItems = GitRepositoryService::parseWorktrees(posix);
+    QCOMPARE(posixItems.size(), 2);
+    QCOMPARE(posixItems.at(1).toMap().value(QStringLiteral("relativePath")).toString(),
+             QDir::toNativeSeparators(QStringLiteral("../wt-1")));
 }
 
 void GitParsersTest::parsesBranchTracking()

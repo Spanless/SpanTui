@@ -1,9 +1,13 @@
 #include "monitoring/resource_monitor.h"
 
+#include <QCoreApplication>
 #include <QSignalSpy>
 #include <QTest>
+#include <QTimer>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -62,6 +66,60 @@ public:
     std::atomic_int calls{0};
 };
 
+class GatedResourceSampleProvider final : public ResourceSampleProvider {
+public:
+    Result sample(const QVector<SessionTarget> &, const QHash<QString, SessionSample> &, qint64) override
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_entered = true;
+        }
+        m_changed.notify_all();
+        {
+            std::unique_lock lock(m_mutex);
+            m_changed.wait(lock, [this]() { return m_release; });
+        }
+        Result result = m_result;
+        {
+            std::lock_guard lock(m_mutex);
+            m_finished = true;
+        }
+        m_changed.notify_all();
+        return result;
+    }
+
+    void setResult(Result result) { m_result = std::move(result); }
+
+    bool waitEntered(int timeoutMs = 2000)
+    {
+        std::unique_lock lock(m_mutex);
+        return m_changed.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this]() { return m_entered; });
+    }
+
+    void release()
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_release = true;
+        }
+        m_changed.notify_all();
+    }
+
+    bool waitFinished(int timeoutMs = 2000)
+    {
+        std::unique_lock lock(m_mutex);
+        return m_changed.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this]() { return m_finished; });
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    Result m_result;
+    bool m_entered = false;
+    bool m_release = false;
+    bool m_finished = false;
+};
+
 } // namespace
 
 class ResourceMonitorTest final : public QObject {
@@ -72,6 +130,8 @@ private slots:
     void providerFailureIsReportedAndSamplingContinues();
     void inactiveMonitorDoesNotSample();
     void visibleConsumersDriveActivation();
+    void inFlightSampleCompletesAfterDeactivation();
+    void destroyingMonitorWhileSampleIsInFlightIsSafe();
 };
 
 void ResourceMonitorTest::sessionTargetsComeFromTheSourceEachRound()
@@ -171,6 +231,48 @@ void ResourceMonitorTest::visibleConsumersDriveActivation()
     monitor.setConsumerVisible(&first, true);
     monitor.setConsumerVisible(&first, false);
     QVERIFY(!monitor.active());
+}
+
+void ResourceMonitorTest::inFlightSampleCompletesAfterDeactivation()
+{
+    const auto provider = std::make_shared<GatedResourceSampleProvider>();
+    ResourceSampleProvider::Result expected;
+    expected.cpuPercent = 37.5;
+    expected.gpuPercent = 12.5;
+    expected.gpuCounterStatus = ResourceSampleProvider::GpuCounterStatus::Ready;
+    provider->setResult(expected);
+
+    ResourceMonitor monitor(noSessions, nullptr, provider);
+    // Only the periodic refresh timer should exist; completion is event-driven.
+    QCOMPARE(monitor.findChildren<QTimer *>().size(), 1);
+    QSignalSpy samples(&monitor, &ResourceMonitor::metricsChanged);
+
+    monitor.setActive(true);
+    QVERIFY(provider->waitEntered());
+    QVERIFY(monitor.samplingInProgress());
+
+    // Deactivating stops the periodic timer, yet the in-flight sample still lands.
+    monitor.setActive(false);
+    provider->release();
+
+    QTRY_COMPARE(samples.count(), 1);
+    QVERIFY(!monitor.samplingInProgress());
+    QCOMPARE(monitor.cpuPercent(), 37.5);
+    QCOMPARE(monitor.gpuPercent(), 12.5);
+    QCOMPARE(monitor.gpuCounterStatus(), int(ResourceSampleProvider::GpuCounterStatus::Ready));
+}
+
+void ResourceMonitorTest::destroyingMonitorWhileSampleIsInFlightIsSafe()
+{
+    const auto provider = std::make_shared<GatedResourceSampleProvider>();
+    auto monitor = std::make_unique<ResourceMonitor>(noSessions, nullptr, provider);
+    monitor->setActive(true);
+    QVERIFY(provider->waitEntered());
+
+    monitor.reset();
+    provider->release();
+    QVERIFY(provider->waitFinished());
+    QCoreApplication::processEvents();
 }
 
 QTEST_MAIN(ResourceMonitorTest)

@@ -1,6 +1,6 @@
 #include "terminal/render/terminal_frame_preparer.h"
 
-#include "terminal/render/terminal_row_layout.h"
+#include "terminal/render/terminal_drawn_glyphs.h"
 
 #include <QHash>
 #include <QMetaObject>
@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
-#include <optional>
 
 namespace span::terminal {
 
@@ -20,69 +19,48 @@ bool nearlyEqual(qreal left, qreal right) {
     return std::abs(left - right) <= 0.0001;
 }
 
-// Rows built together: all are laid out first, so the glyphs they lack are
-// rasterized in one go (TerminalGlyphCache::load), then turned into
-// vertices. A screen repeats a few hundred glyphs, so once they are in the
-// atlas a row costs its layout and one atlas lookup per cell.
-class RowBatch {
-public:
-    RowBatch(const TerminalRenderStyle &style, TerminalGlyphCache &glyphs) : m_style(style), m_glyphs(glyphs) {}
+// Collects non-chrome text glyph cells across multiple dirty rows so
+// TerminalGlyphCache::load() can rasterize large cold batches in parallel on
+// the shared helper pool before single-pass row geometry emission.
+QVector<TerminalGlyphCell> collectGlyphCells(const QVector<Line> &lines, const QVector<qsizetype> &batchRows,
+                                             const TerminalFontSet &fonts)
+{
+    QVector<TerminalGlyphCell> cells;
+    const qreal cellWidth = fonts.cellWidth();
+    const qreal cellHeight = fonts.cellHeight();
+    const qreal ratio = fonts.devicePixelRatio();
 
-    void add(const Line &line)
-    {
-        Pending pending{layout(line, true), {}};
-        const bool blinks = std::any_of(line.cells.cbegin(), line.cells.cend(),
-                                        [](const Cell &cell) { return !cell.continuation && cell.style.blink; });
-        if (blinks) pending.hidden = layout(line, false);
-        m_pending.push_back(std::move(pending));
-    }
-
-    // The rows added since the last call, in order.
-    QVector<std::shared_ptr<const TerminalPreparedRow>> build()
-    {
-        QVector<const TerminalRowLayout *> layouts;
-        layouts.reserve(m_pending.size());
-        for (const Pending &pending : std::as_const(m_pending)) layouts.push_back(&pending.layout);
-        m_glyphs.load(layouts);
-
-        const qreal dpr = m_style.fonts.devicePixelRatio();
-        QVector<std::shared_ptr<const TerminalPreparedRow>> rows;
-        rows.reserve(m_pending.size());
-        for (const Pending &pending : std::as_const(m_pending)) {
-            auto row = std::make_shared<TerminalPreparedRow>();
-            row->geometry = TerminalRowGeometryBuilder::build(pending.layout, m_glyphs, dpr);
-            row->glyphCount = int(pending.layout.glyphCells.size() + pending.layout.customGlyphs.size());
-            if (pending.hidden) {
-                // Every glyph is in the atlas by now, so both phases sample one.
-                const TerminalRowGeometry hidden = TerminalRowGeometryBuilder::build(*pending.hidden, m_glyphs, dpr);
-                if (hidden.atlas == row->geometry.atlas && hidden.indices == row->geometry.indices) {
-                    row->blinkHiddenVertices = hidden.vertices;
-                    row->hasBlink = true;
-                }
-            }
-            rows.push_back(std::move(row));
+    QFont styleFonts[8];
+    bool styleFontReady[8] = {};
+    const auto fontFor = [&](const CellStyle &style) -> const QFont & {
+        const int key = (style.bold() ? 1 : 0) | (style.italic() ? 2 : 0) | (style.strike() ? 4 : 0);
+        if (!styleFontReady[key]) {
+            styleFonts[key] = fonts.fontForStyle(style);
+            styleFontReady[key] = true;
         }
-        m_pending.clear();
-        return rows;
-    }
-
-private:
-    struct Pending {
-        TerminalRowLayout layout;
-        // The blink phase with blinking cells hidden.
-        std::optional<TerminalRowLayout> hidden;
+        return styleFonts[key];
     };
 
-    TerminalRowLayout layout(const Line &line, bool blinkVisible) const
-    {
-        return TerminalRowLayoutBuilder::build(line, m_style.fonts, m_style.foreground, m_style.background,
-                                               m_style.ansiPalette, blinkVisible);
+    for (const qsizetype rowIndex : batchRows) {
+        const Line &line = lines.at(rowIndex);
+        for (int column = 0; column < line.cells.size(); ++column) {
+            const Cell &cell = line.cells.at(column);
+            if (cell.continuation() || cell.isEmptyText() || cell.style.conceal()) {
+                continue;
+            }
+            const QString cellText = line.cellText(column);
+            if (TerminalBoxDrawing::supports(cellText) || TerminalBlockElements::supports(cellText)
+                || TerminalBraille::supports(cellText)) {
+                continue;
+            }
+            const int span = std::max(1, cell.width());
+            const qreal spanWidth = TerminalGlyphGeometry::snap(span * cellWidth, ratio);
+            cells.push_back({TerminalFontSet::drawableText(cellText), fontFor(cell.style),
+                             QRectF(0, 0, spanWidth, cellHeight), span});
+        }
     }
-
-    const TerminalRenderStyle &m_style;
-    TerminalGlyphCache &m_glyphs;
-    QVector<Pending> m_pending;
-};
+    return cells;
+}
 
 struct RowKey {
     TerminalRowId id;
@@ -120,17 +98,25 @@ QThread *preparationThread()
 
 } // namespace
 
-// Lives on the preparation thread and is deleted there: the glyph cache keeps
-// that thread's fonts. Outlives its preparer, so queued runs check `owner`.
+// Lives on the preparation thread and is deleted there: the shared glyph cache
+// keeps that thread's fonts and weak-ptr registry updates must happen only on
+// the preparation thread. Outlives its preparer, so queued runs check `owner`.
 class TerminalFramePreparer::Worker final : public QObject {
 public:
-    TerminalGlyphCache glyphs;
+    ~Worker() override { glyphs.reset(); }
+
+    std::shared_ptr<TerminalGlyphCache> glyphs;
     // Held for a whole run; the preparer's destructor clears it.
     std::mutex ownerMutex;
     TerminalFramePreparer *owner = nullptr;
 };
 
-TerminalFramePreparer::TerminalFramePreparer(QObject *parent) : QObject(parent) {}
+TerminalFramePreparer::TerminalFramePreparer(QObject *parent) : QObject(parent)
+{
+    m_worker = new Worker;
+    m_worker->owner = this;
+    m_worker->moveToThread(preparationThread());
+}
 
 TerminalFramePreparer::~TerminalFramePreparer() {
     if (!m_worker) return;
@@ -181,7 +167,6 @@ TerminalFramePreparer::prepare(const TerminalPreparedFrame *previous,
     }
 
     frame->rows.resize(lines.size());
-    RowBatch batch(style, *glyphs);
     QVector<qsizetype> batchRows;
     for (qsizetype index = 0; index < lines.size(); ++index) {
         const Line &line = lines.at(index);
@@ -189,12 +174,22 @@ TerminalFramePreparer::prepare(const TerminalPreparedFrame *previous,
         if (found != reusable.cend()) {
             frame->rows[index] = *found;
         } else {
-            batch.add(line);
             batchRows.push_back(index);
         }
     }
-    const QVector<std::shared_ptr<const TerminalPreparedRow>> built = batch.build();
-    for (qsizetype index = 0; index < built.size(); ++index) frame->rows[batchRows.at(index)] = built.at(index);
+
+    if (batchRows.size() >= 2) {
+        glyphs->load(collectGlyphCells(lines, batchRows, style.fonts));
+    }
+
+    for (const qsizetype rowIndex : std::as_const(batchRows)) {
+        auto row = std::make_shared<TerminalPreparedRow>();
+        const Line &line = lines.at(rowIndex);
+        row->geometry = TerminalRowGeometryBuilder::build(line, style, *glyphs, &row->glyphCount);
+        row->hasBlink = line.hasBlink;
+        frame->rows[rowIndex] = std::move(row);
+    }
+
     for (const auto &row : std::as_const(frame->rows)) {
         frame->glyphCount += row->glyphCount;
         frame->hasBlink = frame->hasBlink || row->hasBlink;
@@ -202,16 +197,7 @@ TerminalFramePreparer::prepare(const TerminalPreparedFrame *previous,
     return frame;
 }
 
-void TerminalFramePreparer::ensureWorker()
-{
-    if (m_worker) return;
-    m_worker = new Worker;
-    m_worker->owner = this;
-    m_worker->moveToThread(preparationThread());
-}
-
 void TerminalFramePreparer::setStyle(const TerminalRenderStyle &style) {
-    // No thread yet means nothing was ever submitted; the style simply waits.
     QMutexLocker lock(&m_mutex);
     if (m_style.generation == style.generation) return;
     m_style = style;
@@ -221,7 +207,6 @@ void TerminalFramePreparer::setStyle(const TerminalRenderStyle &style) {
 
 void TerminalFramePreparer::submit(std::shared_ptr<const TerminalFrameSnapshot> snapshot) {
     if (!snapshot) return;
-    ensureWorker();
     QMutexLocker lock(&m_mutex);
     m_pending = std::move(snapshot);
     scheduleLocked();
@@ -278,9 +263,12 @@ void TerminalFramePreparer::run() {
             // The GUI keeps using its own copies of these fonts.
             style.fonts.isolate();
             m_workerStyle = std::move(style);
+            m_worker->glyphs = TerminalGlyphCache::acquire(m_workerStyle.fonts);
+        } else if (!m_worker->glyphs) {
+            m_worker->glyphs = TerminalGlyphCache::acquire(m_workerStyle.fonts);
         }
         std::shared_ptr<const TerminalPreparedFrame> result =
-            prepare(previous.get(), std::move(snapshot), m_workerStyle, &m_worker->glyphs);
+            prepare(previous.get(), std::move(snapshot), m_workerStyle, m_worker->glyphs.get());
         {
             QMutexLocker lock(&m_mutex);
             if (epoch != m_resetEpoch) continue;

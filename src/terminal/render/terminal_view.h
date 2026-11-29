@@ -228,6 +228,7 @@ private:
     void handleTransportEpochChanged();
     void resetViewportForLiveSession();
     void syncRenderConsumer();
+    void updateDirectFrameConsumer(bool enabled);
     bool ownsRenderConsumer() const;
     bool acceptsDrop(const QMimeData *mime) const;
     void refreshViewportMetrics();

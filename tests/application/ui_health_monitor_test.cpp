@@ -89,6 +89,8 @@ void UiHealthMonitorTest::oneReportPerStallAndNewReportAfterRecovery()
     QVERIFY(first.contains("stallEpoch=1"));
     QVERIFY(first.contains("persist.queueDepth=0"));
     QVERIFY(first.contains("monitor.gpuCounters=0"));
+    QVERIFY(first.contains("Stack ("));
+    QVERIFY(first.contains("#00"));
     QVERIFY(first.contains("dump=skipped-in-process"));
 
     QTRY_VERIFY_WITH_TIMEOUT(fileContains(report.fileName(), "recovered stallEpoch=1"), 1000);

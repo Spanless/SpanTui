@@ -44,6 +44,30 @@ std::shared_ptr<const TerminalFrameSnapshot> TerminalFrameStore::latestShared() 
     return m_latest;
 }
 
+void TerminalFrameStore::setDirectConsumer(DirectConsumer consumer)
+{
+    QMutexLocker locker(&m_consumerMutex);
+    m_directConsumer = std::move(consumer);
+}
+
+bool TerminalFrameStore::deliverDirect() const
+{
+    QMutexLocker consumerLocker(&m_consumerMutex);
+    if (!m_directConsumer) {
+        return false;
+    }
+    std::shared_ptr<const TerminalFrameSnapshot> snapshot;
+    {
+        QMutexLocker locker(&m_mutex);
+        snapshot = m_latest;
+    }
+    if (!snapshot || snapshot->sequence == 0) {
+        return false;
+    }
+    m_directConsumer(std::move(snapshot));
+    return true;
+}
+
 FrameNotificationDisposition TerminalFrameStore::acknowledgeNotification(
     quint64 consumedSequence) {
     QMutexLocker locker(&m_mutex);
@@ -73,6 +97,18 @@ void TerminalFrameStore::discardNotification() {
 bool TerminalFrameStore::notificationPending() const {
     QMutexLocker locker(&m_mutex);
     return m_notificationPending;
+}
+
+void TerminalFrameStore::setSelectedText(QString text)
+{
+    QMutexLocker locker(&m_mutex);
+    m_selectedText = std::move(text);
+}
+
+QString TerminalFrameStore::selectedText() const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_selectedText;
 }
 
 } // namespace span::terminal

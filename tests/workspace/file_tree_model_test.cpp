@@ -50,6 +50,9 @@ private slots:
     void collapsingLargeDirectoryRemovesChildren();
     void expandingMountedDirectoryDoesNotReload();
     void watchesDirectoryAndRefreshesAfterExternalCreate();
+    void watcherIgnoresGitAndUnmountedChangesAndRefreshesExpandedSubtree();
+    void watchesBeyondSixtyExpandedDirectories();
+    void precomputesCategoriesForRootNestedAndRebuiltNodes();
     void idleTreeDoesNotPollRebuild();
     void refreshInsertsAndRemovesRowsWithoutReset();
     void createsItemsUnderPathAndFindsRowForPath();
@@ -1018,6 +1021,154 @@ void FileTreeModelTest::watchesDirectoryAndRefreshesAfterExternalCreate()
     QTRY_VERIFY_WITH_TIMEOUT(rowNamed(model, QStringLiteral("beta.txt")) >= 0, 5000);
     QCOMPARE(busy.count(), 0);
     QVERIFY(!model.busy());
+}
+
+void FileTreeModelTest::watcherIgnoresGitAndUnmountedChangesAndRefreshesExpandedSubtree()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral(".git/objects"))));
+    QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("unmounted/inner"))));
+    QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("expanded/sub"))));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("expanded/sub/seed.txt"))));
+
+    FileTreeModel model;
+    model.setWatchCoalesceIntervalForTesting(kWatchCoalesceMs);
+    model.setRootPath(dir.path());
+    waitForIdle(model);
+
+    model.toggleExpanded(rowNamed(model, QStringLiteral("expanded")));
+    waitForIdle(model);
+    model.toggleExpanded(rowNamed(model, QStringLiteral("sub")));
+    waitForIdle(model);
+    QTest::qWait(3 * kWatchCoalesceMs);
+
+    QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+    QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+    QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+
+    // Changes inside .git/ and unmounted directories are ignored.
+    QVERIFY(writeFile(dir.filePath(QStringLiteral(".git/index")), "idx"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral(".git/objects/obj1")), "obj"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("unmounted/direct.txt")), "a"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("unmounted/inner/deep.txt")), "b"));
+    QTest::qWait(5 * kWatchCoalesceMs);
+    QCOMPARE(inserted.count(), 0);
+    QCOMPARE(removed.count(), 0);
+    QCOMPARE(reset.count(), 0);
+    QCOMPARE(rowNamed(model, QStringLiteral("direct.txt")), -1);
+
+    // Creating, renaming, and deleting files inside an expanded subtree refresh the model.
+    const QString addedPath = dir.filePath(QStringLiteral("expanded/sub/added.txt"));
+    const QString renamedPath = dir.filePath(QStringLiteral("expanded/sub/renamed.txt"));
+    QVERIFY(writeFile(addedPath, "new"));
+    QTRY_VERIFY_WITH_TIMEOUT(rowNamed(model, QStringLiteral("added.txt")) >= 0, 5000);
+
+    QVERIFY(QFile::rename(addedPath, renamedPath));
+    QTRY_VERIFY_WITH_TIMEOUT(rowNamed(model, QStringLiteral("renamed.txt")) >= 0
+                                 && rowNamed(model, QStringLiteral("added.txt")) == -1,
+                             5000);
+
+    QVERIFY(QFile::remove(renamedPath));
+    QTRY_VERIFY_WITH_TIMEOUT(rowNamed(model, QStringLiteral("renamed.txt")) == -1, 5000);
+
+    // Externally removing an expanded directory drops its whole subtree.
+    QVERIFY(QDir(dir.filePath(QStringLiteral("expanded"))).removeRecursively());
+    QTRY_VERIFY_WITH_TIMEOUT(rowNamed(model, QStringLiteral("expanded")) == -1
+                                 && rowNamed(model, QStringLiteral("sub")) == -1
+                                 && rowNamed(model, QStringLiteral("seed.txt")) == -1,
+                             5000);
+    QCOMPARE(reset.count(), 0);
+}
+
+void FileTreeModelTest::watchesBeyondSixtyExpandedDirectories()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    constexpr int kDirCount = 65;
+    for (int i = 0; i < kDirCount; ++i) {
+        const QString name = QStringLiteral("d%1").arg(i, 2, 10, QLatin1Char('0'));
+        QVERIFY(QDir(dir.path()).mkdir(name));
+    }
+
+    FileTreeModel model;
+    model.setWatchCoalesceIntervalForTesting(kWatchCoalesceMs);
+    model.setRootPath(dir.path());
+    waitForIdle(model);
+    QCOMPARE(model.rowCount(), 1 + kDirCount);
+
+    for (int row = model.rowCount() - 1; row >= 1; --row) model.toggleExpanded(row);
+    waitForIdle(model);
+    for (int row = 1; row < model.rowCount(); ++row)
+        QVERIFY(model.data(model.index(row, 0), FileTreeModel::ExpandedRole).toBool());
+
+    QTest::qWait(3 * kWatchCoalesceMs);
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("d64/watched.txt")), "ok"));
+    QTRY_VERIFY_WITH_TIMEOUT(rowNamed(model, QStringLiteral("watched.txt")) >= 0, 5000);
+    const int watchedRow = rowNamed(model, QStringLiteral("watched.txt"));
+    QCOMPARE(model.data(model.index(watchedRow, 0), FileTreeModel::DepthRole).toInt(), 2);
+}
+
+void FileTreeModelTest::precomputesCategoriesForRootNestedAndRebuiltNodes()
+{
+    QTemporaryDir outer;
+    QVERIFY(outer.isValid());
+    // Folders above the project root (tests/build) must not color nodes inside it.
+    const QString projectRoot = outer.filePath(QStringLiteral("tests/build"));
+    QVERIFY(QDir().mkpath(QDir(projectRoot).filePath(QStringLiteral("src"))));
+    QVERIFY(QDir().mkpath(QDir(projectRoot).filePath(QStringLiteral("docs"))));
+    QVERIFY(QDir().mkpath(QDir(projectRoot).filePath(QStringLiteral("sub/mytest"))));
+    QVERIFY(writeFile(QDir(projectRoot).filePath(QStringLiteral("src/app.cpp"))));
+    QVERIFY(writeFile(QDir(projectRoot).filePath(QStringLiteral("docs/guide.txt"))));
+
+    FileTreeModel model;
+    model.setRootPath(projectRoot);
+    waitForIdle(model);
+
+    QCOMPARE(model.data(model.index(0, 0), FileTreeModel::CategoryRole).toString(), QString());
+
+    model.toggleExpanded(rowNamed(model, QStringLiteral("src")));
+    waitForIdle(model);
+    model.toggleExpanded(rowNamed(model, QStringLiteral("docs")));
+    waitForIdle(model);
+    model.toggleExpanded(rowNamed(model, QStringLiteral("sub")));
+    waitForIdle(model);
+
+    QCOMPARE(model.data(model.index(rowNamed(model, QStringLiteral("src")), 0), FileTreeModel::CategoryRole).toString(),
+             QString());
+    QCOMPARE(
+        model.data(model.index(rowNamed(model, QStringLiteral("app.cpp")), 0), FileTreeModel::CategoryRole).toString(),
+        QString());
+    QCOMPARE(
+        model.data(model.index(rowNamed(model, QStringLiteral("docs")), 0), FileTreeModel::CategoryRole).toString(),
+        QStringLiteral("docs"));
+    QCOMPARE(model.data(model.index(rowNamed(model, QStringLiteral("guide.txt")), 0), FileTreeModel::CategoryRole)
+                 .toString(),
+             QStringLiteral("docs"));
+    QCOMPARE(
+        model.data(model.index(rowNamed(model, QStringLiteral("mytest")), 0), FileTreeModel::CategoryRole).toString(),
+        QString());
+
+    // Replacing directory "mytest" with a file of the same name flips its
+    // precomputed category during an incremental rebuild and notifies views.
+    const QString mytestPath = QDir(projectRoot).filePath(QStringLiteral("sub/mytest"));
+    QVERIFY(QDir(mytestPath).removeRecursively());
+    QVERIFY(writeFile(mytestPath));
+
+    QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+    QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+    model.refresh();
+    waitForIdle(model);
+
+    QCOMPARE(reset.count(), 0);
+    QCOMPARE(model.data(model.index(0, 0), FileTreeModel::CategoryRole).toString(), QString());
+    QCOMPARE(model.data(model.index(rowNamed(model, QStringLiteral("guide.txt")), 0), FileTreeModel::CategoryRole)
+                 .toString(),
+             QStringLiteral("docs"));
+    const int mytestRow = rowNamed(model, QStringLiteral("mytest"));
+    QVERIFY(mytestRow >= 0);
+    QCOMPARE(model.data(model.index(mytestRow, 0), FileTreeModel::CategoryRole).toString(), QStringLiteral("test"));
+    QVERIFY(changed.count() > 0);
 }
 
 void FileTreeModelTest::idleTreeDoesNotPollRebuild()

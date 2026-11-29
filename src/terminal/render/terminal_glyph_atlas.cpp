@@ -3,6 +3,7 @@
 #include <QMutexLocker>
 #include <QSemaphore>
 #include <QSet>
+#include <QStringList>
 #include <QThread>
 #include <QThreadPool>
 
@@ -33,10 +34,69 @@ constexpr qsizetype kLogLimit = 4096;
 // costs more than it saves.
 constexpr qsizetype kGlyphsPerHelper = 16;
 constexpr int kMostHelpers = 3;
+constexpr qreal kMetricQuantizeScale = 10000.0;
 
 bool nearlyEqual(qreal left, qreal right)
 {
     return std::abs(left - right) <= 0.0001;
+}
+
+struct SharedCacheKey {
+    QString fontKey;
+    QStringList families;
+    qint64 dpr = 0;
+    qint64 cellWidth = 0;
+    qint64 cellHeight = 0;
+    qint64 baseline = 0;
+
+    bool operator==(const SharedCacheKey &other) const
+    {
+        return fontKey == other.fontKey && families == other.families && dpr == other.dpr
+            && cellWidth == other.cellWidth && cellHeight == other.cellHeight && baseline == other.baseline;
+    }
+
+    friend size_t qHash(const SharedCacheKey &key, size_t seed = 0)
+    {
+        return qHashMulti(seed, key.fontKey, key.families, key.dpr, key.cellWidth, key.cellHeight, key.baseline);
+    }
+};
+
+qint64 quantizeMetric(qreal value)
+{
+    return qint64(std::llround(value * kMetricQuantizeScale));
+}
+
+SharedCacheKey sharedCacheKey(const TerminalFontSet &fonts)
+{
+    const QFont base = fonts.baseFont();
+    return {
+        base.key(),
+        base.families(),
+        quantizeMetric(fonts.devicePixelRatio()),
+        quantizeMetric(fonts.cellWidth()),
+        quantizeMetric(fonts.cellHeight()),
+        quantizeMetric(fonts.baseline()),
+    };
+}
+
+using SharedCacheMap = QHash<SharedCacheKey, std::weak_ptr<TerminalGlyphCache>>;
+
+// Preparation-thread only: all acquire() calls and Worker teardowns that
+// release shared caches run on the single shared preparation thread.
+std::shared_ptr<SharedCacheMap> &sharedCacheRegistry()
+{
+    static auto registry = std::make_shared<SharedCacheMap>();
+    return registry;
+}
+
+QThreadPool *sharedHelperPool()
+{
+    struct Holder {
+        QThreadPool pool;
+        Holder() { pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount() - 1, 1, kMostHelpers)); }
+    };
+    static Holder shared;
+    return &shared.pool;
 }
 
 } // namespace
@@ -126,6 +186,27 @@ TerminalGlyphCache::TerminalGlyphCache() = default;
 
 TerminalGlyphCache::~TerminalGlyphCache() = default;
 
+std::shared_ptr<TerminalGlyphCache> TerminalGlyphCache::acquire(const TerminalFontSet &fonts)
+{
+    std::shared_ptr<SharedCacheMap> &registry = sharedCacheRegistry();
+    const SharedCacheKey key = sharedCacheKey(fonts);
+    if (const auto found = registry->constFind(key); found != registry->cend()) {
+        if (std::shared_ptr<TerminalGlyphCache> cached = found->lock()) return cached;
+    }
+    registry->removeIf([](SharedCacheMap::iterator it) { return it->expired(); });
+    std::weak_ptr<SharedCacheMap> weakRegistry = registry;
+    std::shared_ptr<TerminalGlyphCache> created(new TerminalGlyphCache, [weakRegistry, key](TerminalGlyphCache *cache) {
+        delete cache;
+        if (const std::shared_ptr<SharedCacheMap> map = weakRegistry.lock()) {
+            const auto it = map->find(key);
+            if (it != map->end() && it->expired()) map->erase(it);
+        }
+    });
+    created->setFonts(fonts);
+    registry->insert(key, created);
+    return created;
+}
+
 void TerminalGlyphCache::setFonts(const TerminalFontSet &fonts)
 {
     if (m_rasterizer && m_fonts.baseFont() == fonts.baseFont()
@@ -159,7 +240,7 @@ TerminalGlyphCache::GlyphKey TerminalGlyphCache::keyFor(const TerminalGlyphCell 
     return {cell.text, fontIndex(cell.font), m_rasterizer->deviceWidth(cell)};
 }
 
-void TerminalGlyphCache::load(const QVector<const TerminalRowLayout *> &rows)
+void TerminalGlyphCache::load(const QVector<TerminalGlyphCell> &cells)
 {
     struct Miss {
         GlyphKey key;
@@ -168,21 +249,16 @@ void TerminalGlyphCache::load(const QVector<const TerminalRowLayout *> &rows)
     };
     std::vector<Miss> misses;
     QSet<GlyphKey> seen;
-    for (const TerminalRowLayout *row : rows) {
-        for (const TerminalGlyphCell &cell : row->glyphCells) {
-            GlyphKey key = keyFor(cell);
-            if (m_glyphs.contains(key) || seen.contains(key)) continue;
-            seen.insert(key);
-            misses.push_back({std::move(key), &cell, {}});
-        }
+    for (const TerminalGlyphCell &cell : cells) {
+        GlyphKey key = keyFor(cell);
+        if (m_glyphs.contains(key) || seen.contains(key)) continue;
+        seen.insert(key);
+        misses.push_back({std::move(key), &cell, {}});
     }
     // A few are left to glyph().
     const int helpers = int(std::min<qsizetype>(kMostHelpers, qsizetype(misses.size()) / kGlyphsPerHelper - 1));
     if (helpers <= 0) return;
-    if (!m_pool) {
-        m_pool = std::make_unique<QThreadPool>();
-        m_pool->setMaxThreadCount(std::clamp(QThread::idealThreadCount() - 1, 1, kMostHelpers));
-    }
+    QThreadPool *pool = sharedHelperPool();
 
     // Each thread takes the next glyph nobody took yet, with a rasterizer of
     // its own; this one joins in with the cache's.
@@ -195,7 +271,7 @@ void TerminalGlyphCache::load(const QVector<const TerminalRowLayout *> &rows)
     QSemaphore finished;
     int started = 0;
     for (; started < helpers; ++started) {
-        const bool running = m_pool->tryStart([this, &rasterize, &finished]() {
+        const bool running = pool->tryStart([this, &rasterize, &finished]() {
             {
                 TerminalGlyphRasterizer rasterizer(m_fonts);
                 rasterize(rasterizer);

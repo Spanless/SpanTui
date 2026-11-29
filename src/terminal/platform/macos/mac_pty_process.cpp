@@ -19,15 +19,17 @@
 #include <climits>
 #include <condition_variable>
 #include <csignal>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
-#include <sys/select.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -43,6 +45,9 @@ constexpr qsizetype kMaximumPendingWriteBytes = 1024 * 1024;
 constexpr qsizetype kReadChunkBytes = 64 * 1024;
 // How long stop() lets the shell act on SIGHUP before SIGKILL.
 constexpr auto kHangupGrace = std::chrono::milliseconds(250);
+constexpr auto kWorkerThreadReapPollInterval = std::chrono::milliseconds(5);
+constexpr uintptr_t kWakeEventIdent = 1;
+constexpr int kMaxEventsPerWait = 64;
 // Every macOS install has this terminfo entry; xterm-kitty, which Windows
 // sessions announce, is not installed.
 constexpr QLatin1StringView kTerm{"xterm-256color"};
@@ -182,216 +187,221 @@ void setDescriptorFlags(int fd, bool nonBlocking)
     if (nonBlocking) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 }
 
-} // namespace
+std::atomic<uintptr_t> g_nextSessionId{1};
+thread_local bool g_onMultiplexerThread = false;
 
-// Two threads per session. The waiter blocks in waitpid. The I/O thread
-// waits in select() (macOS poll() does not support devices) on the master
-// and a wake pipe, reads output, writes queued input and reports the exit
-// after the last output. Callbacks arrive on the I/O thread.
-struct MacPtyProcess::Impl final {
-    int master = -1;
-    pid_t pid = 0;
-    int wakeRead = -1;
-    int wakeWrite = -1;
-    OutputCallback outputCallback;
-    ExitCallback exitCallback;
-    std::atomic_bool running = false;
-    std::thread io;
-    std::thread waiter;
-
-    // Guards everything below, and writes to the master.
-    std::mutex mutex;
-    std::condition_variable exitedChanged;
-    bool stopping = false;
-    bool exited = false;
-    int exitStatus = 0;
-    // The child exited or the pty closed: output still drains.
-    bool writesClosed = false;
+struct PtySession {
     struct PendingWrite {
         QByteArray bytes;
         TerminalInputKind kind;
     };
+
+    struct CallbackGuard {
+        PtySession *session;
+        ~CallbackGuard()
+        {
+            {
+                const std::lock_guard<std::mutex> lock(session->mutex);
+                --session->activeCallbacks;
+            }
+            session->callbacksChanged.notify_all();
+        }
+    };
+
+    const uintptr_t sessionId = g_nextSessionId.fetch_add(1, std::memory_order_relaxed);
+    int master = -1;
+    pid_t pid = 0;
+    MacPtyProcess::OutputCallback outputCallback;
+    MacPtyProcess::ExitCallback exitCallback;
+    std::atomic_bool running = false;
+    // Accessed only on the shared multiplexer thread.
+    bool readOpen = true;
+
+    // Lock order across the module: reapMutex -> mutex -> masterMutex -> multiplexer::mutex.
+    std::mutex reapMutex;
+    bool reaped = false;
+
+    // Guards session state, callbacks lifecycle, and queued writes.
+    std::mutex mutex;
+    std::condition_variable exitedChanged;
+    std::condition_variable callbacksChanged;
+    int activeCallbacks = 0;
+    bool stopping = false;
+    bool exited = false;
+    bool exitHandled = false;
+    int exitStatus = 0;
+    // The child exited or the pty closed: output still drains.
+    bool writesClosed = false;
     std::deque<PendingWrite> pendingWrites;
     QByteArray writeInFlight;
     qsizetype writeOffset = 0;
     bool bracketedPasteInFlight = false;
     qsizetype pendingWriteBytes = 0;
 
-    // Orders resizes against closing the master.
+    // Orders reads, writes, EVFILT_WRITE arming, and resizes against closing master.
     std::mutex masterMutex;
 
-    ~Impl()
+    ~PtySession()
     {
-        for (int fd : {master, wakeRead, wakeWrite}) {
-            if (fd >= 0) ::close(fd);
-        }
+        if (master >= 0) ::close(master);
     }
 
-    void wake()
+    bool tryReapNonBlocking()
     {
-        const char byte = 0;
-        // A full pipe already holds a wake-up.
-        (void)!::write(wakeWrite, &byte, 1);
-    }
-
-    void waitForExit()
-    {
-        int status = 0;
-        pid_t result = 0;
-        do {
-            result = waitpid(pid, &status, 0);
-        } while (result < 0 && errno == EINTR);
+        bool newlyReaped = false;
         {
+            const std::lock_guard<std::mutex> reapLock(reapMutex);
+            if (reaped) return true;
+            int status = 0;
+            pid_t result = 0;
+            do {
+                result = waitpid(pid, &status, WNOHANG);
+            } while (result < 0 && errno == EINTR);
+            if (result == 0) return false;
+            reaped = true;
+            newlyReaped = true;
             const std::lock_guard<std::mutex> lock(mutex);
             exited = true;
             exitStatus = result == pid ? status : 0;
             writesClosed = true;
         }
-        exitedChanged.notify_all();
-        wake();
+        if (newlyReaped) exitedChanged.notify_all();
+        return true;
+    }
+
+    void reapBlocking()
+    {
+        bool newlyReaped = false;
+        {
+            const std::lock_guard<std::mutex> reapLock(reapMutex);
+            if (reaped) return;
+            int status = 0;
+            pid_t result = 0;
+            do {
+                result = waitpid(pid, &status, 0);
+            } while (result < 0 && errno == EINTR);
+            reaped = true;
+            newlyReaped = true;
+            const std::lock_guard<std::mutex> lock(mutex);
+            exited = true;
+            exitStatus = result == pid ? status : 0;
+            writesClosed = true;
+        }
+        if (newlyReaped) exitedChanged.notify_all();
     }
 
     // mutex held. Moves queued input into flight and writes what the pty
-    // takes without blocking.
-    void pumpWrites()
-    {
-        while (!writesClosed) {
-            if (writeOffset >= writeInFlight.size()) {
-                writeInFlight.clear();
-                writeOffset = 0;
-                if (pendingWrites.empty()) return;
-                PendingWrite next = std::move(pendingWrites.front());
-                pendingWrites.pop_front();
-                if (next.kind == TerminalInputKind::PasteBegin) bracketedPasteInFlight = true;
-                if (next.kind == TerminalInputKind::PasteEnd) bracketedPasteInFlight = false;
-                pendingWriteBytes -= next.bytes.size();
-                writeInFlight = std::move(next.bytes);
-            }
-            const ssize_t written =
-                ::write(master, writeInFlight.constData() + writeOffset, size_t(writeInFlight.size() - writeOffset));
-            if (written > 0) {
-                writeOffset += written;
-            } else if (written < 0 && errno == EINTR) {
-                continue;
-            } else if (written < 0 && errno == EAGAIN) {
-                return;
-            } else {
-                writesClosed = true;
-            }
-        }
-        writeInFlight.clear();
-        writeOffset = 0;
-    }
+    // takes without blocking; arms EVFILT_WRITE only on EAGAIN.
+    void pumpWrites();
 
-    // Reads one chunk; false once every slave descriptor is closed.
+    // Reads one chunk; false once every slave descriptor is closed or stopping.
     bool readOutput(std::vector<char> &buffer, bool *more)
     {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (stopping) {
+                *more = false;
+                return false;
+            }
+        }
+
         qsizetype filled = 0;
         bool open = true;
         bool dry = false;
-        while (filled < kReadChunkBytes) {
-            const ssize_t count = ::read(master, buffer.data() + filled, size_t(kReadChunkBytes - filled));
-            if (count > 0) {
-                filled += count;
-            } else if (count < 0 && errno == EINTR) {
-                continue;
-            } else {
-                // EAGAIN: the pty ran dry. 0 or EIO: it closed.
-                open = count < 0 && errno == EAGAIN;
-                dry = true;
-                break;
+        {
+            const std::lock_guard<std::mutex> lock(masterMutex);
+            if (master < 0) {
+                *more = false;
+                return false;
+            }
+            while (filled < kReadChunkBytes) {
+                const ssize_t count = ::read(master, buffer.data() + filled, size_t(kReadChunkBytes - filled));
+                if (count > 0) {
+                    filled += count;
+                } else if (count < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    // EAGAIN: the pty ran dry. 0 or EIO: it closed.
+                    open = count < 0 && errno == EAGAIN;
+                    dry = true;
+                    break;
+                }
+            }
+            if (!dry) {
+                int available = 0;
+                dry = ioctl(master, FIONREAD, &available) != 0 || available == 0;
             }
         }
-        if (!dry) {
-            int available = 0;
-            dry = ioctl(master, FIONREAD, &available) != 0 || available == 0;
+
+        if (filled > 0) {
+            MacPtyProcess::OutputCallback callback;
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (stopping) {
+                    *more = false;
+                    return false;
+                }
+                if (outputCallback) {
+                    callback = outputCallback;
+                    ++activeCallbacks;
+                }
+            }
+            if (callback) {
+                CallbackGuard guard{this};
+                // The chunk ends where the pty ran dry: the end of one producer write.
+                callback(QByteArray(buffer.data(), int(filled)), dry);
+            }
         }
-        // The chunk ends where the pty ran dry: the end of one producer write.
-        if (filled > 0 && outputCallback) outputCallback(QByteArray(buffer.data(), int(filled)), dry);
+
         *more = open && !dry;
         return open;
     }
 
-    void runIo()
-    {
-        std::vector<char> buffer(static_cast<size_t>(kReadChunkBytes));
-        bool readOpen = true;
-        for (;;) {
-            bool wantWrite = false;
-            bool childExited = false;
-            {
-                const std::lock_guard<std::mutex> lock(mutex);
-                if (stopping) return;
-                pumpWrites();
-                wantWrite = !writesClosed && writeOffset < writeInFlight.size();
-                childExited = exited;
-            }
-            if (childExited) {
-                bool more = readOpen;
-                while (more) readOutput(buffer, &more);
-                running = false;
-                int status = 0;
-                {
-                    const std::lock_guard<std::mutex> lock(mutex);
-                    if (stopping) return;
-                    status = exitStatus;
-                }
-                if (exitCallback) exitCallback(exitCodeOf(status));
-                return;
-            }
-
-            fd_set readable;
-            fd_set writable;
-            FD_ZERO(&readable);
-            FD_ZERO(&writable);
-            FD_SET(wakeRead, &readable);
-            if (readOpen) FD_SET(master, &readable);
-            if (wantWrite) FD_SET(master, &writable);
-            if (select(std::max(master, wakeRead) + 1, &readable, &writable, nullptr, nullptr) < 0) {
-                if (errno == EINTR) continue;
-                qWarning("Terminal I/O wait failed: %s", std::strerror(errno));
-                endAfterIoFailure();
-                return;
-            }
-            if (FD_ISSET(wakeRead, &readable)) {
-                char drain[64];
-                while (::read(wakeRead, drain, sizeof drain) > 0) {}
-            }
-            if (readOpen && FD_ISSET(master, &readable)) {
-                bool more = true;
-                while (more && readOpen) readOpen = readOutput(buffer, &more);
-                if (!readOpen) {
-                    const std::lock_guard<std::mutex> lock(mutex);
-                    writesClosed = true;
-                }
-            }
-        }
-    }
-
-    // The I/O thread can no longer serve the pty: the child is ended and its
+    // The multiplexer can no longer serve the pty: the child is ended and its
     // exit reported, so the session does not stay running without I/O.
     void endAfterIoFailure()
     {
-        const pid_t foreground = foregroundGroup();
-        std::unique_lock<std::mutex> lock(mutex);
-        writesClosed = true;
-        if (!exited) {
-            lock.unlock();
+        const pid_t foreground = pid > 0 ? foregroundGroup() : -1;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            writesClosed = true;
+            pendingWrites.clear();
+            writeInFlight.clear();
+            writeOffset = 0;
+            pendingWriteBytes = 0;
+            if (stopping || exitHandled) return;
+        }
+        if (pid > 0 && !tryReapNonBlocking()) {
             hangUp(foreground);
-            lock.lock();
-            if (!exitedChanged.wait_for(lock, kHangupGrace, [this]() { return exited || stopping; })) {
-                lock.unlock();
+            const auto deadline = std::chrono::steady_clock::now() + kHangupGrace;
+            while (!tryReapNonBlocking() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(kWorkerThreadReapPollInterval);
+            }
+            if (!tryReapNonBlocking()) {
                 kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
-                lock.lock();
+                if (foreground > 0 && foreground != pid) kill(-foreground, SIGKILL);
             }
         }
-        exitedChanged.wait(lock, [this]() { return exited || stopping; });
-        if (stopping) return;
-        const int status = exitStatus;
-        lock.unlock();
+        if (pid > 0) reapBlocking();
+
+        int status = 0;
+        MacPtyProcess::ExitCallback callback;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (stopping || exitHandled) return;
+            exitHandled = true;
+            status = exitStatus;
+            if (exitCallback) {
+                callback = exitCallback;
+                ++activeCallbacks;
+            }
+        }
         running = false;
-        if (exitCallback) exitCallback(exitCodeOf(status));
+        if (callback) {
+            CallbackGuard guard{this};
+            callback(exitCodeOf(status));
+        }
     }
 
     // The process group in the pty's foreground (a job the shell started);
@@ -412,45 +422,463 @@ struct MacPtyProcess::Impl final {
         if (foreground > 0 && foreground != pid) kill(-foreground, SIGHUP);
     }
 
-    // A thread may end its own session from a callback; it cannot join
-    // itself.
-    static void finish(std::thread &thread)
+    void shutdown();
+};
+
+// Shared single-thread kqueue multiplexer across all active macOS PTY sessions.
+// Starts its worker thread on demand (0 -> 1 active sessions) and exits cleanly
+// when no active sessions remain (1 -> 0). Callbacks arrive on the worker thread.
+class MacPtyMultiplexer final {
+public:
+    bool ensureOpen(int *errorOut)
     {
-        if (!thread.joinable()) return;
-        if (thread.get_id() == std::this_thread::get_id()) {
-            thread.detach();
-        } else {
-            thread.join();
+        const std::lock_guard<std::mutex> lock(mutex);
+        return ensureOpenLocked(errorOut);
+    }
+
+    bool registerSession(const std::shared_ptr<PtySession> &session, int *errorOut)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!ensureOpenLocked(errorOut)) return false;
+
+        const int fd = kq.load(std::memory_order_acquire);
+        struct kevent readEvent{};
+        EV_SET(&readEvent, uintptr_t(session->master), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0,
+               reinterpret_cast<void *>(session->sessionId));
+        while (kevent(fd, &readEvent, 1, nullptr, 0, nullptr) < 0) {
+            if (errno == EINTR) continue;
+            if (errorOut) *errorOut = errno;
+            return false;
+        }
+
+        struct kevent procEvent{};
+        EV_SET(&procEvent, uintptr_t(session->pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0,
+               reinterpret_cast<void *>(session->sessionId));
+        while (kevent(fd, &procEvent, 1, nullptr, 0, nullptr) < 0) {
+            if (errno == EINTR) continue;
+            // ESRCH means the child already exited into a zombie; tryReapNonBlocking()
+            // right after registration will reap it and schedule output drain + exit callback.
+            if (errno == ESRCH) break;
+            const int savedError = errno;
+            deleteFilter(uintptr_t(session->master), EVFILT_READ);
+            if (errorOut) *errorOut = savedError;
+            return false;
+        }
+
+        byMaster[session->master] = session;
+        byPid[session->pid] = session;
+        if (!workerRunning) {
+            if (worker.joinable()) worker.join();
+            workerRunning = true;
+            worker = std::thread([this]() { run(); });
+        }
+        return true;
+    }
+
+    void armWrite(int masterFd, uintptr_t sessionId) const
+    {
+        const int fd = kq.load(std::memory_order_acquire);
+        if (fd < 0 || masterFd < 0) return;
+        struct kevent writeEvent{};
+        EV_SET(&writeEvent, uintptr_t(masterFd), EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0,
+               reinterpret_cast<void *>(sessionId));
+        while (kevent(fd, &writeEvent, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
+    }
+
+    void notifyExited(const std::shared_ptr<PtySession> &session)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto it = byPid.find(session->pid);
+        if (it == byPid.end() || it->second.get() != session.get()) return;
+        pendingExits.push_back(session);
+        wakeLocked();
+    }
+
+    void deleteMasterRead(PtySession *session) const
+    {
+        const std::lock_guard<std::mutex> masterLock(session->masterMutex);
+        const int masterFd = session->master;
+        if (masterFd < 0) return;
+        deleteFilter(uintptr_t(masterFd), EVFILT_READ);
+    }
+
+    void unregisterMaster(PtySession *session)
+    {
+        const std::lock_guard<std::mutex> masterLock(session->masterMutex);
+        const int masterFd = session->master;
+        if (masterFd < 0) return;
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto it = byMaster.find(masterFd);
+        if (it != byMaster.end() && it->second.get() == session) {
+            byMaster.erase(it);
+            deleteMasterFilters(masterFd);
+            wakeIfIdleLocked();
         }
     }
 
-    void shutdown()
+    void unregisterPid(PtySession *session)
     {
+        if (session->pid <= 0) return;
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto it = byPid.find(session->pid);
+        if (it != byPid.end() && it->second.get() == session) {
+            byPid.erase(it);
+            deleteFilter(uintptr_t(session->pid), EVFILT_PROC);
+            wakeIfIdleLocked();
+        }
+    }
+
+    void unregisterSession(PtySession *session)
+    {
+        unregisterMaster(session);
+        unregisterPid(session);
+    }
+
+    static bool isOnWorkerThread() { return g_onMultiplexerThread; }
+
+private:
+    bool ensureOpenLocked(int *errorOut)
+    {
+        if (kq.load(std::memory_order_acquire) >= 0) return true;
+        const int fd = kqueue();
+        if (fd < 0) {
+            if (errorOut) *errorOut = errno;
+            return false;
+        }
+        setDescriptorFlags(fd, false);
+        struct kevent wakeEvent{};
+        EV_SET(&wakeEvent, kWakeEventIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+        while (kevent(fd, &wakeEvent, 1, nullptr, 0, nullptr) < 0) {
+            if (errno == EINTR) continue;
+            const int savedError = errno;
+            ::close(fd);
+            if (errorOut) *errorOut = savedError;
+            return false;
+        }
+        kq.store(fd, std::memory_order_release);
+        return true;
+    }
+
+    void deleteFilter(uintptr_t ident, int16_t filter) const
+    {
+        const int fd = kq.load(std::memory_order_acquire);
+        if (fd < 0) return;
+        struct kevent ev{};
+        EV_SET(&ev, ident, filter, EV_DELETE, 0, 0, nullptr);
+        while (kevent(fd, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
+    }
+
+    void deleteMasterFilters(int masterFd) const
+    {
+        deleteFilter(uintptr_t(masterFd), EVFILT_READ);
+        deleteFilter(uintptr_t(masterFd), EVFILT_WRITE);
+    }
+
+    void wakeLocked() const
+    {
+        const int fd = kq.load(std::memory_order_acquire);
+        if (fd < 0) return;
+        struct kevent ev{};
+        EV_SET(&ev, kWakeEventIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        while (kevent(fd, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
+    }
+
+    void wakeIfIdleLocked() const
+    {
+        if (workerRunning && byMaster.empty() && byPid.empty() && pendingExits.empty()) {
+            wakeLocked();
+        }
+    }
+
+    std::shared_ptr<PtySession> findByMaster(int masterFd, uintptr_t sessionId)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto it = byMaster.find(masterFd);
+        if (it == byMaster.end() || it->second->sessionId != sessionId) return {};
+        return it->second;
+    }
+
+    std::shared_ptr<PtySession> findByPid(pid_t pid, uintptr_t sessionId)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto it = byPid.find(pid);
+        if (it == byPid.end() || it->second->sessionId != sessionId) return {};
+        return it->second;
+    }
+
+    void removePidEntry(PtySession *session)
+    {
+        if (session->pid <= 0) return;
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto it = byPid.find(session->pid);
+        if (it != byPid.end() && it->second.get() == session) {
+            byPid.erase(it);
+            wakeIfIdleLocked();
+        }
+    }
+
+    void handleReadable(const std::shared_ptr<PtySession> &session, std::vector<char> &buffer, uint16_t flags)
+    {
+        bool more = session->readOpen;
+        while (more && session->readOpen) {
+            session->readOpen = session->readOutput(buffer, &more);
+        }
+        if ((flags & EV_EOF) && session->readOpen) {
+            session->readOpen = false;
+        }
+        if (!session->readOpen) {
+            deleteMasterRead(session.get());
+            const std::lock_guard<std::mutex> lock(session->mutex);
+            session->writesClosed = true;
+            session->pendingWrites.clear();
+            session->writeInFlight.clear();
+            session->writeOffset = 0;
+            session->pendingWriteBytes = 0;
+        }
+    }
+
+    void handleWritable(const std::shared_ptr<PtySession> &session)
+    {
+        const std::lock_guard<std::mutex> lock(session->mutex);
+        if (session->stopping) return;
+        session->pumpWrites();
+    }
+
+    void handleChildExit(const std::shared_ptr<PtySession> &session, std::vector<char> &buffer)
+    {
+        int status = 0;
+        {
+            const std::lock_guard<std::mutex> lock(session->mutex);
+            if (session->stopping || session->exitHandled) return;
+            session->exitHandled = true;
+            status = session->exitStatus;
+        }
+
+        bool more = session->readOpen;
+        while (more && session->readOpen) {
+            session->readOpen = session->readOutput(buffer, &more);
+        }
+
+        unregisterSession(session.get());
+        session->running = false;
+
+        MacPtyProcess::ExitCallback callback;
+        {
+            const std::lock_guard<std::mutex> lock(session->mutex);
+            if (!session->stopping && session->exitCallback) {
+                callback = session->exitCallback;
+                ++session->activeCallbacks;
+            }
+        }
+        if (callback) {
+            PtySession::CallbackGuard guard{session.get()};
+            callback(exitCodeOf(status));
+        }
+    }
+
+    bool failAllSessions()
+    {
+        std::vector<std::shared_ptr<PtySession>> sessions;
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            stopping = true;
-            pendingWrites.clear();
-            pendingWriteBytes = 0;
+            auto addUnique = [&sessions](const std::shared_ptr<PtySession> &session) {
+                if (std::find(sessions.begin(), sessions.end(), session) == sessions.end()) {
+                    sessions.push_back(session);
+                }
+            };
+            for (const auto &entry : byMaster) {
+                deleteMasterFilters(entry.first);
+                addUnique(entry.second);
+            }
+            for (const auto &entry : byPid) {
+                deleteFilter(uintptr_t(entry.first), EVFILT_PROC);
+                addUnique(entry.second);
+            }
+            for (const auto &session : pendingExits) {
+                addUnique(session);
+            }
+            byMaster.clear();
+            byPid.clear();
+            pendingExits.clear();
+        }
+        for (const auto &session : sessions) {
+            session->endAfterIoFailure();
+        }
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!byMaster.empty() || !byPid.empty() || !pendingExits.empty()) return true;
+        workerRunning = false;
+        return false;
+    }
+
+    void run()
+    {
+        struct WorkerThreadFlagGuard {
+            WorkerThreadFlagGuard() { g_onMultiplexerThread = true; }
+            ~WorkerThreadFlagGuard() { g_onMultiplexerThread = false; }
+        } threadGuard;
+
+        std::vector<char> buffer(static_cast<size_t>(kReadChunkBytes));
+        struct kevent events[kMaxEventsPerWait];
+        const int fd = kq.load(std::memory_order_acquire);
+
+        for (;;) {
+            std::vector<std::shared_ptr<PtySession>> exitsToHandle;
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                exitsToHandle.swap(pendingExits);
+                if (exitsToHandle.empty() && byMaster.empty() && byPid.empty()) {
+                    workerRunning = false;
+                    return;
+                }
+            }
+
+            for (const auto &session : exitsToHandle) {
+                handleChildExit(session, buffer);
+            }
+
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (!pendingExits.empty()) continue;
+                if (byMaster.empty() && byPid.empty()) {
+                    workerRunning = false;
+                    return;
+                }
+            }
+
+            const int ready = kevent(fd, nullptr, 0, events, kMaxEventsPerWait, nullptr);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                qWarning("Terminal I/O wait failed: %s", std::strerror(errno));
+                if (failAllSessions()) continue;
+                return;
+            }
+
+            for (int i = 0; i < ready; ++i) {
+                const struct kevent &ev = events[i];
+                if (ev.filter == EVFILT_USER) continue;
+
+                const auto eventSessionId = reinterpret_cast<uintptr_t>(ev.udata);
+                if (ev.filter == EVFILT_READ) {
+                    const auto session = findByMaster(int(ev.ident), eventSessionId);
+                    if (!session) continue;
+                    handleReadable(session, buffer, ev.flags);
+                } else if (ev.filter == EVFILT_WRITE) {
+                    const auto session = findByMaster(int(ev.ident), eventSessionId);
+                    if (!session) continue;
+                    handleWritable(session);
+                } else if (ev.filter == EVFILT_PROC) {
+                    const auto session = findByPid(pid_t(ev.ident), eventSessionId);
+                    if (!session) continue;
+                    if ((ev.flags & EV_ERROR) && int(ev.data) != ESRCH) continue;
+                    session->reapBlocking();
+                    removePidEntry(session.get());
+                    handleChildExit(session, buffer);
+                }
+            }
+        }
+    }
+
+    std::atomic<int> kq{-1};
+    std::mutex mutex;
+    std::unordered_map<int, std::shared_ptr<PtySession>> byMaster;
+    std::unordered_map<pid_t, std::shared_ptr<PtySession>> byPid;
+    std::vector<std::shared_ptr<PtySession>> pendingExits;
+    std::thread worker;
+    bool workerRunning = false;
+};
+
+// Immortal heap singleton: detached retireProcess threads at process exit may
+// still call stop() after static destructors begin running.
+static MacPtyMultiplexer *multiplexer()
+{
+    static auto *instance = new MacPtyMultiplexer;
+    return instance;
+}
+
+void PtySession::pumpWrites()
+{
+    const std::lock_guard<std::mutex> masterLock(masterMutex);
+    if (master < 0) writesClosed = true;
+    while (!writesClosed) {
+        if (writeOffset >= writeInFlight.size()) {
             writeInFlight.clear();
             writeOffset = 0;
+            if (pendingWrites.empty()) return;
+            PendingWrite next = std::move(pendingWrites.front());
+            pendingWrites.pop_front();
+            if (next.kind == TerminalInputKind::PasteBegin) bracketedPasteInFlight = true;
+            if (next.kind == TerminalInputKind::PasteEnd) bracketedPasteInFlight = false;
+            pendingWriteBytes -= next.bytes.size();
+            writeInFlight = std::move(next.bytes);
         }
-        exitedChanged.notify_all();
-        if (wakeWrite >= 0) wake();
-        finish(io);
+        const ssize_t written =
+            ::write(master, writeInFlight.constData() + writeOffset, size_t(writeInFlight.size() - writeOffset));
+        if (written > 0) {
+            writeOffset += written;
+        } else if (written < 0 && errno == EINTR) {
+            continue;
+        } else if (written < 0 && errno == EAGAIN) {
+            if (!stopping) multiplexer()->armWrite(master, sessionId);
+            return;
+        } else {
+            writesClosed = true;
+        }
+    }
+    writeInFlight.clear();
+    writeOffset = 0;
+    pendingWrites.clear();
+    pendingWriteBytes = 0;
+}
 
-        bool reaped = false;
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            reaped = exited;
-        }
-        const pid_t foreground = pid > 0 ? foregroundGroup() : -1;
-        if (!reaped && pid > 0) hangUp(foreground);
-        {
-            const std::lock_guard<std::mutex> lock(masterMutex);
-            if (master >= 0) ::close(master);
-            master = -1;
-        }
-        if (pid > 0) {
+void PtySession::shutdown()
+{
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        stopping = true;
+        writesClosed = true;
+        pendingWrites.clear();
+        pendingWriteBytes = 0;
+        writeInFlight.clear();
+        writeOffset = 0;
+    }
+    exitedChanged.notify_all();
+
+    auto *mux = multiplexer();
+    mux->unregisterMaster(this);
+    const bool onWorkerThread = MacPtyMultiplexer::isOnWorkerThread();
+    if (!onWorkerThread) {
+        std::unique_lock<std::mutex> lock(mutex);
+        callbacksChanged.wait(lock, [this]() { return activeCallbacks == 0; });
+    }
+
+    bool alreadyReaped = false;
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        alreadyReaped = exited;
+    }
+    const pid_t foreground = pid > 0 ? foregroundGroup() : -1;
+    if (!alreadyReaped && pid > 0) hangUp(foreground);
+    {
+        const std::lock_guard<std::mutex> lock(masterMutex);
+        if (master >= 0) ::close(master);
+        master = -1;
+    }
+    if (!alreadyReaped && pid > 0) {
+        if (onWorkerThread) {
+            const auto deadline = std::chrono::steady_clock::now() + kHangupGrace;
+            while (!tryReapNonBlocking() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(kWorkerThreadReapPollInterval);
+            }
+            bool childExited = false;
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                childExited = exited;
+            }
+            if (!childExited) {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+            }
+        } else {
             std::unique_lock<std::mutex> lock(mutex);
             if (!exitedChanged.wait_for(lock, kHangupGrace, [this]() { return exited; })) {
                 lock.unlock();
@@ -458,13 +886,18 @@ struct MacPtyProcess::Impl final {
                 kill(pid, SIGKILL);
             }
         }
-        // A foreground job that ignores the hangup outlives the shell; it is
-        // still this session's, as a job object's processes are on Windows.
-        if (foreground > 0 && foreground != pid) kill(-foreground, SIGKILL);
-        finish(waiter);
-        running = false;
     }
-};
+    // A foreground job that ignores the hangup outlives the shell; it is
+    // still this session's, as a job object's processes are on Windows.
+    if (foreground > 0 && foreground != pid) kill(-foreground, SIGKILL);
+    mux->unregisterPid(this);
+    if (pid > 0) reapBlocking();
+    running = false;
+}
+
+} // namespace
+
+struct MacPtyProcess::Impl final : PtySession {};
 
 MacPtyProcess::MacPtyProcess() = default;
 
@@ -517,14 +950,13 @@ bool MacPtyProcess::start(const StartOptions &options, OutputCallback outputCall
     const std::vector<char *> argv = pointers(argumentBytes);
     const std::vector<char *> envp = pointers(environmentBytes);
 
+    int ioError = 0;
+    if (!multiplexer()->ensureOpen(&ioError)) {
+        return fail(systemErrorMessage(QStringLiteral("Could not start terminal I/O:"), ioError));
+    }
+
     auto impl = std::make_shared<Impl>();
-    int wake[2] = {-1, -1};
     int errorPipe[2] = {-1, -1};
-    if (pipe(wake) != 0) return fail(systemErrorMessage(QStringLiteral("Could not start terminal I/O:"), errno));
-    impl->wakeRead = wake[0];
-    impl->wakeWrite = wake[1];
-    setDescriptorFlags(impl->wakeRead, true);
-    setDescriptorFlags(impl->wakeWrite, true);
     if (pipe(errorPipe) != 0) return fail(systemErrorMessage(QStringLiteral("Could not start shell:"), errno));
     setDescriptorFlags(errorPipe[0], false);
     setDescriptorFlags(errorPipe[1], false);
@@ -557,19 +989,22 @@ bool MacPtyProcess::start(const StartOptions &options, OutputCallback outputCall
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         return fail(systemErrorMessage(QStringLiteral("Could not start shell:"), childError));
     }
-    if (master >= FD_SETSIZE || impl->wakeRead >= FD_SETSIZE) {
-        kill(pid, SIGKILL);
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        return fail(QStringLiteral("Could not start terminal I/O: too many open files."));
-    }
 
     impl->outputCallback = std::move(outputCallback);
     impl->exitCallback = std::move(exitCallback);
     impl->running = true;
-    impl->waiter = std::thread([impl]() { impl->waitForExit(); });
-    impl->io = std::thread([impl]() { impl->runIo(); });
-    std::atomic_store(&m_impl, std::move(impl));
+    std::atomic_store(&m_impl, impl);
+    if (!multiplexer()->registerSession(impl, &ioError)) {
+        std::atomic_store(&m_impl, std::shared_ptr<Impl>());
+        impl->running = false;
+        kill(pid, SIGKILL);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return fail(systemErrorMessage(QStringLiteral("Could not start terminal I/O:"), ioError));
+    }
+    if (impl->tryReapNonBlocking()) {
+        multiplexer()->notifyExited(impl);
+    }
     return true;
 }
 
@@ -577,16 +1012,14 @@ bool MacPtyProcess::write(const QByteArray &bytes, TerminalInputKind kind)
 {
     const auto impl = std::atomic_load(&m_impl);
     if (!impl || bytes.isEmpty() || !impl->running) return false;
-    {
-        const std::lock_guard<std::mutex> lock(impl->mutex);
-        if (impl->stopping || impl->writesClosed || bytes.size() > kMaximumPendingWriteBytes
-            || impl->pendingWriteBytes + bytes.size() > kMaximumPendingWriteBytes) {
-            return false;
-        }
-        impl->pendingWrites.push_back({bytes, kind});
-        impl->pendingWriteBytes += bytes.size();
+    const std::lock_guard<std::mutex> lock(impl->mutex);
+    if (impl->stopping || impl->writesClosed || bytes.size() > kMaximumPendingWriteBytes
+        || impl->pendingWriteBytes + bytes.size() > kMaximumPendingWriteBytes) {
+        return false;
     }
-    impl->wake();
+    impl->pendingWrites.push_back({bytes, kind});
+    impl->pendingWriteBytes += bytes.size();
+    impl->pumpWrites();
     return true;
 }
 
@@ -594,23 +1027,21 @@ bool MacPtyProcess::cancelPendingWritesAndInterrupt()
 {
     const auto impl = std::atomic_load(&m_impl);
     if (!impl || !impl->running) return false;
-    {
-        const std::lock_guard<std::mutex> lock(impl->mutex);
-        if (impl->stopping || impl->writesClosed) return false;
-        QByteArray control;
-        if (impl->bracketedPasteInFlight) control.append("\x1b[201~", 6);
-        // The line discipline turns it into SIGINT for the foreground job.
-        control.append(char(0x03));
-        impl->bracketedPasteInFlight = false;
-        impl->pendingWrites.erase(
-            std::remove_if(impl->pendingWrites.begin(), impl->pendingWrites.end(),
-                           [](const Impl::PendingWrite &write) { return write.kind != TerminalInputKind::Protocol; }),
-            impl->pendingWrites.end());
-        impl->pendingWriteBytes = control.size();
-        for (const auto &write : impl->pendingWrites) impl->pendingWriteBytes += write.bytes.size();
-        impl->pendingWrites.push_front({std::move(control), TerminalInputKind::Protocol});
-    }
-    impl->wake();
+    const std::lock_guard<std::mutex> lock(impl->mutex);
+    if (impl->stopping || impl->writesClosed) return false;
+    QByteArray control;
+    if (impl->bracketedPasteInFlight) control.append("\x1b[201~", 6);
+    // The line discipline turns it into SIGINT for the foreground job.
+    control.append(char(0x03));
+    impl->bracketedPasteInFlight = false;
+    impl->pendingWrites.erase(
+        std::remove_if(impl->pendingWrites.begin(), impl->pendingWrites.end(),
+                       [](const Impl::PendingWrite &write) { return write.kind != TerminalInputKind::Protocol; }),
+        impl->pendingWrites.end());
+    impl->pendingWriteBytes = control.size();
+    for (const auto &write : impl->pendingWrites) impl->pendingWriteBytes += write.bytes.size();
+    impl->pendingWrites.push_front({std::move(control), TerminalInputKind::Protocol});
+    impl->pumpWrites();
     return true;
 }
 

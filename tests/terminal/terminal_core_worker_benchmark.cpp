@@ -33,9 +33,15 @@ namespace {
 QString frameText(const Frame &frame) {
     QString result;
     for (const Line &line : frame.lines) {
-        for (const Cell &cell : line.cells) {
-            if (!cell.continuation) {
-                result += cell.text.isEmpty() ? QStringLiteral(" ") : cell.text;
+        for (int col = 0; col < line.cells.size(); ++col) {
+            const Cell &cell = line.cells.at(col);
+            if (cell.continuation()) {
+                continue;
+            }
+            if (cell.isEmptyText()) {
+                result.append(QLatin1Char(' '));
+            } else {
+                line.appendCellText(col, result);
             }
         }
         result += QLatin1Char('\n');
