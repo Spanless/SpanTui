@@ -88,12 +88,14 @@ dev.bat worktree add|list|remove|prune
 
 ### 编译缓存
 
-`CMakeLists.txt` 在 `PATH` 上找到 sccache 时以它为编译器启动器；找不到就不用缓存，构建照常。
+`CMakeLists.txt` 在 `PATH` 上找到 sccache 时启用编译器缓存（C、C++，以及 macOS 上的 `OBJCXX`）；找不到就不用缓存，构建照常。
 
-- **一个仓库一个服务**：工具链 `PATH` 就绪后（`Use-SpanTuiToolchainPath`）把本进程及其编译指向本仓库专用的 sccache 服务：端口由主检出路径算出（42300–42799，不与其他项目占用的默认端口相遇），缓存目录见 `SPANTUI_SCCACHE_DIR`，基准目录（`SCCACHE_BASEDIRS`）为主检出与各工作树的根，以及不在根下的各构建树。sccache 先从预处理输出与 `-I` 等路径参数中去掉基准目录再算哈希，所以一个检出编过的对象另一个检出直接命中；它不认的参数里的检出路径不去掉，所以不加 `-ffile-prefix-map=<检出>/=` 之类按检出变化的编译选项——加了各检出互不命中。
+- **一个仓库一个服务**：工具链 `PATH` 就绪后（`Use-SpanTuiToolchainPath`）把本进程及其编译指向本仓库专用的 sccache 服务：端口由主检出路径算出（42300–42799，不与其他项目占用的默认端口相遇），缓存目录见 `SPANTUI_SCCACHE_DIR`，基准目录（`SCCACHE_BASEDIRS`）为主检出与各工作树的根，以及不在根下的各构建树，并设 `SCCACHE_DIRECT=false` 关闭预处理缓存模式（该模式在清单里记录首次编译检出的绝对头文件路径，多工作树下只改头文件时会直接误命中另一检出的旧对象）。关闭后 sccache 每次经本地预处理器读取当前检出的真实头文件，再从预处理输出与 `-I` 等路径参数中去掉基准目录后算哈希，所以一个检出编过的对象另一个检出可安全命中；它不认的参数里的检出路径不去掉，所以不加 `-ffile-prefix-map=<检出>/=` 之类按检出变化的编译选项——加了各检出互不命中。
+- **跨工作树依赖文件重写（`tools/sccache_launcher.cpp`）**：sccache 跨工作树命中时会把首次编译所在检出的 `-MF` 依赖文件（`.d`）原样解包；若直接交给 Ninja，`.ninja_deps` 会记录另一检出的头文件，导致当前工作树修改头文件后 Ninja 漏编未触及的目标文件。本机构建时 `CMakeLists.txt` 在配置阶段把 `tools/sccache_launcher.cpp`（核心逻辑在 `tools/sccache_launcher_core.h`，测试 `tests/core/sccache_launcher_test.cpp`）编译为原生启动器 `spantui-sccache-launcher` 包在 sccache 外层：编译成功后，它读取共享缓存目录里的 `spantui-basedirs.txt`（由 `tools/toolchain.ps1` 与配置阶段登记全部已知检出的源目录和构建目录，未知/已删工作树再按 `-c` 源文件后缀反推），先对每个绝对路径词法折叠 `.`/`..`（覆盖 Qt `moc` 生成的相对 `#include "../../..."` 路径），再按最长前缀优先且要求路径分隔符边界，把 `.d` 中其他检出的源/构建前缀重写回当前检出后再由 Ninja 吸收。
+- **确定性资源时间戳**：本地开发与测试构建（`tools/devtool/start-worker.ps1`、`tools/devtool/test-worker.ps1`）默认设 `QT_RCC_SOURCE_DATE_OVERRIDE=946684800`（已由调用方设置时保留），消除不同工作树文件 mtime 差异导致的 `qrc_*.cpp` 缓存未命中；打包与发版构建不设该变量，保持真实时间戳。
 - **基准目录随检出变化**：服务只在启动时读基准目录。`dev worktree add|remove|prune` 与每次构建前比对服务的基准目录与缓存目录，不一致时重启服务；其他检出有 dev 命令在运行（持有其互斥量）时不重启——重启会打断它的编译——本次构建只是少命中，下次再同步。只认基准目录的 sccache 版本才共享；更早的版本照常缓存但各检出互不命中。
 - **命中的对象带着编译它的检出路径**：`__FILE__`（日志上下文）与调试信息里的源码路径是首次编译它的那个检出的；gdb 停在别的检出的文件上时用 `set substitute-path <那个检出> <本检出>`。行为不能依赖这些路径：编译定义不得带源码目录、构建树或目标文件路径（`check-layout` 的 `define` 规则），否则命中的对象会读写别的检出。测试要的字体以资源嵌入（`spantui_add_font_resources`），构建产物按测试程序所在目录查找。
-- **CI**：`SPANTUI_SCCACHE=external`，沿用 CI 自己启动的服务与经 actions/cache 恢复的目录（见 [验证门禁](verification.md)）。
+- **CI**：`SPANTUI_SCCACHE=external`，沿用 CI 自己启动的服务与经 actions/cache 恢复的目录（单检出环境不包裹原生启动器，见 [验证门禁](verification.md)）。
 
 ### 静态库分层
 

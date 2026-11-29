@@ -34,6 +34,11 @@ $startSw = [System.Diagnostics.Stopwatch]::StartNew()
 
 $toolchain = Resolve-SpanTuiToolchain
 Use-SpanTuiToolchainPath $toolchain
+# Constant rcc timestamp so fresh worktree checkouts reuse cached qrc_*.cpp.obj
+# objects across checkouts (matches CI; package/release builds keep real mtimes).
+if ([string]::IsNullOrWhiteSpace($env:QT_RCC_SOURCE_DATE_OVERRIDE)) {
+    $env:QT_RCC_SOURCE_DATE_OVERRIDE = '946684800'
+}
 
 function Show-LaunchDiagnostics {
     $data = Get-SpanTuiDevPath -Name 'data' -Root $root

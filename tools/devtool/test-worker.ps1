@@ -42,6 +42,11 @@ $appName = 'SpanTui-test'
 
 $toolchain = Resolve-SpanTuiToolchain
 Use-SpanTuiToolchainPath $toolchain
+# Constant rcc timestamp so fresh worktree checkouts reuse cached qrc_*.cpp.obj
+# objects across checkouts (matches CI; package/release builds keep real mtimes).
+if ([string]::IsNullOrWhiteSpace($env:QT_RCC_SOURCE_DATE_OVERRIDE)) {
+    $env:QT_RCC_SOURCE_DATE_OVERRIDE = '946684800'
+}
 
 # gcovr lives in a virtual environment under .dev\tools (or on PATH); its
 # absence is reported before anything is built.
