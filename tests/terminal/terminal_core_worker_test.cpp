@@ -293,6 +293,18 @@ struct DirectFrameRecorder {
         };
     }
 };
+
+TerminalSelectionEvent selectionAt(TerminalSelectionEvent::Kind kind, int row, int column, qreal x, qint64 timeMs = 0)
+{
+    TerminalSelectionEvent event;
+    event.kind = kind;
+    event.row = row;
+    event.column = column;
+    event.x = x;
+    event.y = row * 20 + 10;
+    event.timeMs = timeMs;
+    return event;
+}
 }
 
 class TerminalCoreWorkerTest final : public QObject {
@@ -303,6 +315,7 @@ private slots:
     void keepsUserEchoCursorVisible();
     void forceEndsStalledSynchronizedUpdateSoLaterFramesPublish();
     void directFrameConsumerReceivesSnapshotsAndFallsBackWhenCleared();
+    void frameStoreCachesSelectedTextAcrossSelectionLifecycle();
     void consecutivePastesEachArriveInTheirOwnBracket();
     void keyTypedAfterAPasteReachesTheChildAfterIt();
     void keysTypedDuringMultiSlicePasteFollowClosingBracket();
@@ -453,6 +466,75 @@ void TerminalCoreWorkerTest::directFrameConsumerReceivesSnapshotsAndFallsBackWhe
     QCOMPARE(recorder.sequences.size(), directCountBeforeFallback);
     QVERIFY(store->latest().sequence > firstSequence);
     worker.shutdown();
+}
+
+void TerminalCoreWorkerTest::frameStoreCachesSelectedTextAcrossSelectionLifecycle()
+{
+    using Kind = TerminalSelectionEvent::Kind;
+    auto queue = std::make_shared<TerminalOutputQueue>();
+    auto store = std::make_shared<TerminalFrameStore>();
+    QVERIFY(queue->open() || queue->size() == 0);
+
+    TerminalCoreWorker worker(QStringLiteral("selection-cache"), 20, 4, 64, queue, store);
+    worker.initialize();
+    worker.setCellPixelSize(QSize(10, 20));
+    worker.setRenderConsumer(true, 60);
+
+    queue->append(QByteArrayLiteral("hello world\r\nsecond line"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(frameText(store->latest().frame).contains(QStringLiteral("second line")), 2000);
+    QVERIFY(store->selectedText().isEmpty());
+
+    // Drag selection updates the cached selected text immediately.
+    worker.selectionEvent(selectionAt(Kind::Press, 0, 0, 2));
+    worker.selectionEvent(selectionAt(Kind::Drag, 0, 4, 48));
+    worker.selectionEvent(selectionAt(Kind::Release, 0, 4, 48));
+    QCOMPARE(store->selectedText(), QStringLiteral("hello"));
+
+    // Double-click selection replaces the cached selected text.
+    worker.selectionEvent(selectionAt(Kind::Press, 0, 7, 75, 1000));
+    worker.selectionEvent(selectionAt(Kind::Release, 0, 7, 75, 1000));
+    worker.selectionEvent(selectionAt(Kind::Press, 0, 7, 75, 1100));
+    worker.selectionEvent(selectionAt(Kind::Release, 0, 7, 75, 1100));
+    QCOMPARE(store->selectedText(), QStringLiteral("world"));
+
+    // selectAll populates and clearSelection clears the cache.
+    worker.selectAll();
+    QVERIFY(store->selectedText().contains(QStringLiteral("hello world")));
+    QVERIFY(store->selectedText().contains(QStringLiteral("second line")));
+    worker.clearSelection();
+    QVERIFY(store->selectedText().isEmpty());
+
+    // Output that clears or switches away from the engine selection clears the cache on publish.
+    worker.selectAll();
+    QVERIFY(!store->selectedText().isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().frame.hasSelection, 2000);
+    queue->append(QByteArrayLiteral("\x1b[?1049h"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().frame.alternateScreen && !store->latest().frame.hasSelection, 2000);
+    QVERIFY(store->selectedText().isEmpty());
+    queue->append(QByteArrayLiteral("\x1b[?1049l"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(!store->latest().frame.alternateScreen, 2000);
+    worker.clearSelection();
+    QVERIFY(store->selectedText().isEmpty());
+
+    // New transport epoch and shutdown both clear the cached selected text.
+    queue->append(QByteArrayLiteral("\r\nepoch text"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(frameText(store->latest().frame).contains(QStringLiteral("epoch text")), 2000);
+    worker.selectAll();
+    QVERIFY(store->selectedText().contains(QStringLiteral("epoch text")));
+    worker.beginTransportEpoch();
+    QVERIFY(store->selectedText().isEmpty());
+
+    queue->append(QByteArrayLiteral("shutdown text"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(frameText(store->latest().frame).contains(QStringLiteral("shutdown text")), 2000);
+    worker.selectAll();
+    QVERIFY(store->selectedText().contains(QStringLiteral("shutdown text")));
+    worker.shutdown();
+    QVERIFY(store->selectedText().isEmpty());
 }
 
 void TerminalCoreWorkerTest::consecutivePastesEachArriveInTheirOwnBracket()

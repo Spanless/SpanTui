@@ -95,7 +95,7 @@ Core 何时发布快照只由 `src/terminal/core/terminal_presentation_scheduler
 
 - View 把按下、拖动、松开连同格子、像素、时间戳与双击间隔作为 `TerminalSelectionEvent` 发给 Core，由 libghostty 手势解析：拖动选字符、双击选词、三击选行、Alt 拖动矩形；拖出视口时 Core 每 50ms 滚一行并延伸选区（`viewportJump` 递增）。
 - 帧带每行选区列区间（`Frame::selection`），在 `selectionLayer` 绘制，随行移动。
-- `TerminalSession::selectedText` 以阻塞排队调用向 Core 取文本（软换行拼接、去行尾空白），View 写剪贴板。
+- Core 在选区变更、清空或快照无选区时把格式化后的选区文本（软换行拼接、去行尾空白）同步写入 `TerminalFrameStore`；`TerminalSession::selectedText` 直接加锁读取该缓存，不阻塞 GUI 线程，View 写剪贴板。
 
 ### 4.2 查找
 

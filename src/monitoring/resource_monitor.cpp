@@ -2,6 +2,7 @@
 
 #include "monitoring/platform_resource_sampler.h"
 
+#include <QMetaObject>
 #include <QTimer>
 
 #include <condition_variable>
@@ -9,12 +10,9 @@
 #include <thread>
 #include <utility>
 
-namespace {
-// Polls the sampling thread's result.
-constexpr int kCompletionPollMs = 50;
-} // namespace
-
 struct ResourceMonitor::CallbackState {
+    std::mutex ownerMutex;
+    ResourceMonitor *owner = nullptr;
     std::shared_ptr<const ResourceSampleProvider::Result> completed;
 };
 
@@ -35,12 +33,12 @@ ResourceMonitor::ResourceMonitor(SessionTargetSource targetSource, QObject *pare
     : QObject(parent),
       m_targetSource(std::move(targetSource)),
       m_timer(new QTimer(this)),
-      m_completionTimer(new QTimer(this)),
       m_sampleProvider(sampleProvider ? std::move(sampleProvider) : createPlatformResourceSampleProvider()),
       m_callbackState(std::make_shared<CallbackState>()),
       m_sampleLane(std::make_shared<SampleLane>())
 {
     m_physicalMemoryBytes = installedPhysicalMemoryBytes();
+    m_callbackState->owner = this;
     m_sampleLane->provider = m_sampleProvider;
     m_sampleLane->callbackState = m_callbackState;
     const auto lane = m_sampleLane;
@@ -76,15 +74,17 @@ ResourceMonitor::ResourceMonitor(SessionTargetSource targetSource, QObject *pare
                 const ResourceSampleProvider::Result>(std::move(sampled));
             std::atomic_store_explicit(
                 &callbackState->completed, result, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> ownerLock(callbackState->ownerMutex);
+                if (ResourceMonitor *monitor = callbackState->owner) {
+                    QMetaObject::invokeMethod(monitor, &ResourceMonitor::handleSampleCompletion, Qt::QueuedConnection);
+                }
+            }
         }
         lane->provider.reset();
     }).detach();
     m_timer->setTimerType(Qt::CoarseTimer);
     connect(m_timer, &QTimer::timeout, this, &ResourceMonitor::refresh);
-    m_completionTimer->setInterval(kCompletionPollMs);
-    m_completionTimer->setTimerType(Qt::CoarseTimer);
-    connect(m_completionTimer, &QTimer::timeout,
-            this, &ResourceMonitor::pollSampleCompletion);
     m_elapsed.start();
     // Inactive until a visible consumer asks for metrics.
     applyEffectiveInterval();
@@ -92,7 +92,10 @@ ResourceMonitor::ResourceMonitor(SessionTargetSource targetSource, QObject *pare
 
 ResourceMonitor::~ResourceMonitor() {
     m_timer->stop();
-    m_completionTimer->stop();
+    if (m_callbackState) {
+        std::lock_guard<std::mutex> lock(m_callbackState->ownerMutex);
+        m_callbackState->owner = nullptr;
+    }
     if (!m_sampleLane) {
         return;
     }
@@ -196,12 +199,10 @@ void ResourceMonitor::refresh() {
     m_samplingInProgress = true;
     QVector<ResourceSampleProvider::SessionTarget> targets = m_targetSource();
     const auto previousSamples = m_sessionSamples;
-    m_completionTimer->start();
     {
         std::lock_guard<std::mutex> lock(m_sampleLane->mutex);
         if (m_sampleLane->stop) {
             m_samplingInProgress = false;
-            m_completionTimer->stop();
             return;
         }
         m_sampleLane->targets = std::move(targets);
@@ -212,7 +213,7 @@ void ResourceMonitor::refresh() {
     m_sampleLane->changed.notify_one();
 }
 
-void ResourceMonitor::pollSampleCompletion()
+void ResourceMonitor::handleSampleCompletion()
 {
     const auto result = std::atomic_exchange_explicit(
         &m_callbackState->completed,
@@ -221,7 +222,6 @@ void ResourceMonitor::pollSampleCompletion()
     if (!result) {
         return;
     }
-    m_completionTimer->stop();
     applySample(*result);
 }
 

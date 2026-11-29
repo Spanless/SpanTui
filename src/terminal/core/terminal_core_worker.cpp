@@ -353,6 +353,7 @@ void TerminalCoreWorker::shutdown() {
     m_shuttingDown = true;
     m_process.reset();
     cancelQueuedInput(true);
+    clearSelectedTextCache();
     if (!m_initialized) return;
     m_presentTimer->stop();
     m_searchTimer->stop();
@@ -403,6 +404,9 @@ void TerminalCoreWorker::finishTransport() {
         // Show the received bytes, then cancel the incomplete escape.
         m_engine->feed(incompleteControl);
         m_engine->feed(QByteArrayView("\x18", 1)); // CAN
+        if (m_selectionCacheActive) {
+            m_selectionTextDirty = true;
+        }
     }
 
     // A dead transport can never complete a 2026 transaction or a reprint;
@@ -442,6 +446,7 @@ void TerminalCoreWorker::beginTransportEpoch() {
     markDirty();
     if (m_frameStore)
         m_frameStore->discardNotification();
+    clearSelectedTextCache();
     emit titleChanged(QString(), m_inputToken);
     // Before returning: the old child's snapshot would pass for a ready
     // prompt, and early input would land at its cursor.
@@ -501,6 +506,9 @@ void TerminalCoreWorker::processOutput(const QByteArray &bytes) {
     m_protocolParser.scan(bytes, [this](const SynchronizedUpdateSpan &span) {
         if (!span.bytes.isEmpty()) {
             m_engine->feed(span.bytes);
+            if (m_selectionCacheActive) {
+                m_selectionTextDirty = true;
+            }
             // Only records the change; presentation is decided at the next
             // cut point. Rows that did not change are reused by the frame.
             markDirty();
@@ -595,6 +603,15 @@ void TerminalCoreWorker::publishSnapshot() {
     // transaction may defer that state.
     TerminalFrameSnapshot snapshot;
     snapshot.frame = m_engine->frame();
+    if (!snapshot.frame.hasSelection) {
+        if (m_selectionCacheActive) {
+            clearSelectedTextCache();
+        }
+        m_selectionTextDirty = false;
+    } else if (m_selectionTextDirty || !m_selectionCacheActive) {
+        syncSelectedText();
+        m_selectionCacheActive = true;
+    }
     snapshot.search = m_engine->searchStatus();
     snapshot.graphicsRevision = m_engine->graphicsRevision();
     snapshot.transportEpoch = m_transportEpoch;
@@ -700,6 +717,9 @@ void TerminalCoreWorker::resize(int columns, int rows, quint64 viewportEpoch) {
     }
     // Reflow moves the viewport; the view takes the new position.
     m_engine->resize(columns, rows);
+    if (m_selectionCacheActive) {
+        syncSelectedText();
+    }
     ++m_liveFullRefreshRevision;
     ++m_viewportJump;
     requestPresentation(true);
@@ -710,6 +730,9 @@ void TerminalCoreWorker::resize(int columns, int rows, quint64 viewportEpoch) {
 void TerminalCoreWorker::clearDisplay() {
     if (!ensureInitialized()) return;
     m_engine->clearDisplay();
+    if (m_selectionCacheActive) {
+        syncSelectedText();
+    }
     ++m_viewportJump;
     requestPresentation(true);
     scheduleSearchStep();
@@ -1034,6 +1057,7 @@ void TerminalCoreWorker::selectionEvent(const TerminalSelectionEvent &event)
 {
     if (!ensureInitialized()) return;
     const bool autoscroll = m_engine->selectionEvent(event);
+    syncSelectedText();
     if (autoscroll && !m_autoscrollTimer->isActive()) m_autoscrollTimer->start();
     if (!autoscroll) m_autoscrollTimer->stop();
     requestPresentation(true);
@@ -1045,6 +1069,7 @@ void TerminalCoreWorker::autoscrollTick()
         m_autoscrollTimer->stop();
         return;
     }
+    syncSelectedText();
     ++m_viewportJump;
     requestPresentation(true);
 }
@@ -1053,6 +1078,7 @@ void TerminalCoreWorker::selectAll()
 {
     if (!ensureInitialized()) return;
     m_engine->selectAll();
+    syncSelectedText();
     requestPresentation(true);
 }
 
@@ -1061,12 +1087,28 @@ void TerminalCoreWorker::clearSelection()
     if (!ensureInitialized()) return;
     m_autoscrollTimer->stop();
     m_engine->clearSelection();
+    clearSelectedTextCache();
     requestPresentation(true);
 }
 
-QString TerminalCoreWorker::selectedText() const
+void TerminalCoreWorker::syncSelectedText()
 {
-    return m_initialized && m_engine ? m_engine->selectedText() : QString();
+    m_selectionTextDirty = false;
+    if (!m_frameStore) return;
+    QString text = m_initialized && m_engine ? m_engine->selectedText() : QString();
+    const bool hasText = !text.isEmpty();
+    if (!hasText && !m_selectionCacheActive) return;
+    m_selectionCacheActive = hasText;
+    m_frameStore->setSelectedText(std::move(text));
+}
+
+void TerminalCoreWorker::clearSelectedTextCache()
+{
+    m_selectionCacheActive = false;
+    m_selectionTextDirty = false;
+    if (m_frameStore) {
+        m_frameStore->setSelectedText(QString());
+    }
 }
 
 void TerminalCoreWorker::setSearchNeedle(const QString &needle)
@@ -1087,6 +1129,7 @@ void TerminalCoreWorker::selectSearchMatch(bool newer)
     m_searchRevealPending = false;
     m_engine->advanceSearch();
     m_engine->selectSearchMatch(newer);
+    syncSelectedText();
     ++m_viewportJump;
     requestPresentation(true);
     scheduleSearchStep();
@@ -1109,6 +1152,7 @@ void TerminalCoreWorker::searchStep()
             // With nothing selected, the older-ward step selects the newest match.
             m_searchRevealPending = false;
             m_engine->selectSearchMatch(false);
+            syncSelectedText();
             ++m_viewportJump;
         } else if (!more) {
             m_searchRevealPending = false;

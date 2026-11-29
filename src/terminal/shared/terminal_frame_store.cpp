@@ -99,4 +99,16 @@ bool TerminalFrameStore::notificationPending() const {
     return m_notificationPending;
 }
 
+void TerminalFrameStore::setSelectedText(QString text)
+{
+    QMutexLocker locker(&m_mutex);
+    m_selectedText = std::move(text);
+}
+
+QString TerminalFrameStore::selectedText() const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_selectedText;
+}
+
 } // namespace span::terminal

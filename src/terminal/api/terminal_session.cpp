@@ -332,12 +332,7 @@ void TerminalSession::clearSelection(quint64 token)
 
 QString TerminalSession::selectedText() const
 {
-    if (!m_core || !m_coreThread || !m_coreThread->isRunning()) return {};
-    TerminalCoreWorker *core = m_core;
-    if (QThread::currentThread() == m_coreThread) return core->selectedText();
-    QString text;
-    QMetaObject::invokeMethod(core, [core, &text]() { text = core->selectedText(); }, Qt::BlockingQueuedConnection);
-    return text;
+    return m_frameStore ? m_frameStore->selectedText() : QString();
 }
 
 void TerminalSession::setSearchNeedle(quint64 token, const QString &needle)

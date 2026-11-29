@@ -116,8 +116,6 @@ public slots:
     void selectionEvent(const span::terminal::TerminalSelectionEvent &event);
     void selectAll();
     void clearSelection();
-    // Synchronous: the GUI asks for it with a blocking queued call.
-    QString selectedText() const;
     // Matches are counted in bounded steps between output chunks.
     void setSearchNeedle(const QString &needle);
     void selectSearchMatch(bool newer);
@@ -157,6 +155,8 @@ private:
     void scheduleSearchStep();
     void searchStep();
     void autoscrollTick();
+    void syncSelectedText();
+    void clearSelectedTextCache();
     // Narrow while scroll requests jump past the overscan (a dragged
     // scrollbar), wide again once they settle.
     void adaptOverscan(bool jumped);
@@ -223,6 +223,8 @@ private:
     bool m_initializationFailed = false;
     bool m_shuttingDown = false;
     bool m_rendererActive = false;
+    bool m_selectionCacheActive = false;
+    bool m_selectionTextDirty = false;
     int m_viewportTraceFrames = 8;
     quint64 m_receivedOutputBytes = 0;
     // Publications that cut a producer write short (diagnostics).

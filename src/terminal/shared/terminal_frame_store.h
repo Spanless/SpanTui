@@ -3,6 +3,7 @@
 #include "terminal/api/terminal_types.h"
 
 #include <QMutex>
+#include <QString>
 #include <functional>
 #include <memory>
 
@@ -38,6 +39,8 @@ public:
     // with publish() so a hide/show boundary cannot retain a stale reservation.
     void discardNotification();
     bool notificationPending() const;
+    void setSelectedText(QString text);
+    QString selectedText() const;
 
 private:
     mutable QMutex m_mutex;
@@ -45,6 +48,7 @@ private:
     std::shared_ptr<const TerminalFrameSnapshot> m_latest =
         std::make_shared<const TerminalFrameSnapshot>();
     DirectConsumer m_directConsumer;
+    QString m_selectedText;
     bool m_notificationPending = false;
     // Sequence that opened the current notification. Coalesced publishes may
     // advance m_latest.sequence while this stays put until the GUI ACKs.

@@ -106,7 +106,7 @@ public:
     void selectionEvent(quint64 token, const TerminalSelectionEvent &event);
     void selectAll(quint64 token);
     void clearSelection(quint64 token);
-    // Blocks until the core has applied every earlier call.
+    // Non-blocking: returns the latest selected text cached by the core.
     QString selectedText() const;
     void setSearchNeedle(quint64 token, const QString &needle);
     void selectSearchMatch(quint64 token, bool newer);
