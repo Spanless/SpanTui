@@ -1,10 +1,9 @@
 #pragma once
 
 #include "core/operation_outcome.h"
+#include "platform/directory_change_watcher.h"
 
 #include <QAbstractListModel>
-#include <QFileInfo>
-#include <QFileSystemWatcher>
 #include <QHash>
 #include <QSet>
 #include <QStringList>
@@ -99,6 +98,7 @@ private:
     struct Node {
         QString name;
         QString path;
+        QString category;
         bool isDir = false;
         bool expanded = false;
         bool loaded = false;
@@ -144,9 +144,7 @@ private:
     void applyRebuiltTree(QVector<Node> nodes);
     void scheduleWatchedRefresh();
     void flushWatchedRefresh();
-    void onWatchedPathChanged(const QString &path);
-    void syncWatchedDirectories();
-    bool shouldIgnoreWatchPath(const QString &path) const;
+    void onWatchedPathsChanged(const QStringList &relativePaths);
     QString relativeRepositoryPath(const QString &path) const;
     QString directGitStatus(const QString &path) const;
     QString aggregateGitStatus(const QString &path) const;
@@ -170,6 +168,6 @@ private:
     quint64 m_watchGeneration = 0;
     int m_pendingAsyncLoads = 0;
     bool m_silentRebuild = false;
-    QFileSystemWatcher m_watcher;
+    span::platform::DirectoryChangeWatcher m_watcher;
     QTimer m_watchCoalesce;
 };

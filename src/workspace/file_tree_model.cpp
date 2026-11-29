@@ -9,20 +9,47 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QRegularExpression>
+#include <QStringView>
 #include <QUrl>
 #include <QUuid>
 #include <QtConcurrent>
-#include <QFileSystemWatcher>
-#include <QTimer>
 
 #include <algorithm>
 
 namespace {
 constexpr int kWatchCoalesceMs = 250;
 constexpr int kMountedChildLimit = 32;
-constexpr int kMaxWatchedDirectories = 60;
+
+QString normalizeWatchPath(const QString &path)
+{
+    return QDir::cleanPath(QDir::fromNativeSeparators(path));
+}
+
+QString lexicalParentDir(const QString &cleanPath)
+{
+    const int slash = cleanPath.lastIndexOf(QLatin1Char('/'));
+    if (slash < 0) return {};
+    if (slash == 0) return QStringLiteral("/");
+    if (slash == 2 && cleanPath.at(1) == QLatin1Char(':')) return cleanPath.left(3);
+    return cleanPath.left(slash);
+}
+
+bool isGitRelativePath(const QString &normalizedRel)
+{
+    const QStringView view(normalizedRel);
+    qsizetype start = 0;
+    while (start <= view.size()) {
+        const qsizetype slash = view.indexOf(QLatin1Char('/'), start);
+        const QStringView segment = slash < 0 ? view.mid(start) : view.mid(start, slash - start);
+        if (segment.compare(QLatin1String(".git"), Qt::CaseInsensitive) == 0) return true;
+        if (slash < 0) break;
+        start = slash + 1;
+    }
+    return false;
+}
 
 bool isLink(const QFileInfo &info)
 {
@@ -62,15 +89,13 @@ FileTreeModel::FileTreeModel(QObject *parent)
     m_watchCoalesce.setInterval(kWatchCoalesceMs);
     m_watchCoalesce.setTimerType(Qt::CoarseTimer);
     connect(&m_watchCoalesce, &QTimer::timeout, this, &FileTreeModel::flushWatchedRefresh);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged,
-            this, &FileTreeModel::onWatchedPathChanged);
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged,
-            this, &FileTreeModel::onWatchedPathChanged);
+    connect(&m_watcher, &span::platform::DirectoryChangeWatcher::changed, this, &FileTreeModel::onWatchedPathsChanged);
 }
 
 FileTreeModel::~FileTreeModel()
 {
     m_watchCoalesce.stop();
+    m_watcher.stop();
     ++m_watchGeneration;
     ++m_loadGeneration;
 }
@@ -107,12 +132,8 @@ QVariant FileTreeModel::data(const QModelIndex &index, int role) const {
         return directGitStatus(node.path);
     case AggregateGitStatusRole:
         return node.isDir ? aggregateGitStatus(node.path) : directGitStatus(node.path);
-    case CategoryRole:
-        // Relative to the root: folders above the project (D:\tests\app) say
-        // nothing about the files in it.
-        return categoryForPath(QDir(m_rootPath).relativeFilePath(node.path), node.isDir);
-    case LoadingRole:
-        return node.loading;
+    case CategoryRole: return node.category;
+    case LoadingRole: return node.loading;
     case RevealedRole:
         return node.revealed;
     default:
@@ -385,9 +406,17 @@ void FileTreeModel::setRootPath(const QString &path) {
     beginResetModel();
     m_rootPath = canonical;
     m_nodes.clear();
-    m_nodes.push_back({info.fileName().isEmpty() ? canonical : info.fileName(),
-                       canonical, true, true, false, 0, true});
+    Node root;
+    root.name = info.fileName().isEmpty() ? canonical : info.fileName();
+    root.path = canonical;
+    root.category = categoryForPath(QString(), true);
+    root.isDir = true;
+    root.expanded = true;
+    root.depth = 0;
+    root.isRoot = true;
+    m_nodes.push_back(std::move(root));
     endResetModel();
+    m_watcher.watch(canonical);
     setError(QString());
     auto *watcher = new QFutureWatcher<QVector<Node>>(this);
     connect(watcher, &QFutureWatcher<QVector<Node>>::finished, this,
@@ -405,7 +434,6 @@ void FileTreeModel::setRootPath(const QString &path) {
             m_nodes[0].loaded = true;
             m_nodes[0].keepMounted = children.size() <= kMountedChildLimit;
             m_nodes[0].revealed = true;
-            syncWatchedDirectories();
         }
         endAsyncLoad();
     });
@@ -419,12 +447,9 @@ void FileTreeModel::clearRoot() {
         return;
     }
     m_watchCoalesce.stop();
+    m_watcher.stop();
     ++m_watchGeneration;
     ++m_loadGeneration;
-    if (!m_watcher.directories().isEmpty())
-        m_watcher.removePaths(m_watcher.directories());
-    if (!m_watcher.files().isEmpty())
-        m_watcher.removePaths(m_watcher.files());
     beginResetModel();
     m_rootPath.clear();
     m_nodes.clear();
@@ -485,11 +510,9 @@ void FileTreeModel::toggleExpanded(int row) {
         emit dataChanged(index(row), index(row), {ExpandedRole, LoadingRole});
         if (m_nodes.at(row).keepMounted && m_nodes.at(row).loaded) {
             updateDescendantReveal(row);
-            syncWatchedDirectories();
             return;
         }
         collapseRemovingDescendants(row);
-        syncWatchedDirectories();
         return;
     }
 
@@ -500,7 +523,6 @@ void FileTreeModel::toggleExpanded(int row) {
         m_nodes[row].loading = false;
         emit dataChanged(index(row), index(row), {LoadingRole});
         updateDescendantReveal(row);
-        syncWatchedDirectories();
         return;
     }
     m_nodes[row].loading = true;
@@ -683,21 +705,22 @@ QVector<FileTreeModel::Node> FileTreeModel::readChildrenForRoot(
         QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Readable,
         QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
 
+    const QDir rootDir(rootPath);
     const QString rootKey = containmentKey(rootPath);
     for (const auto &entry : entries) {
         // Skip symlink / junction targets that leave the project root.
         if (entry.fileName() == QStringLiteral(".git") || !isSameOrInside(rootKey, containmentKey(entry))) {
             continue;
         }
-        children.push_back({
-            entry.fileName(),
-            entry.absoluteFilePath(),
-            entry.isDir(),
-            false,
-            false,
-            depth,
-            false,
-        });
+        Node child;
+        child.name = entry.fileName();
+        child.path = entry.absoluteFilePath();
+        // Relative to the root: folders above the project (D:\tests\app) say
+        // nothing about the files in it.
+        child.category = categoryForPath(rootDir.relativeFilePath(child.path), entry.isDir());
+        child.isDir = entry.isDir();
+        child.depth = depth;
+        children.push_back(std::move(child));
     }
     return children;
 }
@@ -763,7 +786,6 @@ void FileTreeModel::loadChildren(int row) {
                 m_nodes[row].loading = false;
                 applyKeepMounted(row, children.size());
                 emit dataChanged(index(row), index(row), {LoadingRole});
-                syncWatchedDirectories();
             } else if (row >= 0 && m_nodes.at(row).loadToken == token) {
                 m_nodes[row].loading = false;
                 emit dataChanged(index(row), index(row), {LoadingRole});
@@ -876,12 +898,13 @@ QVector<FileTreeModel::Node> FileTreeModel::buildMountedTree(
     Node root;
     root.name = info.fileName().isEmpty() ? rootPath : info.fileName();
     root.path = rootPath;
+    root.category = categoryForPath(QString(), true);
     root.isDir = true;
     root.expanded = expanded.contains(rootPath);
     root.isRoot = true;
     root.revealed = true;
     root.depth = 0;
-    nodes.push_back(root);
+    nodes.push_back(std::move(root));
 
     // Pre-order append: each child goes to the end, followed by its own
     // subtree, so no row is ever inserted in the middle.
@@ -922,9 +945,8 @@ bool FileTreeModel::sameTreeStructure(const QVector<Node> &left,
     for (int i = 0; i < left.size(); ++i) {
         const Node &a = left.at(i);
         const Node &b = right.at(i);
-        if (a.path != b.path || a.name != b.name || a.isDir != b.isDir
-            || a.depth != b.depth || a.expanded != b.expanded
-            || a.revealed != b.revealed)
+        if (a.path != b.path || a.name != b.name || a.category != b.category || a.isDir != b.isDir || a.depth != b.depth
+            || a.expanded != b.expanded || a.revealed != b.revealed)
             return false;
     }
     return true;
@@ -942,7 +964,6 @@ void FileTreeModel::applyRebuiltTree(QVector<Node> nodes) {
     if (sameTreeStructure(m_nodes, nodes)) {
         for (int i = 0; i < m_nodes.size(); ++i)
             m_nodes[i].keepMounted = nodes.at(i).keepMounted;
-        syncWatchedDirectories();
         return;
     }
     // Both lists are pre-order with unique paths. Walk them together: keep
@@ -966,9 +987,9 @@ void FileTreeModel::applyRebuiltTree(QVector<Node> nodes) {
         const Node &target = nodes.at(next);
         if (row < m_nodes.size() && m_nodes.at(row).path == target.path) {
             Node &node = m_nodes[row];
-            const bool visibleChange = node.name != target.name || node.isDir != target.isDir
-                || node.depth != target.depth || node.expanded != target.expanded || node.revealed != target.revealed
-                || node.loading != target.loading;
+            const bool visibleChange = node.name != target.name || node.category != target.category
+                || node.isDir != target.isDir || node.depth != target.depth || node.expanded != target.expanded
+                || node.revealed != target.revealed || node.loading != target.loading;
             // A load still in flight was planned against the old tree.
             const quint64 token = node.loadToken + 1;
             node = target;
@@ -1002,7 +1023,6 @@ void FileTreeModel::applyRebuiltTree(QVector<Node> nodes) {
     }
     if (row < m_nodes.size()) removeRows(row, m_nodes.size() - 1);
     rebuildAggregateGitStatuses();
-    syncWatchedDirectories();
 }
 
 void FileTreeModel::scheduleWatchedRefresh() {
@@ -1014,8 +1034,6 @@ void FileTreeModel::scheduleWatchedRefresh() {
 void FileTreeModel::flushWatchedRefresh() {
     if (m_rootPath.isEmpty())
         return;
-    // Drops watches on directories that vanished, once per coalesced burst.
-    syncWatchedDirectories();
     if (m_busy || m_pendingAsyncLoads > 0 || m_silentRebuild) {
         m_watchCoalesce.start();
         return;
@@ -1023,67 +1041,45 @@ void FileTreeModel::flushWatchedRefresh() {
     refreshPreservingExpansion(false);
 }
 
-void FileTreeModel::onWatchedPathChanged(const QString &path) {
-    if (m_rootPath.isEmpty() || shouldIgnoreWatchPath(path)) return;
-    scheduleWatchedRefresh();
-}
-
-bool FileTreeModel::shouldIgnoreWatchPath(const QString &path) const {
-    const QString normalized = QDir::fromNativeSeparators(path);
-    if (normalized.endsWith(QLatin1String("/.git"))
-        || normalized.contains(QLatin1String("/.git/")))
-        return true;
-    if (normalized == QDir::fromNativeSeparators(m_rootPath))
-        return false;
-    return !pathIsInsideRoot(path);
-}
-
-void FileTreeModel::syncWatchedDirectories() {
-    QStringList wanted;
-    QSet<QString> seen;
-    if (!m_rootPath.isEmpty() && QFileInfo(m_rootPath).isDir()) {
-        wanted.push_back(QDir::fromNativeSeparators(m_rootPath));
-        seen.insert(wanted.constLast());
+void FileTreeModel::onWatchedPathsChanged(const QStringList &relativePaths)
+{
+    if (m_rootPath.isEmpty()) return;
+    if (relativePaths.isEmpty()) {
+        scheduleWatchedRefresh();
+        return;
     }
-    for (const Node &node : m_nodes) {
-        if (!node.isDir || node.path.isEmpty())
-            continue;
-        if (!(node.expanded || node.keepMounted))
-            continue;
-        const QString path = QDir::fromNativeSeparators(node.path);
-        if (!seen.contains(path) && QFileInfo(node.path).isDir()) {
-            seen.insert(path);
-            wanted.push_back(path);
+
+    const QString normalizedRoot = normalizeWatchPath(m_rootPath);
+    const QString rootPrefix =
+        normalizedRoot.endsWith(QLatin1Char('/')) ? normalizedRoot : normalizedRoot + QLatin1Char('/');
+    QSet<QString> mountedDirs;
+    mountedDirs.insert(normalizedRoot);
+    for (const QString &dir : mountedDirectoryPaths()) mountedDirs.insert(normalizeWatchPath(dir));
+    for (const Node &node : std::as_const(m_nodes)) {
+        if (node.isDir && node.expanded && !node.path.isEmpty()) mountedDirs.insert(normalizeWatchPath(node.path));
+    }
+
+    const QDir rootDir(m_rootPath);
+    for (const QString &rel : relativePaths) {
+        const QString normalizedRel = QDir::fromNativeSeparators(rel);
+        if (isGitRelativePath(normalizedRel)) continue;
+        const QString full = normalizeWatchPath(rootDir.filePath(normalizedRel));
+        if (full != normalizedRoot && !full.startsWith(rootPrefix)) continue;
+        if (full == normalizedRoot || mountedDirs.contains(full)) {
+            scheduleWatchedRefresh();
+            return;
+        }
+        const QString parentDir = lexicalParentDir(full);
+        if (!parentDir.isEmpty() && mountedDirs.contains(parentDir)) {
+            scheduleWatchedRefresh();
+            return;
+        }
+        const QString fullPrefix = full.endsWith(QLatin1Char('/')) ? full : full + QLatin1Char('/');
+        for (const QString &mounted : std::as_const(mountedDirs)) {
+            if (mounted.startsWith(fullPrefix)) {
+                scheduleWatchedRefresh();
+                return;
+            }
         }
     }
-    if (wanted.size() > kMaxWatchedDirectories) {
-        // Stable, so equally shallow directories keep tree order.
-        std::stable_sort(wanted.begin() + 1, wanted.end(), [](const QString &a, const QString &b) {
-            return a.count(QLatin1Char('/')) < b.count(QLatin1Char('/'));
-        });
-        wanted = wanted.mid(0, kMaxWatchedDirectories);
-    }
-    const QSet<QString> wantedSet(wanted.cbegin(), wanted.cend());
-
-    QSet<QString> current;
-    for (const QString &path : m_watcher.directories())
-        current.insert(QDir::fromNativeSeparators(path));
-
-    QStringList toRemove;
-    for (const QString &path : current) {
-        if (!wantedSet.contains(path)) toRemove.push_back(path);
-    }
-    if (!toRemove.isEmpty())
-        m_watcher.removePaths(toRemove);
-
-    QSet<QString> remaining;
-    for (const QString &path : m_watcher.directories())
-        remaining.insert(QDir::fromNativeSeparators(path));
-    QStringList toAdd;
-    for (const QString &path : wanted) {
-        if (!remaining.contains(path) && QFileInfo(path).isDir())
-            toAdd.push_back(path);
-    }
-    if (!toAdd.isEmpty())
-        m_watcher.addPaths(toAdd);
 }
