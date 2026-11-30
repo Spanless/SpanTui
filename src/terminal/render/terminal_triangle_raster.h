@@ -6,20 +6,12 @@
 
 namespace span::terminal {
 
-// Visits the pixels of a width × height image whose centres a triangle
-// covers, the way a GPU rasterizes: a centre exactly on an edge two triangles
-// share belongs to one of them only (the top-left rule). Corners are in that
-// image's pixels; `visit(x, y, weights)` gets each corner's barycentric
-// weight, in the corners' own order.
 template <typename Visit>
 void rasterizeTriangle(const float (&cornerX)[3], const float (&cornerY)[3], int width, int height, Visit &&visit)
 {
-    // Twice the signed area of (a, b, c); positive when c lies right of a→b
-    // on a y-down image.
     const auto edge = [](float ax, float ay, float bx, float by, float cx, float cy) {
         return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     };
-    // The top and left edges of a clockwise triangle.
     const auto topLeft = [](float ax, float ay, float bx, float by) { return (ay == by && bx > ax) || by < ay; };
 
     int order[3] = {0, 1, 2};

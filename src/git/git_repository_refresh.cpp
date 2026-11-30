@@ -13,16 +13,12 @@
 #include <functional>
 #include <utility>
 
-// Repository reads: status, diff stats, branches and the paged history
-// load, plus the watcher and poll that schedule them. Processes run through
-// GitLaneScheduler.
 namespace {
 struct HistoryPage {
     QVariantList rows;
     GitRepositoryService::HistoryGraph graph;
 };
 
-// Row fields the graph draws.
 bool sameGraphRow(const QVariantMap &a, const QVariantMap &b)
 {
     for (const char *key : {"hash", "parents", "nodeLane", "nodeColor", "laneCount", "graphSegments"}) {
@@ -32,13 +28,12 @@ bool sameGraphRow(const QVariantMap &a, const QVariantMap &b)
     return true;
 }
 
-// Commit a ref decorates; an annotated tag decorates the commit it peels to.
 QString refCommit(const QVariantMap &ref)
 {
     const QString peeled = ref.value(QStringLiteral("commitId")).toString();
     return peeled.isEmpty() ? ref.value(QStringLiteral("objectId")).toString() : peeled;
 }
-} // namespace
+}
 
 bool GitRepositoryService::runGit(const QStringList &arguments, const QString &operation,
                                   Completion completion, bool reportBusy) {
@@ -51,8 +46,6 @@ bool GitRepositoryService::runGitAt(const QString &directory, const QStringList 
     if (directory.isEmpty())
         return false;
     const GitLane lane = GitLaneScheduler::laneForOperation(operation);
-    // Per-file body fetches follow scrolling and worktree probes read other
-    // worktrees; neither may hold off refreshes.
     if (lane != GitLane::Status && lane != GitLane::DiffBody && lane != GitLane::Probe) m_refreshCoalesce.stop();
     return m_git.run(directory, arguments, operation, std::move(completion), reportBusy);
 }
@@ -67,10 +60,7 @@ void GitRepositoryService::followOnIfUnblocked(bool includeBranches,
 }
 
 void GitRepositoryService::refreshStatus(bool includeBranches, bool reportBusy) {
-    // -uall lists every untracked file (a new directory is not one opaque
-    // row); --ignored=matching keeps an ignored directory a single entry —
-    // "traditional" would list every file inside build/ once -uall is on.
-    // Edits landing after this point mark the tree again for the next poll.
+    // --ignored=matching collapses ignored dirs instead of expanding them under -uall.
     m_workTreeDirty = false;
     runGit(
         {QStringLiteral("status"), QStringLiteral("--porcelain=v2"), QStringLiteral("-z"), QStringLiteral("--branch"),
@@ -93,9 +83,6 @@ void GitRepositoryService::refreshStatus(bool includeBranches, bool reportBusy) 
             m_lastHeadIdentity = headIdentity();
             rebuildCommitChanges(staged, working);
             m_statuses = std::move(statuses);
-            // Idle polls only keep the status map fresh; diff stats and diff
-            // lines are recomputed by the wake refresh
-            // (setIdle(false) -> scheduleRefresh).
             if (!m_idle) refreshDiffStats();
             if (repositoryStateChanged) emit repositoryChanged();
             if (statusesChanged) emit statusMapChanged();
@@ -106,10 +93,6 @@ void GitRepositoryService::refreshStatus(bool includeBranches, bool reportBusy) 
         reportBusy);
 }
 void GitRepositoryService::refreshDiffStats() {
-    // Without a commit every listed file is new in full: count the
-    // working-tree files the way their bodies are read, not the index and
-    // worktree diffs, which each hold only part of a file that was staged
-    // and then edited again.
     if (m_headUnborn) {
         setDiffStats(0, 0, {});
         countUntrackedStats(0, 0, {});
@@ -143,7 +126,6 @@ void GitRepositoryService::refreshRefs()
     if (!m_available) return;
     m_refsBranchesPending = true;
     m_refsWorktreesPending = true;
-    // The list read below is probed again once it lands.
     m_worktreeProbePending = true;
     if (!m_refsRefreshing) {
         m_refsRefreshing = true;
@@ -167,8 +149,6 @@ void GitRepositoryService::readWorktrees()
     const bool started = runGit(
         {QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--porcelain")}, kGitOperationWorktrees,
         [this, epoch](bool ok, const QByteArray &out, const QByteArray &err) {
-            // The repository changed since this read began: the list is the
-            // old one's, and the switch already ended the refresh.
             if (epoch != m_refsEpoch) return;
             if (!ok) {
                 if (m_refsRefreshing) setError(cleanError(err));
@@ -195,7 +175,6 @@ void GitRepositoryService::readWorktrees()
 void GitRepositoryService::probeWorktreeChanges()
 {
     if (!m_available) return;
-    // The list has not landed yet: its read starts the round.
     if (m_worktrees.rowCount() == 0) {
         m_worktreeProbePending = true;
         return;
@@ -208,17 +187,12 @@ void GitRepositoryService::startWorktreeProbe()
     m_worktreeProbePending = false;
     ++m_worktreeProbeGeneration;
     m_worktreeProbeQueue.clear();
-    // Results of the worktrees this round checks again stay until their new
-    // check lands; the rest (no longer listed, or now past the cap) go. A
-    // lone main worktree is the repository itself: its changes already show
-    // in the Git pane, so there is nothing to check.
     QVariantMap kept;
     const QVariantList listed = m_worktrees.rowCount() > 1 ? m_worktrees.items() : QVariantList();
     for (const QVariant &value : listed) {
         if (m_worktreeProbeQueue.size() >= kGitWorktreeProbeLimit) break;
         const QVariantMap item = value.toMap();
         const QString path = item.value(QStringLiteral("path")).toString();
-        // A bare repository has no worktree to check; a prunable one is gone.
         if (path.isEmpty() || item.value(QStringLiteral("bare")).toBool()
             || item.value(QStringLiteral("prunable")).toBool())
             continue;
@@ -237,16 +211,13 @@ void GitRepositoryService::probeNextWorktree()
     while (!m_worktreeProbeQueue.isEmpty()) {
         const QString path = m_worktreeProbeQueue.takeFirst();
         const quint64 generation = m_worktreeProbeGeneration;
-        // Tracked files only: listing untracked ones walks the whole tree.
-        // GIT_OPTIONAL_LOCKS=0 (the scheduler's environment) keeps the check
-        // from rewriting that worktree's index.
+        // Tracked files only; GIT_OPTIONAL_LOCKS=0 prevents rewriting other worktrees' index.
         const bool started = runGitAt(
             path,
             {QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("-z"),
              QStringLiteral("--untracked-files=no"), QStringLiteral("--ignore-submodules=all")},
             kGitOperationWorktreeStatus,
             [this, path, generation](bool ok, const QByteArray &out, const QByteArray &) {
-                // A newer round or a repository switch owns the results now.
                 if (generation != m_worktreeProbeGeneration) return;
                 const bool known = m_worktreeChanges.contains(path);
                 if (ok) {
@@ -275,8 +246,6 @@ void GitRepositoryService::refreshBranches(bool reportBusy) {
          QStringLiteral("refs/heads"), QStringLiteral("refs/remotes"), QStringLiteral("refs/tags")},
         kGitOperationBranches,
         [this, reportBusy, epoch](bool ok, const QByteArray &out, const QByteArray &err) {
-            // The repository changed since this read began: the refs are the
-            // old one's, and the switch already ended the refresh.
             if (epoch != m_refsEpoch) return;
             if (!ok) {
                 if (reportBusy || m_refsRefreshing) setError(cleanError(err));
@@ -284,8 +253,6 @@ void GitRepositoryService::refreshBranches(bool reportBusy) {
                 return;
             }
             QVariantList branches = parseBranches(out);
-            // Where each ref sat and whether HEAD is on it, before and after:
-            // the history rows at both commits change decorations.
             const auto placements = [](const QVariantList &refs) {
                 QHash<QString, QPair<QString, bool>> result;
                 for (const QVariant &value : refs) {
@@ -309,32 +276,23 @@ void GitRepositoryService::refreshBranches(bool reportBusy) {
             m_historyRefTargets.remove(QString());
             if (m_branches.replace(std::move(branches))) m_historyStale = true;
             settleRefsRead(RefsRead::Branches);
-            // Stale until a first page lands: a load deferred behind a queued
-            // refresh still runs after that refresh's unchanged branch read.
             if (m_historyStale || m_history.rowCount() == 0) {
                 followOnIfUnblocked(true, [this, reportBusy]() { loadHistory(reportBusy); });
             }
         },
         reportBusy);
     if (!started) settleRefsRead(RefsRead::Branches);
-    // After the refs, so a branch list never waits for the worktrees.
     readWorktrees();
 }
 
 void GitRepositoryService::loadHistory(bool reportBusy) {
     QString ref = m_currentBranch;
-    // A detached HEAD reports the porcelain "(detached)" marker instead of a
-    // branch name; the commit graph still exists and is reachable via HEAD.
     if (ref == QLatin1String("(detached)")) {
         ref = QStringLiteral("HEAD");
     }
-    // Nothing has reported busy for history yet: the branches read that led
-    // here settled its own progress before its completion ran.
     if (ref.isEmpty())
         return;
-    // A branch without a commit has no history, and `git log <branch>`
-    // fails with "bad revision". The bumped request drops a load still in
-    // flight (an orphan checkout after a history was shown).
+    // Unborn branch has no history (git log fails with "bad revision").
     if (m_headUnborn) {
         ++m_historyRequestGeneration;
         resetHistoryPaging();
@@ -358,16 +316,13 @@ void GitRepositoryService::loadMoreHistory()
 void GitRepositoryService::startHistoryPage(const QString &ref, int skip, const HistoryGraph &graph, bool first,
                                             bool reportBusy)
 {
-    // Every page bumps the request: a first page drops a later page still in
-    // flight, whose rows would follow a head that may have moved.
     const quint64 request = ++m_historyRequestGeneration;
     m_historyLoading = true;
     const bool started = runGit(
         {QStringLiteral("log"), ref, QStringLiteral("--topo-order"), QStringLiteral("--date=iso-strict"),
          QStringLiteral("--max-count=%1").arg(kGitHistoryPageSize), QStringLiteral("--skip=%1").arg(skip),
          QStringLiteral("--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%aI%x00%D%x00%s%x1e"),
-         // A branch named like a worktree path ("docs") is otherwise an
-         // ambiguous argument and the whole history load fails.
+         // "--" disambiguates branches whose name matches a worktree path.
          QStringLiteral("--")},
         kGitOperationHistory,
         [this, reportBusy, request, first, graph](bool ok, const QByteArray &out, const QByteArray &err) {
@@ -428,8 +383,6 @@ void GitRepositoryService::applyFirstHistoryPage(QVariantList rows, const Histor
     const bool more = rows.size() >= kGitHistoryPageSize;
     m_historyStale = false;
     const QSet<QString> refTargets = std::exchange(m_historyRefTargets, {});
-    // Rows loaded past the first page stay when the new page only adds
-    // commits above the old head.
     if (m_history.count() > rows.size() && !rows.isEmpty()) {
         const QString oldHead = m_history.items().constFirst().toMap().value(QStringLiteral("hash")).toString();
         int oldHeadRow = -1;
@@ -439,7 +392,6 @@ void GitRepositoryService::applyFirstHistoryPage(QVariantList rows, const Histor
                 break;
             }
         }
-        // A moved ref below the new page would leave its old row decorated.
         bool refsBelow = false;
         for (const QString &target : refTargets) {
             if (oldHeadRow >= 0 && m_history.rowOfHash(target) >= rows.size() - oldHeadRow) {
@@ -449,7 +401,6 @@ void GitRepositoryService::applyFirstHistoryPage(QVariantList rows, const Histor
         }
         if (oldHeadRow >= 0 && !refsBelow && historyPrefixOnly(rows, oldHeadRow)) {
             m_history.prepend(rows.mid(0, oldHeadRow));
-            // Rows the page covers take its decorations.
             for (int row = oldHeadRow; row < rows.size(); ++row) m_history.setItem(row, rows.at(row));
             m_historyBaseOffset += oldHeadRow;
             return;
@@ -467,9 +418,7 @@ void GitRepositoryService::applyFirstHistoryPage(QVariantList rows, const Histor
 
 bool GitRepositoryService::historyPrefixOnly(const QVariantList &rows, int oldHeadRow) const
 {
-    // Rows the page covers are taken from it. The rows kept below join its
-    // last row, whose segments carry every lane (and colour) into the next
-    // row: when that row is drawn the same, so is everything below.
+    // Matching final row segments guarantee kept rows below stay visually continuous.
     const int last = int(rows.size()) - 1;
     return sameGraphRow(rows.at(last).toMap(), m_history.items().at(last - oldHeadRow).toMap());
 }
@@ -541,7 +490,6 @@ void GitRepositoryService::clearRepository() {
     m_commitPreviews.clear();
     m_untrackedFiles.reset();
     m_pendingIncludeBranches = false;
-    // Reads still running belong to the old repository.
     ++m_refsEpoch;
     m_refsBranchesPending = false;
     m_refsWorktreesPending = false;
@@ -549,7 +497,6 @@ void GitRepositoryService::clearRepository() {
         m_refsRefreshing = false;
         emit refsRefreshingChanged();
     }
-    // Probe checks still running belong to the old repository's worktrees.
     ++m_worktreeProbeGeneration;
     m_worktreeProbeQueue.clear();
     m_worktreeProbePending = false;
@@ -569,7 +516,6 @@ void GitRepositoryService::clearRepository() {
     m_currentBranch.clear();
     m_selectedCommit.clear(); m_selectedCommitDetails.clear();
     m_selectedParent.clear();
-    // The body lane's process was killed with its completion; free the pump.
     ++m_diffBodyRequest;
     m_diffBodyInFlight = false;
     resetDiffBodies(DiffScope::Changes);
@@ -608,8 +554,6 @@ bool GitRepositoryService::watcherImpliesBranchRefresh(const QString &path) cons
 }
 
 void GitRepositoryService::scheduleRefresh(bool includeBranches) {
-    // A background project skips watcher and poll refreshes; showing it
-    // again refreshes in full.
     if (!m_available || !m_foreground) return;
     m_pendingIncludeBranches = m_pendingIncludeBranches || includeBranches;
     if (!m_refreshCoalesce.isActive())

@@ -9,6 +9,7 @@ namespace span::platform {
 
 namespace {
 
+// Use confstr (not $TMPDIR) so all user processes agree and stay within 104B sun_path.
 QString userTemporaryDirectory()
 {
     const size_t size = confstr(_CS_DARWIN_USER_TEMP_DIR, nullptr, 0);

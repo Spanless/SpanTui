@@ -40,8 +40,6 @@ bool isSecretKind(int kind)
     return kind == int(SshPromptKind::Password) || kind == int(SshPromptKind::Passphrase);
 }
 
-// An empty user would make ssh log in with the local Windows account name,
-// which almost never exists on the server.
 QString userOrDefault(const QString &user)
 {
     return user.isEmpty() ? QStringLiteral("root") : user;
@@ -57,13 +55,12 @@ SshEndpoint endpointFromFields(const QVariantMap &fields)
     return endpoint;
 }
 
-// SQLite binds a null QString as NULL; the text columns are NOT NULL.
+// SQLite binds null QString as NULL; columns are NOT NULL.
 QString columnText(const QString &value)
 {
     return value.isNull() ? QStringLiteral("") : value;
 }
 
-// Real private keys are a few KiB; anything larger is not a key file.
 constexpr qint64 kMaxKeyFileSize = 64 * 1024;
 
 QString addressText(const SshEndpoint &endpoint)
@@ -81,7 +78,6 @@ QByteArray fileBytes(const QString &path)
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
 }
 
-// Host, port and user decide which server receives the saved secrets.
 bool sameDestination(const SshEndpoint &a, const SshEndpoint &b)
 {
     return a.host == b.host && a.port == b.port && a.user == b.user;
@@ -215,8 +211,6 @@ QString RemoteHostRegistry::validationError(const QVariantMap &fields) const
     SshEndpoint endpoint = endpointFromFields(fields);
     const QString id = fields.value(QStringLiteral("id")).toString();
     const int row = indexForId(id);
-    // The private copy stands in for an original that was moved or deleted
-    // after it was imported.
     if (row >= 0 && endpoint.identityFile == m_hosts.at(row).endpoint.identityFile
         && QFileInfo(keyCopyPath(id)).isFile()) {
         endpoint.identityFile.clear();
@@ -269,9 +263,7 @@ QString RemoteHostRegistry::saveHost(const QVariantMap &fields)
     }
     const bool moved = movesHost(fields);
 
-    // Typed secrets reach the session cache only once the record is saved:
-    // until then the host still connects to its old endpoint.
-    QHash<int, QString> typedSecrets; // kind -> new secret, empty = cleared
+    QHash<int, QString> typedSecrets;
     const auto applySecret = [&](QByteArray *blob, const QString &valueKey, const QString &clearKey, int kind) {
         const QString value = fields.value(valueKey).toString();
         if (!value.isEmpty()) {
@@ -286,17 +278,12 @@ QString RemoteHostRegistry::saveHost(const QVariantMap &fields)
                 int(SshPromptKind::Password));
     applySecret(&host.keyPassphrase, QStringLiteral("keyPassphrase"), QStringLiteral("clearKeyPassphrase"),
                 int(SshPromptKind::Passphrase));
-    // A saved login password belongs to the server it was saved for: moving
-    // the host (address, port or user) drops it unless a new one is typed.
-    // The key passphrase only unlocks the local key and stays.
+    // Drop saved login password if destination moved; keep local key passphrase.
     if (moved && !typedSecrets.contains(int(SshPromptKind::Password))) {
         host.password.clear();
         typedSecrets.insert(int(SshPromptKind::Password), QString());
     }
 
-    // Row and key copy change atomically: the old copy waits as ".previous"
-    // until the transaction commits and is restored on failure. An unchanged
-    // key whose original is gone keeps its copy.
     const QString copyPath = keyCopyPath(host.id);
     const QString stagedPath = copyPath + QStringLiteral(".staged");
     const QString previousPath = copyPath + QStringLiteral(".previous");
@@ -308,8 +295,6 @@ QString RemoteHostRegistry::saveHost(const QVariantMap &fields)
         emit errorOccurred(keyError);
         return {};
     }
-    // The copy keeps its path whatever key it holds, so a new key is only
-    // visible in its bytes; the file browser reconnects with it.
     const bool keyChanged = replaceKey && (!setAside || fileBytes(stagedPath) != fileBytes(copyPath));
     QFile::remove(previousPath);
     QSqlDatabase db = QSqlDatabase::database(m_connectionName);
@@ -318,7 +303,6 @@ QString RemoteHostRegistry::saveHost(const QVariantMap &fields)
         emit errorOccurred(db.lastError().text());
         return {};
     }
-    // store() reports its own error.
     bool saved = store(host);
     if (saved && setAside) {
         saved = credentials::replaceFile(copyPath, previousPath, &keyError);
@@ -345,8 +329,7 @@ QString RemoteHostRegistry::saveHost(const QVariantMap &fields)
         return {};
     }
     QFile::remove(previousPath);
-    // Processes started for the old server keep the old token; revoking it
-    // stops secrets crossing between the two servers.
+    // Revoke old askpass token when host moves so secrets can't cross servers.
     if (moved) {
         retireSession(host.id);
     }
@@ -388,8 +371,6 @@ bool RemoteHostRegistry::removeHost(const QString &hostId)
     if (auto context = m_contexts.take(hostId)) {
         context->deleteLater();
     }
-    // A copy still open (an ssh of the host's terminals) is deleted on the
-    // next start by removeOrphanKeyCopies().
     if (QFileInfo::exists(keyCopyPath(hostId)) && !QFile::remove(keyCopyPath(hostId))) {
         qWarning().noquote() << "Cannot delete the SSH key copy now; it is removed on the next start:"
                              << QDir::toNativeSeparators(keyCopyPath(hostId));
@@ -439,8 +420,7 @@ QString RemoteHostRegistry::terminalCommandLine(const QString &hostId) const
     if (row < 0) {
         return {};
     }
-    // A missing client still yields an ssh command line: the session then
-    // fails to start visibly instead of silently opening a local shell.
+    // Still build ssh argv when client is missing so start fails visibly instead of opening a local shell.
     QString program = sshExecutable();
     if (program.isEmpty()) {
         program = core::executableFileName(core::toolId(core::ExternalTool::Ssh));
@@ -451,7 +431,6 @@ QString RemoteHostRegistry::terminalCommandLine(const QString &hostId) const
 QVariantMap RemoteHostRegistry::terminalEnvironment(const QString &hostId)
 {
     QVariantMap environment;
-    // No token for a host that is gone: its terminals are about to close.
     if (!contains(hostId)) {
         return environment;
     }
@@ -459,8 +438,7 @@ QVariantMap RemoteHostRegistry::terminalEnvironment(const QString &hostId)
     for (auto it = launch.cbegin(); it != launch.cend(); ++it) {
         environment.insert(it.key(), it.value());
     }
-    // ssh forwards TERM to the server, where xterm-kitty terminfo is rarely
-    // installed; the remote side gets the universally known name.
+    // Override TERM: remote servers rarely have xterm-kitty terminfo.
     environment.insert(QStringLiteral("TERM"), QStringLiteral("xterm-256color"));
     return environment;
 }
@@ -534,8 +512,6 @@ int RemoteHostRegistry::indexForId(const QString &hostId) const
 
 bool RemoteHostRegistry::load()
 {
-    // Runs from the constructor, before anyone listens to errorOccurred: the
-    // warnings reach the message center instead.
     QSqlDatabase db = QSqlDatabase::addDatabase(span::core::kSqliteDriver, m_connectionName);
     db.setDatabaseName(m_databasePath);
     if (!db.open()) {
@@ -560,7 +536,6 @@ bool RemoteHostRegistry::load()
         host.keyPassphrase = query.value(7).toByteArray();
         host.expanded = query.value(8).toBool();
         host.sortOrder = query.value(9).toInt();
-        // Hosts saved before keys were imported, or whose copy was lost.
         if (!host.endpoint.identityFile.isEmpty() && !QFileInfo(keyCopyPath(host.id)).isFile()
             && QFileInfo(host.endpoint.identityFile).isFile()) {
             QString keyError;
@@ -697,8 +672,6 @@ QString RemoteHostRegistry::promptBridgePipe() const
 
 QHash<QString, QString> RemoteHostRegistry::launchEnvironment(const QString &hostId)
 {
-    // Without a listening broker ssh keeps its own prompts: the terminal
-    // still works, the file channel then needs key or agent authentication.
     if (!promptBridgeAvailable()) {
         return {};
     }
@@ -722,8 +695,6 @@ QString RemoteHostRegistry::knownSecret(const QString &hostId, int kind) const
 
 bool RemoteHostRegistry::promptIsForHost(const Host &host, const QString &text, int kind, bool launched) const
 {
-    // Only an ssh this app started authenticates to the host itself; a
-    // ProxyJump hop is started by that ssh.
     if (!launched) {
         return false;
     }
@@ -733,8 +704,6 @@ bool RemoteHostRegistry::promptIsForHost(const Host &host, const QString &text, 
     if (kind != int(SshPromptKind::Passphrase)) {
         return false;
     }
-    // ssh names the key it unlocks (cut to 100 characters); a hop's own key
-    // is another file.
     QString key = launchEndpoint(host).identityFile;
     if (key.isEmpty()) {
         return true;
@@ -755,9 +724,7 @@ void RemoteHostRegistry::handlePrompt(quint64 requestId, const QString &hostId, 
         m_broker->respond(requestId, false, {});
         return;
     }
-    // A secret prompt that cannot be tied to this host's own login (a
-    // ProxyJump hop, another key) is asked as is: nothing saved is offered,
-    // and the answer is neither remembered nor reused.
+    // Never auto-fill or save secrets for prompts not tied to this host (e.g. ProxyJump hops).
     const bool forHost = promptIsForHost(m_hosts.at(row), text, kind, launched);
     if (forHost) {
         if (attempt == 1) {
@@ -767,8 +734,6 @@ void RemoteHostRegistry::handlePrompt(quint64 requestId, const QString &hostId, 
                 return;
             }
         } else {
-            // The remembered secret was just rejected; ask instead of
-            // offering it again on the next connection.
             m_sessionSecrets[hostId].remove(kind);
         }
     } else if (kind == int(SshPromptKind::HostKey) && m_acceptedHostKeys.value(hostId).contains(text)) {

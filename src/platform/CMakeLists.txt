@@ -73,5 +73,4 @@ else()
         "-framework UniformTypeIdentifiers"
     )
 endif()
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanPlatform)

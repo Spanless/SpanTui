@@ -38,17 +38,13 @@ struct LaunchOptions;
 namespace diagnostics {
 class UiHealthMonitor;
 }
-} // namespace span::application
+}
 
 namespace span::application::runtime {
 
 struct InternalLaunchOptions;
 class IsolatedRunData;
 
-// Composition root of the full workspace process. Members are declared in
-// dependency order, so a member only references members declared before it;
-// the destructor tears QML down first, while every context object it can
-// still reach during destruction is alive.
 class WorkspaceRuntime final {
 public:
     WorkspaceRuntime(QGuiApplication &app,
@@ -58,12 +54,7 @@ public:
     WorkspaceRuntime(const WorkspaceRuntime &) = delete;
     WorkspaceRuntime &operator=(const WorkspaceRuntime &) = delete;
 
-    // Builds persistence, services, wiring and the QML window. Returns 0, or
-    // the process exit code of the step that failed.
     int initialize();
-    // Applies the visibility policy (headless, harness, restored geometry)
-    // and starts the optional resource report. `raiseForActivation` reuses
-    // the live activation path for requests that arrived before the window.
     void present(bool raiseForActivation);
 
     ProjectWorkspaceRegistry *projectRegistry() const { return m_projectRegistry.get(); }
@@ -88,8 +79,7 @@ private:
     const LaunchOptions &m_launchOptions;
     const InternalLaunchOptions &m_internal;
 
-    // Declared first so it is destroyed last: the isolated run's directory
-    // holds the database that SettingsStore still saves to on destruction.
+    // Declared first (destroyed last): holds the isolated DB SettingsStore flushes on teardown.
     std::unique_ptr<IsolatedRunData> m_visualHarnessData;
     SessionModel m_sessionModel;
     span::terminal::TerminalManager m_terminalManager;
@@ -121,4 +111,4 @@ private:
     QQuickWindow *m_window = nullptr;
 };
 
-} // namespace span::application::runtime
+}

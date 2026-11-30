@@ -18,25 +18,15 @@
 
 namespace {
 
-// Hover previews are cheap to refetch; a small bound keeps a long scan from
-// pinning every message it passed over.
 constexpr qsizetype kMaximumCachedPreviews = 256;
-// Paths per git process: bounds one process's output, and keeps a freshly
-// expanded file from waiting behind a long expand-all backlog.
 constexpr int kDiffBodyBatch = 16;
-// Requests left behind by rows that scrolled away are dropped past this.
 constexpr int kDiffBodyQueueLimit = 64;
-// Worktree bodies kept fresh across refreshes; older ones are forgotten.
 constexpr int kWorktreeRefetchLimit = 24;
-// Untracked files are read straight from disk, up to this size.
 constexpr qint64 kUntrackedReadLimit = qint64(2) * 1024 * 1024;
-// Bodies of unchanged untracked files kept across refreshes; past this the
-// cache keeps only line counts.
 constexpr qsizetype kUntrackedBodyBudget = qsizetype(16) * 1024 * 1024;
-// A NUL in this many leading bytes marks a file binary.
 constexpr qsizetype kBinarySniffBytes = 8192;
 
-} // namespace
+}
 
 void GitRepositoryService::selectHistoryCommit(const QString &hash) {
     selectCommit(hash, true);
@@ -68,8 +58,7 @@ QVariantMap GitRepositoryService::commitPreview(const QString &hash) const {
 void GitRepositoryService::requestCommitPreview(const QString &hash) {
     if (!m_available || !isSafeGitObjectId(hash) || m_commitPreviews.contains(hash))
         return;
-    // `-m --first-parent` gives merges a first-parent shortstat; plain
-    // `show` would print a combined diff with no totals.
+    // -m --first-parent gives merges a first-parent shortstat instead of empty combined diff.
     runGit({QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("-m"),
             QStringLiteral("--first-parent"), QStringLiteral("--shortstat"),
             QStringLiteral("--format=%B%x00"), hash},
@@ -125,7 +114,6 @@ void GitRepositoryService::loadSelectedCommitFiles(bool reportBusy) {
     const QString hash = m_selectedCommit;
     const QString parentHash = m_selectedParent;
 
-    // Stage 1: Fast metadata via name-status (instantaneous even for thousands of files)
     QStringList nameStatusArgs;
     if (parentHash.isEmpty()) {
         nameStatusArgs = {QStringLiteral("show"), QStringLiteral("--name-status"),
@@ -158,8 +146,6 @@ void GitRepositoryService::loadSelectedCommitFiles(bool reportBusy) {
 
             QVariantList entries = parseNameStatus(nameStatusOut);
 
-            // Stage 2: line counts and binary flags via numstat. Diff bodies are
-            // not part of the list; views request them per file on demand.
             QStringList numstatArgs;
             if (parentHash.isEmpty()) {
                 numstatArgs = {QStringLiteral("show"), QStringLiteral("--numstat"), QStringLiteral("--format="),
@@ -209,7 +195,6 @@ void GitRepositoryService::loadSelectedCommitFiles(bool reportBusy) {
 
 namespace {
 
-// Rows readUntrackedFile would show: binary and oversized files count none.
 int countUntrackedLines(const QString &absolutePath) {
     QFile file(absolutePath);
     if (!file.open(QIODevice::ReadOnly) || file.size() > kUntrackedReadLimit)
@@ -219,7 +204,6 @@ int countUntrackedLines(const QString &absolutePath) {
     return int(content.count('\n')) + (content.endsWith('\n') ? 0 : 1);
 }
 
-// The whole file as added rows.
 GitDiffBodyPtr readUntrackedFile(const QString &absolutePath)
 {
     auto body = QSharedPointer<GitDiffBody>::create();
@@ -236,7 +220,6 @@ GitDiffBodyPtr readUntrackedFile(const QString &absolutePath)
     const QByteArray content = file.readAll();
     body->digest = qHash(content);
     QList<QByteArray> rows = content.split('\n');
-    // A final newline ends the last row; it does not start another one.
     if (!rows.isEmpty() && rows.constLast().isEmpty()) rows.removeLast();
     int line = 1;
     for (QByteArray &row : rows) {
@@ -259,11 +242,8 @@ QSet<QString> modelPaths(const GitItemModel &model) {
         paths.insert(value.toMap().value(QStringLiteral("path")).toString());
     return paths;
 }
-} // namespace
+}
 
-// Line counts and bodies of untracked files, reused while a file keeps its
-// size and modification time: every status refresh recounts them and
-// refetches the open bodies. Filled from worker threads.
 struct GitRepositoryService::UntrackedFileCache {
     struct Entry {
         qint64 size = -1;
@@ -314,8 +294,6 @@ private:
         return entry.size == info.size() && entry.modified == info.lastModified();
     }
 
-    // The entry stamped with the file's current size and time; a changed
-    // file starts over.
     Entry &entryFor(const QString &absolutePath, const QFileInfo &info)
     {
         Entry &entry = entries[absolutePath];
@@ -380,7 +358,6 @@ void GitRepositoryService::requestDiffLines(const QString &scopeName, const QStr
         return;
     if (scope == DiffScope::Commit && m_selectedCommit.isEmpty())
         return;
-    // Only rows of the list are served: the paths reach git after "--".
     const QSet<QString> listed = modelPaths(diffScopeModel(scope));
     const GitDiffStore &store = m_diffBodies[int(scope)].store;
     QStringList wanted;
@@ -409,8 +386,6 @@ void GitRepositoryService::enqueueDiffBodies(DiffScope scope, const QStringList 
         bodies.waiting.insert(path);
         bodies.queue.append(path);
     }
-    // Rows that scrolled away leave stale requests behind. Keep the newest;
-    // views still showing a dropped path hear about it and ask again.
     QStringList dropped;
     while (bodies.queue.size() > kDiffBodyQueueLimit) {
         const QString path = bodies.queue.takeFirst();
@@ -426,8 +401,6 @@ void GitRepositoryService::pumpDiffBodies()
 {
     if (m_diffBodyInFlight || !m_available)
         return;
-    // Alternate between the two lists so a backlog in one cannot starve the
-    // other. Newest requests go first: they are the rows now on screen.
     for (int step = 0; step < int(DiffScope::Count); ++step) {
         const int index = (m_diffBodyNextScope + step) % int(DiffScope::Count);
         DiffBodyQueue &bodies = m_diffBodies[index];
@@ -450,15 +423,12 @@ void GitRepositoryService::pumpDiffBodies()
 void GitRepositoryService::startDiffBodyFetch(DiffScope scope, const QStringList &paths)
 {
     if (scope == DiffScope::Changes && m_headUnborn) {
-        // No HEAD: every file is new in full. The index and worktree diffs
-        // each hold only part of a file staged and then edited again.
         const quint64 serial = ++m_diffBodyRequest;
         m_diffBodyInFlight = true;
         parseDiffBodies(scope, paths, serial, m_diffBodies[int(scope)].epoch, {});
         return;
     }
-    // A renamed row also names its old path, so rename detection can still
-    // pair both sides under the pathspec.
+    // Include oldPath in pathspec so git rename detection pairs both sides.
     QStringList pathspec = paths;
     const QSet<QString> requested(paths.cbegin(), paths.cend());
     for (const QVariant &value : diffScopeModel(scope).items()) {
@@ -505,7 +475,6 @@ void GitRepositoryService::finishDiffBodyFetch(DiffScope scope, const QStringLis
         return;
     DiffBodyQueue &bodies = m_diffBodies[int(scope)];
     if (ok && epoch == bodies.epoch) {
-        // The pump stays held until the parsed bodies are applied.
         parseDiffBodies(scope, paths, serial, epoch, out);
         return;
     }
@@ -513,7 +482,7 @@ void GitRepositoryService::finishDiffBodyFetch(DiffScope scope, const QStringLis
     if (epoch == bodies.epoch) {
         const bool overLimit = m_git.outputLimitExceeded(GitLane::DiffBody);
         if (overLimit && paths.size() > 1) {
-            // Retry one file per process so only the oversized file fails.
+            // Retry solo so one oversized file does not fail the whole batch.
             bodies.solo += paths;
         } else if (overLimit) {
             failDiffBodies(scope, paths, true, {});
@@ -532,8 +501,7 @@ QList<QPair<QString, QString>> GitRepositoryService::diskBodyPaths(DiffScope sco
     for (const QVariant &value : m_commitChanges.items()) {
         const QVariantMap item = value.toMap();
         const QString path = item.value(QStringLiteral("path")).toString();
-        // `git diff HEAD` skips untracked files, and without a HEAD there is
-        // nothing to diff against: those bodies come from disk.
+        // git diff HEAD skips untracked files and fails on unborn HEAD; read those from disk.
         if (!requested.contains(path)
             || (!m_headUnborn && item.value(QStringLiteral("status")).toString() != QLatin1String("added")))
             continue;
@@ -553,8 +521,6 @@ void GitRepositoryService::parseDiffBodies(DiffScope scope, const QStringList &p
     connect(watcher, &QFutureWatcher<Parsed>::finished, this, [this, watcher, scope, paths, serial, epoch]() {
         const Parsed parsed = watcher->result();
         watcher->deleteLater();
-        // A repository switch bumped the serial and already freed the pump;
-        // a reset list bumped the epoch.
         if (serial != m_diffBodyRequest) return;
         m_diffBodyInFlight = false;
         if (epoch == m_diffBodies[int(scope)].epoch) applyDiffBodies(scope, paths, parsed.first, parsed.second);
@@ -595,8 +561,6 @@ void GitRepositoryService::applyDiffBodies(DiffScope scope, const QStringList &p
         QVariantMap item = before;
         GitDiffBodyPtr body;
         if (const GitDiffFile *file = parsed.value(path)) {
-            // The parsed diff is authoritative for the row's counts, binary
-            // flag and rename source.
             body = file->body;
             for (const QString &key : {QStringLiteral("additions"), QStringLiteral("deletions"),
                                        QStringLiteral("binary")})
@@ -651,8 +615,6 @@ void GitRepositoryService::countUntrackedStats(int additions, int deletions,
     for (const QVariant &value : m_commitChanges.items()) {
         const QVariantMap item = value.toMap();
         const QString path = item.value(QStringLiteral("path")).toString();
-        // Without a commit every file is counted from disk. A collapsed
-        // untracked directory has no single file to count.
         if ((!m_headUnborn && !item.value(QStringLiteral("untracked")).toBool())
             || path.endsWith(QLatin1Char('/'))
             || perFileStats.contains(path))
@@ -704,8 +666,6 @@ void GitRepositoryService::refreshWorktreeDiffBodies()
             dropped.append(path);
         }
     }
-    // Refetched bodies keep serving until the new content lands; a view is
-    // told only when it actually changed.
     enqueueDiffBodies(DiffScope::Changes, refetch);
     if (!dropped.isEmpty())
         emit diffLinesChanged(diffScopeName(DiffScope::Changes), dropped);

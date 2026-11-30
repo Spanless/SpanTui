@@ -19,7 +19,6 @@ class QNetworkReply;
 class QSaveFile;
 template <typename T> class QPromise;
 
-// See docs/services/update/updater.md.
 class UpdateService final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool localSourceEnabled READ localSourceEnabled WRITE setLocalSourceEnabled NOTIFY
@@ -36,12 +35,8 @@ class UpdateService final : public QObject {
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged FINAL)
     Q_PROPERTY(QString currentVersion READ currentVersion NOTIFY statusChanged FINAL)
     Q_PROPERTY(QString availableVersion READ availableVersion NOTIFY statusChanged FINAL)
-    // Local: the installer found in the folder. Remote: the release page.
     Q_PROPERTY(QString sourceLocation READ sourceLocation NOTIFY statusChanged FINAL)
-    // For images that cannot install: the release page or the local folder.
     Q_PROPERTY(QUrl downloadPageUrl READ downloadPageUrl NOTIFY statusChanged FINAL)
-    // applyStepProgress is -1 while unknown; applyError lasts until the next
-    // install starts.
     Q_PROPERTY(bool applying READ applying NOTIFY applyProgressChanged FINAL)
     Q_PROPERTY(QStringList applySteps READ applySteps NOTIFY applyProgressChanged FINAL)
     Q_PROPERTY(int applyStep READ applyStep NOTIFY applyProgressChanged FINAL)
@@ -57,14 +52,11 @@ public:
     void setLocalSourceEnabled(bool enabled);
     QString localSourcePath() const;
     void setLocalSourcePath(const QString &path);
-    // Shares keep their server (file://server/share -> //server/share);
-    // non-file URLs are ignored.
     Q_INVOKABLE void setLocalSourceFolderUrl(const QUrl &url);
     bool autoApply() const;
     void setAutoApply(bool value);
     QString releaseRepository() const;
 
-    // Test seams.
     QUrl releaseFeedUrl() const;
     void setReleaseFeedUrl(const QUrl &url);
     QString imageDirectory() const;
@@ -87,7 +79,6 @@ public:
     QString applyDetail() const;
     QString applyError() const;
 
-    // Manual UI passes false, so the user confirms before applyAndRestart().
     Q_INVOKABLE void checkNow(bool applyIfAvailable = false,
                               bool reportProgress = true);
     Q_INVOKABLE bool applyAndRestart();
@@ -123,25 +114,18 @@ private:
     void checkRemote(quint64 generation, bool applyIfAvailable, bool reportProgress);
     void finishCheck(const CheckResult &result, bool applyIfAvailable, bool reportProgress);
     void downloadRelease(quint64 generation);
-    // After the last step (Setup started) the application quits.
     void beginStep(quint64 generation, int index);
     void finishStep(quint64 generation);
-    // Worker progress counts KiB processed.
     void watchStep(quint64 generation, const QFuture<QString> &job);
     void reportStepBytes(qint64 done, qint64 total);
     void publishApplyProgress();
     qreal applyFraction() const;
     QStringList installerArguments() const;
-    // Worker threads: each adds a translated error, empty on success, and
-    // stops early when cancelled on destruction.
     static void copyInstaller(QPromise<QString> &promise, const QString &source, const QString &target);
-    // Removes `installer` on a digest mismatch.
     static void verifyInstaller(QPromise<QString> &promise, const QString &installer, const QString &sha256);
-    // Removes everything else in the updates folder first.
     static void startInstaller(QPromise<QString> &promise, const QString &installer, const QStringList &arguments,
                                const QString &logDirectory);
     void failApply(const QString &message);
-    // Drops an in-flight check, never an apply.
     void resetSource(const QString &cancelReason);
     QString idleStatus() const;
     QString cannotInstallReason() const;

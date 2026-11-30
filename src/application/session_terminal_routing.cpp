@@ -25,8 +25,7 @@ void connectSessionTerminals(SessionModel *sessions,
             const workspace::Scope scope = workspace::Scope::fromKey(record.projectPath);
             if (scope.isRemoteHost()) {
                 const QString hostId = scope.hostId();
-                // Kept only because the host list could not be read: with
-                // no ssh command it would start a local shell instead.
+                // Skip sessions whose host list failed to load so they do not launch local shells.
                 if (!remoteHosts->contains(hostId)) {
                     continue;
                 }
@@ -34,8 +33,6 @@ void connectSessionTerminals(SessionModel *sessions,
                 spec.environment = remoteHosts->terminalEnvironment(hostId);
             } else {
                 spec.commandLine = sessions->takeInitialCommandLine(record.id);
-                // The shell is fixed when the terminal is created: profile
-                // edits reach new terminals, not running or restarted ones.
                 if (spec.commandLine.isEmpty() && !terminals->session(record.id)) {
                     spec.commandLine = shells->commandLine(sessions->shellProfileForSession(record.id));
                 }
@@ -43,12 +40,9 @@ void connectSessionTerminals(SessionModel *sessions,
             specs.push_back(spec);
         }
         terminals->synchronize(specs);
-        // The catalog flags one last-active row per project. Focus the
-        // globally selected catalog entry after catalog rebuild.
         terminals->setActiveSession(sessions->activeSessionId());
     };
     QObject::connect(sessions, &SessionModel::sessionsChanged, terminals, synchronize);
-    // An edited host restarts its existing terminals at the new endpoint.
     QObject::connect(remoteHosts, &RemoteHostRegistry::hostsChanged, terminals, synchronize);
     QObject::connect(sessions, &SessionModel::activeSessionIdChanged, terminals,
                      [sessions, terminals]() {
@@ -57,4 +51,4 @@ void connectSessionTerminals(SessionModel *sessions,
     synchronize();
 }
 
-} // namespace span::application
+}

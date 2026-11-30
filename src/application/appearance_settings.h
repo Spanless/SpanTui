@@ -11,34 +11,15 @@ namespace span::application {
 
 class SettingsStore;
 
-// Language, theme, system display facts and the font lanes (QML singleton
-// `Appearance`). The only preference object common/ and base/ QML may read.
-// Without a store (gallery hosts) it serves the defaults.
-//
-// Font lanes: ui (primary text), uiAux (the "sm" tier: badges, metadata),
-// formHint (SettingRow notes), editor and terminal. Each lane has a pixel
-// size of its own; its families and weight come from the font set
-// (fontPreset): "system" (the platform's interface and monospace fonts),
-// "span" (the bundled Span Sans / Span Mono) or "custom". Only "custom" uses
-// the lane's own primary + fallback family and weight, which the
-// <lane>PrimaryFontFamily / FallbackFontFamily / FontWeight properties hold;
-// switching to "custom" seeds them from the set that was in use.
-//
-// Sized fonts are functions; QML cannot see what a function reads, so every
-// binding passes `Appearance.fontRevision` as the last argument. The revision
-// bumps on any typography change and makes those bindings re-evaluate.
 class AppearanceSettings final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY appearanceChanged FINAL)
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY appearanceChanged FINAL)
     Q_PROPERTY(bool effectiveDark READ effectiveDark NOTIFY appearanceChanged FINAL)
-    // Windows "animation effects": when true, QML disables color and layout
-    // transitions.
     Q_PROPERTY(bool reduceMotion READ reduceMotion NOTIFY reduceMotionChanged FINAL)
     Q_PROPERTY(int wheelScrollLines READ wheelScrollLines NOTIFY wheelScrollLinesChanged FINAL)
     Q_PROPERTY(int fontRevision READ fontRevision NOTIFY fontRevisionChanged FINAL)
     Q_PROPERTY(QString fontPreset READ fontPreset WRITE setFontPreset NOTIFY appearanceChanged FINAL)
-    // Installed families, computed once: every face, and fixed-pitch only.
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT FINAL)
     Q_PROPERTY(QStringList availableFixedPitchFonts READ availableFixedPitchFonts CONSTANT FINAL)
     Q_PROPERTY(QString uiPrimaryFontFamily READ uiPrimaryFontFamily WRITE setUiPrimaryFontFamily NOTIFY
@@ -86,11 +67,9 @@ class AppearanceSettings final : public QObject {
 public:
     explicit AppearanceSettings(SettingsStore *store = nullptr, QObject *parent = nullptr);
 
-    // Reads every key from the store; call once after it opened.
     void load();
 
     QString language() const { return m_language; }
-    // Used while nothing (or nothing valid) is stored: Simplified Chinese.
     static QString defaultLanguage() { return kLanguageChinese; }
     QString themeMode() const { return m_themeMode; }
     bool effectiveDark() const;
@@ -98,8 +77,6 @@ public:
     int wheelScrollLines() const { return m_wheelScrollLines; }
     int fontRevision() const { return m_fontRevision; }
     QString fontPreset() const { return m_fontPreset; }
-    // Used while nothing valid is stored and no lane was customized before
-    // font sets existed: "system" on macOS, "span" elsewhere.
     static QString defaultFontPreset();
 
     QStringList availableFonts() const;
@@ -132,8 +109,7 @@ public:
     int terminalFontWeight() const { return m_fontLanes[TerminalLane].weight; }
     QFont terminalFont() const { return laneFont(TerminalLane, terminalFontSize()); }
 
-    // Lane fonts at a pixel size, keeping the full fallback chain. The
-    // revision argument only exists for QML bindings.
+    // Unused revision arg lets QML bindings re-evaluate on Appearance.fontRevision.
     Q_INVOKABLE QFont uiFont(int pixelSize, int revision = 0) const;
     Q_INVOKABLE QFont uiAuxFont(int pixelSize, int revision = 0) const;
     Q_INVOKABLE QFont formHintFont(int pixelSize, int revision = 0) const;
@@ -145,7 +121,6 @@ public:
     void setFontPreset(const QString &value);
     void setSystemDark(bool value);
     void setSystemWheelScrollLines(int value);
-    // Re-reads the OS animation preference (cheap; call on focus / startup).
     void refreshSystemReduceMotion();
     void setUiPrimaryFontFamily(const QString &value) { setLanePrimary(UiLane, value); }
     void setUiFallbackFontFamily(const QString &value) { setLaneFallback(UiLane, value); }
@@ -171,7 +146,6 @@ public:
 
 signals:
     void appearanceChanged();
-    // Only when effectiveDark() flips.
     void effectiveDarkChanged();
     void terminalFontChanged();
     void reduceMotionChanged();
@@ -186,7 +160,6 @@ private:
         int size = 0;
         int weight = QFont::Normal;
     };
-    // `key` prefixes the kSetting*Suffix keys in the settings table.
     struct FontLaneSpec {
         const char *key;
         const char *primary;
@@ -196,14 +169,10 @@ private:
         int maxSize;
     };
     static const FontLaneSpec &laneSpec(FontLaneId lane);
-    // Nearest non-italic native face weight of `family`.
     static int nearestNativeWeight(const QString &family, int requested);
-    // Snaps to the multipliers the settings UI offers.
     static double snappedLineHeight(double value);
 
     QStringList laneFamilyChoices(FontLaneId lane, bool primary) const;
-    // The lane as the active font set renders it: its own size, the set's
-    // families and weight.
     FontLane effectiveLane(FontLaneId lane) const;
     QFont laneFont(FontLaneId lane, int pixelSize) const;
     QVariantList availableFontWeights(FontLaneId lane) const;
@@ -211,7 +180,6 @@ private:
     void setLaneFallback(FontLaneId lane, const QString &value);
     void setLaneSize(FontLaneId lane, int value);
     void setLaneWeight(FontLaneId lane, int value);
-    // Stages the lane's keys; storeLane also emits the lane's signal.
     void writeLane(FontLaneId lane);
     void storeLane(FontLaneId lane);
     void setEffectiveDarkInputs(const QString &themeMode, bool systemDark);
@@ -233,4 +201,4 @@ private:
     mutable QStringList m_fixedPitchFonts;
 };
 
-} // namespace span::application
+}

@@ -14,4 +14,4 @@ int runWorkspaceApplication(QGuiApplication &app,
                             const LaunchOptions &launchOptions,
                             const InternalLaunchOptions &internalOptions);
 
-} // namespace span::application::runtime
+}

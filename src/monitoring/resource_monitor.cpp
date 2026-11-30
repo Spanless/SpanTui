@@ -42,9 +42,8 @@ ResourceMonitor::ResourceMonitor(SessionTargetSource targetSource, QObject *pare
     m_sampleLane->provider = m_sampleProvider;
     m_sampleLane->callbackState = m_callbackState;
     const auto lane = m_sampleLane;
-    // The worker owns the lane, so the monitor never waits on a sample in
-    // flight. It is detached here, while it is certainly alive: detaching in
-    // the destructor raced the thread's exit right after stop.
+    // Detach worker at creation, never in destructor (avoids Windows shutdown race);
+    // worker owns the lane so destruction never blocks on an in-flight sample.
     std::thread([lane]() {
         while (true) {
             std::unique_lock<std::mutex> lock(lane->mutex);
@@ -86,7 +85,6 @@ ResourceMonitor::ResourceMonitor(SessionTargetSource targetSource, QObject *pare
     m_timer->setTimerType(Qt::CoarseTimer);
     connect(m_timer, &QTimer::timeout, this, &ResourceMonitor::refresh);
     m_elapsed.start();
-    // Inactive until a visible consumer asks for metrics.
     applyEffectiveInterval();
 }
 
@@ -165,8 +163,6 @@ void ResourceMonitor::setIdle(bool idle) {
     m_idle = idle;
     emit idleChanged();
     if (!m_idle && m_active) {
-        // Waking resamples at once (still bounded by the single-in-flight
-        // guard) so the meter does not show a stale idle-period value.
         refresh();
     }
     applyEffectiveInterval();
@@ -174,8 +170,6 @@ void ResourceMonitor::setIdle(bool idle) {
 
 QVariantMap ResourceMonitor::sessionMetrics(const QString &sessionId) const {
     QVariantMap metrics;
-    // Every target of a sampling round has an entry (stopped sessions an
-    // invalid one), so an unknown id yields no metrics.
     const auto found = m_sessionSamples.constFind(sessionId);
     if (found == m_sessionSamples.constEnd()) {
         return metrics;
@@ -184,7 +178,6 @@ QVariantMap ResourceMonitor::sessionMetrics(const QString &sessionId) const {
     metrics.insert(QStringLiteral("cpuPercent"), sample.valid ? sample.cpuPercent : 0.0);
     metrics.insert(QStringLiteral("privateBytes"), sample.valid ? sample.privateBytes : qint64(0));
     metrics.insert(QStringLiteral("workingSetBytes"), sample.valid ? sample.workingSetBytes : qint64(0));
-    // Prefer working set for UI "memory" — matches Task Manager's default column.
     metrics.insert(QStringLiteral("gpuPercent"), sample.valid ? sample.gpuPercent : 0.0);
     metrics.insert(QStringLiteral("memoryBytes"),
                    sample.valid ? sample.workingSetBytes : qint64(0));

@@ -13,8 +13,6 @@ class TerminalManager;
 
 namespace span::application::diagnostics {
 
-// Developer-only JSONL diagnostics. It is inert unless --resource-report is
-// supplied and deliberately keeps all collection on a low-frequency timer.
 class ResourceReporter final : public QObject {
     Q_OBJECT
 public:
@@ -35,4 +33,4 @@ private:
     QTimer *m_timer = nullptr;
 };
 
-} // namespace span::application::diagnostics
+}

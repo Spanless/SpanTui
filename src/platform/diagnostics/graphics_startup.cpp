@@ -52,8 +52,7 @@ void configurePipelineCache(QQuickWindow *window, const QString &cacheFile, bool
     config.setAutomaticPipelineCache(false);
     if (!cacheFile.isEmpty()) {
         QDir().mkpath(QFileInfo(cacheFile).absolutePath());
-        // Qt warns when the load file cannot be opened; there is none until
-        // the first exit saves one, or after the cache was deleted.
+        // Avoid Qt warning when no pipeline cache exists yet.
         if (QFileInfo::exists(cacheFile)) config.setPipelineCacheLoadFile(cacheFile);
         if (save)
             config.setPipelineCacheSaveFile(cacheFile);
@@ -69,8 +68,6 @@ GraphicsStartupWatch::GraphicsStartupWatch(QString markerPath, QObject *parent)
 
 GraphicsStartupWatch::~GraphicsStartupWatch()
 {
-    // Reaching the destructor is a clean exit, whether or not a frame was
-    // drawn: only a launch that dies keeps its marker.
     if (m_markerWritten)
         QFile::remove(m_markerPath);
 }
@@ -97,9 +94,7 @@ void GraphicsStartupWatch::begin()
 void GraphicsStartupWatch::watch(QQuickWindow *window, bool softwarePreferred)
 {
     m_window = window;
-    // With the threaded render loop both signals arrive from the render
-    // thread; queued, they run here on the GUI thread. A connected
-    // sceneGraphError also replaces Qt's default qFatal.
+    // Queued from render thread; connecting sceneGraphError also suppresses Qt's default qFatal.
     connect(window, &QQuickWindow::frameSwapped, this, &GraphicsStartupWatch::finish,
             Qt::QueuedConnection);
     connect(window, &QQuickWindow::sceneGraphError, this,

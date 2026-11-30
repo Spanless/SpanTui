@@ -17,16 +17,8 @@ ProjectContext::ProjectContext(QString projectPath, QString databasePath,
       m_gitRepository(new GitRepositoryService(this))
 {
     m_fileTree->setRootPath(m_projectPath);
-    connect(m_gitRepository, &GitRepositoryService::statusMapChanged,
-            m_fileTree, [this]() {
-        m_fileTree->setGitStatusMap(m_gitRepository->statusMap(),
-                                    m_gitRepository->repositoryRoot());
-    });
-    connect(m_gitRepository, &GitRepositoryService::repositoryChanged,
-            m_fileTree, [this]() {
-        m_fileTree->setGitStatusMap(m_gitRepository->statusMap(),
-                                    m_gitRepository->repositoryRoot());
-    });
+    connect(m_gitRepository, &GitRepositoryService::statusMapChanged, this, &ProjectContext::syncGitStatuses);
+    connect(m_gitRepository, &GitRepositoryService::repositoryChanged, this, &ProjectContext::syncGitStatuses);
     connect(m_fileTree, &FileTreeModel::pathRenamed, this,
             [this](const QString &oldPath, const QString &newPath) {
         for (const auto &documents : m_editors) {
@@ -51,6 +43,16 @@ ProjectContext::ProjectContext(QString projectPath, QString databasePath,
             }
         }
     });
+}
+
+void ProjectContext::syncGitStatuses()
+{
+    m_fileTree->setGitStatusMap(m_gitRepository->statusMap(), m_gitRepository->repositoryRoot());
+    for (const auto &documents : m_editors) {
+        if (documents) {
+            documents->refreshGitStatuses();
+        }
+    }
 }
 
 QString ProjectContext::projectPath() const { return m_projectPath; }
@@ -81,6 +83,9 @@ DocumentManager *ProjectContext::editorDocuments(const QString &tileId)
     }
     auto *manager = new DocumentManager(this);
     manager->setOwnerScope(m_projectPath, tileId);
+    manager->setGitStatusResolver([tree = QPointer<FileTreeModel>(m_fileTree)](const QString &path) {
+        return tree ? tree->gitStatusForPath(path) : QString();
+    });
     if (!manager->initialize(m_databasePath)) {
         manager->deleteLater();
         return nullptr;
@@ -118,4 +123,4 @@ QString ProjectContext::editorTileForFile(const QString &canonicalPath) const
     return {};
 }
 
-} // namespace span::application
+}

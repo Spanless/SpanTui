@@ -13,17 +13,13 @@
 namespace span::platform {
 
 namespace {
-// Coalescing delay of the stream: a burst of writes arrives as one batch.
 constexpr CFTimeInterval kLatencySeconds = 0.05;
 constexpr FSEventStreamEventFlags kOverflowFlags =
     kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped;
 } // namespace
 
-// Shared with the stream's dispatch queue; a batch carries the generation it
-// was produced for, so one that lands after stop() or a new watch() is dropped.
 struct WatchContext {
     QPointer<DirectoryChangeWatcher> owner;
-    // Canonical root with a trailing '/': the prefix FSEvents paths carry.
     QString prefix;
     std::atomic<quint64> *generation = nullptr;
     quint64 watchGeneration = 0;
@@ -66,8 +62,6 @@ void streamCallback(ConstFSEventStreamRef, void *info, size_t count, void *event
         owner.data(),
         [owner, generation, expected, relative, rootGone]() {
             if (!owner || generation->load() != expected) return;
-            // A watch whose root was deleted or renamed ends, still reporting
-            // the change.
             if (rootGone) owner->stop();
             emit owner->changed(relative);
         },
@@ -124,15 +118,13 @@ bool DirectoryChangeWatcher::watch(const QString &root)
 
 void DirectoryChangeWatcher::stop()
 {
-    // Batches already queued for the old watch are dropped on arrival.
     ++m_impl->generation;
     if (m_impl->stream) {
         FSEventStreamStop(m_impl->stream);
         FSEventStreamInvalidate(m_impl->stream);
         FSEventStreamRelease(m_impl->stream);
         m_impl->stream = nullptr;
-        // A callback already running on the queue may still read the
-        // context; batches it posted copied what they need.
+        // Drain in-flight FSEvents callback before context teardown.
         dispatch_sync(m_impl->queue, ^{});
     }
     delete m_impl->context;

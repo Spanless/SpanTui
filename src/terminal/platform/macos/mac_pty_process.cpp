@@ -43,16 +43,12 @@ namespace {
 
 constexpr qsizetype kMaximumPendingWriteBytes = 1024 * 1024;
 constexpr qsizetype kReadChunkBytes = 64 * 1024;
-// How long stop() lets the shell act on SIGHUP before SIGKILL.
 constexpr auto kHangupGrace = std::chrono::milliseconds(250);
 constexpr auto kWorkerThreadReapPollInterval = std::chrono::milliseconds(5);
 constexpr uintptr_t kWakeEventIdent = 1;
 constexpr int kMaxEventsPerWait = 64;
-// Every macOS install has this terminfo entry; xterm-kitty, which Windows
-// sessions announce, is not installed.
+// macOS ships xterm-256color terminfo, not xterm-kitty.
 constexpr QLatin1StringView kTerm{"xterm-256color"};
-// The identity of a terminal SpanTui itself was started from, which is not
-// the one the shell runs in.
 constexpr QLatin1StringView kForeignTerminalVariables[]{
     QLatin1StringView{"TERM_SESSION_ID"},
     QLatin1StringView{"ITERM_SESSION_ID"},
@@ -71,7 +67,6 @@ QString systemErrorMessage(const QString &prefix, int error)
     return prefix + QLatin1Char(' ') + QString::fromLocal8Bit(std::strerror(error));
 }
 
-// True when the C library knows `name` as a UTF-8 character locale.
 bool isUtf8Locale(const QString &name)
 {
     if (name.isEmpty()) {
@@ -86,17 +81,14 @@ bool isUtf8Locale(const QString &name)
     return utf8;
 }
 
-// The system language as a UTF-8 locale the C library has, else en_US.
 QString fallbackUtf8Locale()
 {
     const QString system = QLocale::system().name() + QStringLiteral(".UTF-8");
     return isUtf8Locale(system) ? system : QStringLiteral("en_US.UTF-8");
 }
 
-// The terminal speaks UTF-8. A locale variable the shell cannot use (unset
-// when started from Finder, or a region-language mix such as zh_US.UTF-8
-// that macOS has no locale for) leaves it in the C locale: it shows
-// non-ASCII input as escaped bytes and erases it a byte at a time.
+// Unset/invalid locale (Finder launch or zh_US.UTF-8) drops shells to C locale,
+// breaking non-ASCII display and backspace.
 void ensureUtf8Locale(QProcessEnvironment &environment)
 {
     const QString fallback = fallbackUtf8Locale();
@@ -111,7 +103,6 @@ void ensureUtf8Locale(QProcessEnvironment &environment)
     }
 }
 
-// Inherited block plus the terminal identity, then the caller's overrides.
 std::vector<QByteArray> terminalEnvironment(const QString &colorFgBg, const QHash<QString, QString> &overrides)
 {
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
@@ -148,17 +139,15 @@ std::vector<char *> pointers(std::vector<QByteArray> &values)
 quint32 exitCodeOf(int status)
 {
     if (WIFEXITED(status)) return quint32(WEXITSTATUS(status));
-    // The shell convention for a process ended by a signal.
     if (WIFSIGNALED(status)) return quint32(128 + WTERMSIG(status));
     return 0;
 }
 
-// Runs in the forked child, so only async-signal-safe calls: the parent has
-// other threads, whose locks may be held forever here.
+// Post-fork child: async-signal-safe calls only (other parent threads may hold locks).
 [[noreturn]] void execChild(const char *program, char *const argv[], char *const envp[], const char *directory,
                             int errorPipe)
 {
-    // Ignored signals and the blocked mask survive exec.
+    // Ignored signals and blocked mask survive exec.
     sigset_t none;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, nullptr);
@@ -167,7 +156,7 @@ quint32 exitCodeOf(int status)
     for (int signal = 1; signal < NSIG; ++signal) {
         sigaction(signal, &defaultAction, nullptr);
     }
-    // Line editing (erase, kill) counts UTF-8 characters, not bytes.
+    // Enable IUTF8 so line editing erases UTF-8 characters, not bytes.
     struct termios attributes{};
     if (tcgetattr(STDIN_FILENO, &attributes) == 0) {
         attributes.c_iflag |= IUTF8;
@@ -214,14 +203,12 @@ struct PtySession {
     MacPtyProcess::OutputCallback outputCallback;
     MacPtyProcess::ExitCallback exitCallback;
     std::atomic_bool running = false;
-    // Accessed only on the shared multiplexer thread.
     bool readOpen = true;
 
-    // Lock order across the module: reapMutex -> mutex -> masterMutex -> multiplexer::mutex.
+    // Lock order: reapMutex -> mutex -> masterMutex -> multiplexer::mutex.
     std::mutex reapMutex;
     bool reaped = false;
 
-    // Guards session state, callbacks lifecycle, and queued writes.
     std::mutex mutex;
     std::condition_variable exitedChanged;
     std::condition_variable callbacksChanged;
@@ -230,7 +217,6 @@ struct PtySession {
     bool exited = false;
     bool exitHandled = false;
     int exitStatus = 0;
-    // The child exited or the pty closed: output still drains.
     bool writesClosed = false;
     std::deque<PendingWrite> pendingWrites;
     QByteArray writeInFlight;
@@ -238,7 +224,6 @@ struct PtySession {
     bool bracketedPasteInFlight = false;
     qsizetype pendingWriteBytes = 0;
 
-    // Orders reads, writes, EVFILT_WRITE arming, and resizes against closing master.
     std::mutex masterMutex;
 
     ~PtySession()
@@ -290,11 +275,9 @@ struct PtySession {
         if (newlyReaped) exitedChanged.notify_all();
     }
 
-    // mutex held. Moves queued input into flight and writes what the pty
-    // takes without blocking; arms EVFILT_WRITE only on EAGAIN.
+    // mutex held; arms EVFILT_WRITE only on EAGAIN.
     void pumpWrites();
 
-    // Reads one chunk; false once every slave descriptor is closed or stopping.
     bool readOutput(std::vector<char> &buffer, bool *more)
     {
         {
@@ -321,7 +304,6 @@ struct PtySession {
                 } else if (count < 0 && errno == EINTR) {
                     continue;
                 } else {
-                    // EAGAIN: the pty ran dry. 0 or EIO: it closed.
                     open = count < 0 && errno == EAGAIN;
                     dry = true;
                     break;
@@ -348,7 +330,6 @@ struct PtySession {
             }
             if (callback) {
                 CallbackGuard guard{this};
-                // The chunk ends where the pty ran dry: the end of one producer write.
                 callback(QByteArray(buffer.data(), int(filled)), dry);
             }
         }
@@ -357,8 +338,6 @@ struct PtySession {
         return open;
     }
 
-    // The multiplexer can no longer serve the pty: the child is ended and its
-    // exit reported, so the session does not stay running without I/O.
     void endAfterIoFailure()
     {
         const pid_t foreground = pid > 0 ? foregroundGroup() : -1;
@@ -404,17 +383,13 @@ struct PtySession {
         }
     }
 
-    // The process group in the pty's foreground (a job the shell started);
-    // -1 when unknown.
     pid_t foregroundGroup()
     {
         const std::lock_guard<std::mutex> lock(masterMutex);
         return master >= 0 ? tcgetpgrp(master) : -1;
     }
 
-    // What closing a terminal window does: SIGHUP to the shell's session and
-    // to the job in the foreground, which a job-control shell keeps in a
-    // process group of its own.
+    // SIGHUP both the shell session and foreground job's process group.
     void hangUp(pid_t foreground)
     {
         kill(-pid, SIGHUP);
@@ -425,9 +400,7 @@ struct PtySession {
     void shutdown();
 };
 
-// Shared single-thread kqueue multiplexer across all active macOS PTY sessions.
-// Starts its worker thread on demand (0 -> 1 active sessions) and exits cleanly
-// when no active sessions remain (1 -> 0). Callbacks arrive on the worker thread.
+// Shared kqueue multiplexer thread; starts on 0->1 sessions and exits on 1->0.
 class MacPtyMultiplexer final {
 public:
     bool ensureOpen(int *errorOut)
@@ -456,8 +429,7 @@ public:
                reinterpret_cast<void *>(session->sessionId));
         while (kevent(fd, &procEvent, 1, nullptr, 0, nullptr) < 0) {
             if (errno == EINTR) continue;
-            // ESRCH means the child already exited into a zombie; tryReapNonBlocking()
-            // right after registration will reap it and schedule output drain + exit callback.
+            // ESRCH means child is already a zombie; tryReapNonBlocking() right after handles it.
             if (errno == ESRCH) break;
             const int savedError = errno;
             deleteFilter(uintptr_t(session->master), EVFILT_READ);
@@ -787,8 +759,7 @@ private:
     bool workerRunning = false;
 };
 
-// Immortal heap singleton: detached retireProcess threads at process exit may
-// still call stop() after static destructors begin running.
+// Intentionally leaked: detached retireProcess threads may call stop() during exit.
 static MacPtyMultiplexer *multiplexer()
 {
     static auto *instance = new MacPtyMultiplexer;
@@ -887,8 +858,7 @@ void PtySession::shutdown()
             }
         }
     }
-    // A foreground job that ignores the hangup outlives the shell; it is
-    // still this session's, as a job object's processes are on Windows.
+    // Kill foreground job that ignored SIGHUP (matches Windows job object teardown).
     if (foreground > 0 && foreground != pid) kill(-foreground, SIGKILL);
     mux->unregisterPid(this);
     if (pid > 0) reapBlocking();
@@ -939,7 +909,7 @@ bool MacPtyProcess::start(const StartOptions &options, OutputCallback outputCall
         workingDirectory = requestedDirectory;
     }
 
-    // Everything the child needs is built before fork.
+    // Allocate everything before fork().
     const QByteArray programPath = QFile::encodeName(program);
     const QByteArray directory = QFile::encodeName(workingDirectory);
     std::vector<QByteArray> argumentBytes;
@@ -977,7 +947,7 @@ bool MacPtyProcess::start(const StartOptions &options, OutputCallback outputCall
     impl->pid = pid;
     setDescriptorFlags(master, true);
 
-    // Closed by a successful exec; otherwise carries its errno.
+    // Close-on-exec pipe: EOF means exec succeeded, else carries child errno.
     int childError = 0;
     ssize_t received = 0;
     do {
@@ -1031,7 +1001,6 @@ bool MacPtyProcess::cancelPendingWritesAndInterrupt()
     if (impl->stopping || impl->writesClosed) return false;
     QByteArray control;
     if (impl->bracketedPasteInFlight) control.append("\x1b[201~", 6);
-    // The line discipline turns it into SIGINT for the foreground job.
     control.append(char(0x03));
     impl->bracketedPasteInFlight = false;
     impl->pendingWrites.erase(
@@ -1053,7 +1022,6 @@ void MacPtyProcess::requestResize(int columns, int rows)
     size.ws_col = static_cast<unsigned short>(std::clamp(columns, 1, int(USHRT_MAX)));
     size.ws_row = static_cast<unsigned short>(std::clamp(rows, 1, int(USHRT_MAX)));
     const std::lock_guard<std::mutex> lock(impl->masterMutex);
-    // Also signals SIGWINCH to the foreground job.
     if (impl->master >= 0 && ioctl(impl->master, TIOCSWINSZ, &size) != 0) {
         qWarning("TIOCSWINSZ(%d x %d) failed: %s", columns, rows, std::strerror(errno));
     }

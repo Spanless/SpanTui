@@ -35,16 +35,12 @@ enum class TerminalKey {
 
 enum class TerminalKeyEvent : quint8 { Press, Repeat, Release };
 
-// Logical identity accompanying text from QKeyEvent. Kitty flag 4 uses these
-// optional alternate values so shortcuts keep working across Shift and
-// non-Latin keyboard layouts. IME-only commits legitimately leave them zero.
 struct TerminalTextKey {
     int codepoint = 0;
     int shiftedCodepoint = 0;
     int baseLayoutCodepoint = 0;
 };
 
-// KEY_EVENT_RECORD dwControlKeyState bits, as win32-input-mode carries them.
 namespace TerminalControlKeyState {
 constexpr quint32 RightAlt = 0x0001;
 constexpr quint32 LeftAlt = 0x0002;
@@ -57,31 +53,20 @@ constexpr quint32 CapsLock = 0x0080;
 constexpr quint32 EnhancedKey = 0x0100;
 }
 
-// The keyboard's own description of a key event: what a Windows console
-// program would read from ReadConsoleInput. virtualKey 0 means the event did
-// not come from a physical key (synthetic events, IME placeholders).
 struct TerminalNativeKey {
     quint16 virtualKey = 0;
     quint16 scanCode = 0;
     quint32 controlKeyState = 0;
-    // What the layout produced, unshaped: Ctrl+A is U+0001, Enter is CR.
     QString text;
 };
 
-// One key event. A named key (`key`) or a character key (`text` plus the
-// `textKey` identity) is what VT keyboard protocols encode; `native` is what
-// conhost needs to hand a console program the key it actually pressed.
 struct TerminalKeyStroke {
     TerminalKeyEvent event = TerminalKeyEvent::Press;
-    // Protocol modifiers (Shift, Ctrl, Alt, Meta); AltGr is already folded
-    // into the produced text.
     Qt::KeyboardModifiers modifiers = Qt::NoModifier;
     std::optional<TerminalKey> key;
     int functionNumber = 0;
     QString text;
     TerminalTextKey textKey;
-    // Numeric keypad digits, operators and Enter: Kitty's report-all-keys
-    // gives them their own KP_* codes instead of the main keys'.
     bool keypad = false;
     TerminalNativeKey native;
 
@@ -109,15 +94,12 @@ struct TerminalKeyStroke {
     }
 };
 
-// As drawn. The user's setting is the engine's default shape, which the
-// child may override with DECSCUSR and restore with DECSCUSR 0.
 enum class CursorShape {
     Block,
     Underline,
     Bar
 };
 
-// SGR 4:n.
 enum class UnderlineStyle : quint8 {
     None,
     Single,
@@ -217,11 +199,8 @@ struct CellStyle {
 };
 
 struct Cell {
-    // 0 == empty narrow non-continuation cell (all 20 bytes zero-initialized!):
-    // bits 0..20: payload (char32_t scalar value when !kGraphemeBit, else 0-based Line::graphemes index)
-    // bit 21:     kGraphemeBit (1 = multi-codepoint cluster in Line::graphemes)
-    // bits 22..23: widthCode (0 => width 1, 1 => width 2, 2 => width 0)
-    // bit 24:     continuation
+    // 0 = empty narrow cell; bits 0..20 = scalar or Line::graphemes index (bit 21);
+    // bits 22..23 = widthCode (0->1, 1->2, 2->0); bit 24 = continuation.
     quint32 textToken = 0;
     CellStyle style;
 
@@ -281,9 +260,6 @@ Q_DECLARE_TYPEINFO(span::terminal::Cell, Q_PRIMITIVE_TYPE);
 
 namespace span::terminal {
 
-// A row's identity across frames (libghostty's render-state row id): it
-// follows the row as output scrolls it into history and while the viewport
-// moves, and is never reused. Null means no row.
 struct TerminalRowId {
     quint64 high = 0;
     quint64 low = 0;
@@ -300,17 +276,12 @@ inline size_t qHash(const TerminalRowId &id, size_t seed = 0) noexcept
 
 struct Line {
     TerminalRowId id;
-    // Changes whenever the row's cells do; with `id` it names the content,
-    // so a prepared row can be reused wherever the row moved to.
     quint64 revision = 0;
     QVector<Cell> cells;
     QVector<QString> graphemes;
     QVector<QString> hyperlinks;
     bool softWrapped = false;
     bool hasBlink = false;
-    // Cells in use before a soft wrap; -1 means all of them. A wide glyph
-    // that does not fit wraps early and leaves the rest of the row as
-    // structural padding, not text, until something is written there.
     int wrapColumns = -1;
 
     int usedColumns() const
@@ -403,26 +374,20 @@ struct Line {
     }
 };
 
-// Decoded pixels shared by every placement of one image version.
 struct GraphicResource {
     QString id;
     QImage image;
     qint64 byteSize() const { return image.sizeInBytes(); }
 };
 
-// A Kitty graphics placement as the viewport shows it.
 struct GraphicPlacement {
     QString id;
     std::shared_ptr<const GraphicResource> resource;
-    // Top-left cell relative to the viewport's first row; negative while the
-    // image starts above it.
     int row = 0;
     int column = 0;
-    // Size in cells, and the pixel offset of the image inside its first cell.
     int columns = 0;
     int rows = 0;
     QPoint cellOffset;
-    // Drawn size in pixels of the image's own resolution (c/r scale it).
     QSize pixelSize;
     int zIndex = 0;
 };
@@ -433,12 +398,9 @@ struct Cursor {
     bool visible = true;
     bool blink = true;
     CursorShape shape = CursorShape::Block;
-    // OSC 12; invalid means the theme's cursor colour.
     QColor color;
 };
 
-// Where the viewport is in the scrollable rows (history plus the active
-// screen), in rows from the oldest one.
 struct TerminalScrollbar {
     qint64 total = 0;
     qint64 offset = 0;
@@ -447,13 +409,10 @@ struct TerminalScrollbar {
     bool atBottom() const { return offset + rows >= total; }
 };
 
-// Columns [startColumn, endColumn) of the frame line `line` (an index into
-// Frame::lines) drawn highlighted.
 struct TerminalHighlight {
     int line = 0;
     int startColumn = 0;
     int endColumn = 0;
-    // The selected search match.
     bool current = false;
 
     bool operator==(const TerminalHighlight &other) const
@@ -463,23 +422,14 @@ struct TerminalHighlight {
     }
 };
 
-// The viewport and the rows around it. `lines` holds up to a screen of
-// overscan above and below the viewport, so the view can draw a scroll
-// position between two frames without waiting for the core.
 struct Frame {
     int columns = 0;
     int rows = 0;
     QVector<Line> lines;
-    // Index in `lines` of the viewport's first row.
     int viewportRow = 0;
     TerminalScrollbar scrollbar;
-    // In viewport coordinates, captured atomically with the cells. Not
-    // visible while the viewport is scrolled away from it.
     Cursor cursor;
-    // The alternate screen has no history to scroll; the view turns the
-    // wheel into cursor keys there instead (alternate scroll mode).
     bool alternateScreen = false;
-    // The shell marks its prompts (OSC 133), so prompt jumps have targets.
     bool promptMarks = false;
     bool hasSelection = false;
     QVector<TerminalHighlight> selection;
@@ -487,9 +437,6 @@ struct Frame {
     QVector<GraphicPlacement> graphics;
 };
 
-// Find over history and screen (libghostty search: literal text, ASCII
-// letters case-insensitive). `selected` is 0-based, -1 when no match is
-// selected; `complete` is false while matches are still being counted.
 struct TerminalSearchStatus {
     QString needle;
     int total = 0;
@@ -497,12 +444,8 @@ struct TerminalSearchStatus {
     bool complete = true;
 };
 
-// ConEmu / Windows Terminal progress (OSC 9;4), as shown on the taskbar.
 enum class TerminalProgressState : quint8 { None, Normal, Error, Indeterminate, Paused };
 
-// Out-of-band requests a child makes of its host: BEL, desktop notifications
-// (OSC 9, OSC 777) and progress (OSC 9;4). They carry no screen state and
-// never enter a frame.
 struct TerminalHostEvent {
     enum class Kind : quint8 { Bell, Notification, Progress };
     Kind kind = Kind::Bell;
@@ -512,9 +455,6 @@ struct TerminalHostEvent {
     int progressValue = 0;
 };
 
-// A renderable terminal state published by the worker thread. The Frame is
-// immutable after publication; rows are reused by (id, revision), and
-// sequence/fullRefresh make skipped coalesced frames safe to consume.
 struct TerminalFrameSnapshot {
     Frame frame;
     TerminalSearchStatus search;
@@ -522,28 +462,18 @@ struct TerminalFrameSnapshot {
     quint64 graphicsRevision = 0;
     quint64 transportEpoch = 0;
     quint64 viewportEpoch = 0;
-    // The last view scroll request (TerminalSession::scrollViewport) the
-    // viewport reflects.
     quint64 scrollRequest = 0;
-    // Changes when the core moved the viewport on its own account (a search
-    // or prompt jump, selection autoscroll, a resize); the view then takes
-    // the frame's position instead of its own.
     quint64 viewportJump = 0;
     int mouseMode = 0;
     bool synchronizedUpdateActive = false;
     bool fullRefresh = true;
 };
 
-// A cell of the drawn grid, row 0 at its top.
 struct TerminalViewportCell {
     int row = 0;
     int column = 0;
 };
 
-// One pointer event of a selection gesture. `row` is relative to the frame's
-// viewport (negative above it, in overscan) of the frame whose scrollbar
-// offset is `offset`; `x`/`y` are surface pixels. Clicks closer together
-// than `repeatIntervalMs` extend to words, then lines.
 struct TerminalSelectionEvent {
     enum class Kind : quint8 { Press, Drag, Release };
     Kind kind = Kind::Press;

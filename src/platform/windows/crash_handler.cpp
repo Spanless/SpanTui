@@ -35,13 +35,12 @@ constexpr int kStackFrames = 48;
 std::atomic_bool g_installed{false};
 std::atomic_bool g_reported{false};
 
-// Pre-allocated paths for the exception path (avoid QString / heap there).
+// Pre-allocated for SEH path (no heap allocation).
 char g_latestPathUtf8[kPathMax] = {};
 wchar_t g_latestPathW[kPathMax] = {};
 wchar_t g_historyPathW[kPathMax] = {};
 
-// Recent Qt log lines — written from the message handler under a mutex; the
-// crash path copies them best-effort without locking if a lock is held.
+// Written under mutex; read lock-free best-effort on crash.
 char g_ring[kRingSlots][kRingLineMax];
 std::atomic<unsigned> g_ringWrite{0};
 std::mutex g_ringMutex;
@@ -169,7 +168,6 @@ void writeStack(HANDLE h)
 void writeRing(HANDLE h)
 {
     writeCString(h, "Recent log lines:\n");
-    // Snapshot indices without waiting forever if the mutex is poisoned mid-crash.
     unsigned writeIdx = g_ringWrite.load(std::memory_order_relaxed);
     const unsigned start = writeIdx > kRingSlots ? writeIdx - kRingSlots : 0;
     for (unsigned i = start; i < writeIdx; ++i) {
@@ -234,7 +232,6 @@ void writeReportToHandles(const char *reason, EXCEPTION_POINTERS *info)
     if (history != INVALID_HANDLE_VALUE)
         CloseHandle(history);
 
-    // Also mirror a short line to the launch log path via stderr if present.
     fprintf(stderr, "SpanTui crash recorded: %s\n", g_latestPathUtf8);
     fflush(stderr);
 }
@@ -250,7 +247,7 @@ void writeReportWin(const char *reason, EXCEPTION_POINTERS *info)
 LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS *info)
 {
     writeReportWin("Unhandled SEH exception", info);
-    // Let the default handler run as well (WER / debugger).
+    // Chain to default handler (WER / debugger).
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -286,7 +283,6 @@ void signalHandler(int sig)
     char reason[64];
     std::snprintf(reason, sizeof(reason), "POSIX signal %d", sig);
     writeReportWin(reason, nullptr);
-    // Restore default and re-raise so the process still terminates normally.
     std::signal(sig, SIG_DFL);
     std::raise(sig);
 }
@@ -327,7 +323,6 @@ void install(const QString &logDirectory)
     const QString history = dir + QStringLiteral("/crash.log");
     storePath(latest, history);
 
-    // Startup breadcrumb so we know the handler armed and where reports go.
     {
         QFile breadcrumb(history);
         if (breadcrumb.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {

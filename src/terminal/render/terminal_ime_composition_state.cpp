@@ -135,9 +135,7 @@ bool TerminalImeCompositionState::reanchor(
     } else if (m_anchor.isValid()
                && m_anchorTransportEpoch == transportEpoch
                && cursorInside(m_anchor.cursor, columns, rows)) {
-        // A terminal child cannot edit or relocate text that is still owned by
-        // the platform IME. Keep one insertion anchor for the complete
-        // composition instead of following repaint cursors from later frames.
+        // Keep one IME anchor for the whole composition instead of chasing TUI repaints.
     } else if (candidate.isValid() && cursorInside(candidate.cursor, columns, rows)) {
         m_anchor = candidate;
         m_anchorFrameSequence = frameSequence;
@@ -163,9 +161,7 @@ Qt::InputMethodQueries TerminalImeCompositionState::frameQueryChanges(
             | Qt::ImAbsolutePosition;
     }
     if (compositionActive) {
-        // Background TUI animation does not change an active composition.
-        // Notifying ImQueryInput for every terminal frame makes Windows IMEs
-        // repeatedly query and reposition their candidate UI.
+        // Avoid spamming ImQueryInput on background TUI frames or Windows IME flickers candidate UI.
         return anchorChanged
             ? Qt::InputMethodQueries(Qt::ImCursorRectangle
                                      | Qt::ImAnchorRectangle)

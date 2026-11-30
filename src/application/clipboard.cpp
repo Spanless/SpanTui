@@ -15,4 +15,4 @@ void Clipboard::copyText(const QString &text) const
     }
 }
 
-} // namespace span::application
+}

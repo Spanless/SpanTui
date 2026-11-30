@@ -12,7 +12,6 @@ namespace span::application {
 class WindowTransitionCoordinator final : public QObject {
     Q_OBJECT
     Q_PROPERTY(Phase phase READ phase NOTIFY phaseChanged FINAL)
-    // Effects stay frozen while a transition is active.
     Q_PROPERTY(bool active READ active NOTIFY phaseChanged FINAL)
 
 public:
@@ -62,8 +61,6 @@ private:
 
     QPointer<QQuickWindow> m_window;
     QTimer m_settleTimer;
-    // Fires when an interactive resize or minimize transaction stops
-    // receiving events, so effects can never stay frozen forever.
     QTimer m_stallWatchdog;
     QSize m_pendingSize;
     QSize m_committedSize;
@@ -75,4 +72,4 @@ private:
     Phase m_phase = Stable;
 };
 
-} // namespace span::application
+}

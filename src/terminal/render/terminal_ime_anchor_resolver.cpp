@@ -84,8 +84,7 @@ TerminalCursorResolution TerminalCursorResolver::resolve(const Frame &frame, qui
         return result;
     }
 
-    // A hidden protocol cursor is a parser pen, not evidence of a visible IME
-    // insertion point. Ambiguous or absent software carets must not be guessed.
+    // Never guess a visible IME anchor from a hidden protocol cursor.
     return result;
 }
 

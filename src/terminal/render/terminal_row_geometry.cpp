@@ -14,8 +14,6 @@ namespace span::terminal {
 
 namespace {
 
-// Indices are 16 bit per row; a row that would need more drops what does not
-// fit. The scene graph widens them to 32 bit when merging rows into one mesh.
 constexpr qsizetype kMaxVertices = std::numeric_limits<quint16>::max();
 
 struct Ink {
@@ -37,8 +35,6 @@ QColor resolveColor(PackedColor color, const QColor &defaultColor, const QVector
     return color.toQColor();
 }
 
-// SGR 2 halves the ink's distance to the cell background, as xterm and
-// Windows Terminal do, so faint text stays faint on any theme.
 QColor faintColor(const QColor &ink, const QColor &background)
 {
     if (!background.isValid() || background.alpha() == 0) {
@@ -186,14 +182,10 @@ void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRender
     const qreal ratio = fonts.devicePixelRatio();
 
     Writer writer(geometry, *geometry.atlas);
-    // Bucket indices per paint layer so a single cell scan emits triangles in
-    // exact paint order: backgrounds -> chrome -> text -> decorations.
     QVarLengthArray<quint16, 128> chromeIndices;
     QVarLengthArray<quint16, 512> textIndices;
     QVarLengthArray<quint16, 128> decorationIndices;
 
-    // fontForStyle() builds a new QFont each call; cells of one style share
-    // one, which also lets the glyph cache match fonts by their shared data.
     QFont styleFonts[8];
     bool styleFontReady[8] = {};
     const auto fontFor = [&](const CellStyle &cellStyle) -> const QFont & {
@@ -246,8 +238,6 @@ void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRender
             }
         }
 
-        // Concealed cells keep their background only: no glyph, no
-        // decoration, and nothing for contrast repair to re-ink.
         if (cell.isEmptyText() || cell.style.conceal()) {
             continue;
         }
@@ -255,11 +245,7 @@ void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRender
         const QString cellText = line.cellText(column);
         const bool customChrome = TerminalBoxDrawing::supports(cellText) || TerminalBlockElements::supports(cellText)
             || TerminalBraille::supports(cellText);
-        // Contrast is against the resolved cell pair, not the theme slot.
-        // Light-theme ANSI/default ink on a dark Codex composer, or dark-theme
-        // gray on the light plane, both fail the same way. Chrome glyphs stay
-        // put so dim tracks are not turned into a solid bar.
-        // Faint applies after contrast repair, which would otherwise undo it.
+        // Skip contrast lift on box/block/braille chrome; apply faint after contrast repair.
         QColor paintColor = customChrome ? cellForeground : ensureMinimumContrast(cellForeground, cellBackground);
         if (cell.style.faint()) {
             paintColor = faintColor(paintColor, cellBackground);
@@ -288,7 +274,6 @@ void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRender
         const TerminalGlyphCell glyphCell{TerminalFontSet::drawableText(cellText), fontFor(cell.style), cellRect, span};
         const TerminalGlyph &glyph = glyphs.glyph(glyphCell);
         if (glyph.texels.isNull()) continue;
-        // Colour glyphs keep their pixels and take only the ink's opacity.
         const Ink ink = glyph.color ? Ink{uchar(paintColor.alpha()), uchar(paintColor.alpha()),
                                           uchar(paintColor.alpha()), uchar(paintColor.alpha())}
                                     : premultiplied(paintColor);
@@ -312,8 +297,7 @@ TerminalRowGeometry TerminalRowGeometryBuilder::build(const Line &line, const Te
 {
     TerminalRowGeometry geometry;
     write(geometry, line, style, glyphs, glyphCount);
-    // A full atlas was replaced while this row was written; written again,
-    // all of its glyphs come from the new one, which kept the ones just used.
+    // Atlas rolled over mid-row: rebuild once so all glyphs reference the new atlas.
     if (geometry.atlas != glyphs.atlas()) {
         write(geometry, line, style, glyphs, glyphCount);
     }

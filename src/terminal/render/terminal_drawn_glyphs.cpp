@@ -10,8 +10,6 @@
 
 namespace span::terminal {
 
-// ---- Shared geometry -------------------------------------------------------
-
 qreal TerminalGlyphGeometry::devicePixelRatio(qreal ratio)
 {
     return std::max<qreal>(1.0, ratio);
@@ -37,8 +35,6 @@ qreal TerminalGlyphGeometry::brailleDot(qreal devicePixelRatio)
 {
     return 2.0 / TerminalGlyphGeometry::devicePixelRatio(devicePixelRatio);
 }
-
-// ---- Stroke mesh -----------------------------------------------------------
 
 namespace {
 
@@ -107,12 +103,9 @@ TerminalCoverageMesh TerminalStrokeMeshBuilder::build(const QVector<QPointF> &ce
     return result;
 }
 
-// ---- Box drawing -----------------------------------------------------------
-
 namespace {
 
 constexpr qreal kDuplicateTolerance = 0.000001;
-// Rounded corners get enough segments to keep the chord error below this.
 constexpr qreal kMaximumChordErrorInPhysicalPixels = 0.1;
 constexpr int kMinimumQuarterCircleSegments = 4;
 
@@ -373,12 +366,8 @@ TerminalBoxDrawingGeometry TerminalBoxDrawing::geometry(const QString &text, con
     return result;
 }
 
-// ---- Block elements and sextants -------------------------------------------
-
 namespace {
 
-// Shades light a share of a 4×8 sub-cell grid; the strides spread the lit
-// sub-cells evenly.
 constexpr int kShadeColumns = 4;
 constexpr int kShadeRows = 8;
 constexpr int kShadeCells = kShadeColumns * kShadeRows;
@@ -412,7 +401,6 @@ QVector<QRectF> shadePattern(const QRectF &cell, int density, qreal ratio)
     return result;
 }
 
-// The single code point a cell holds, or 0 for clusters and empty cells.
 char32_t singleCodePoint(const QString &text)
 {
     if (text.size() == 1 && !text.at(0).isSurrogate()) {
@@ -429,9 +417,7 @@ bool isBlockElement(char32_t codepoint)
     return codepoint >= 0x2580 && codepoint <= 0x259f;
 }
 
-// Sextants U+1FB00..U+1FB3B enumerate the 2x3 masks 1..62 in order (bit 0 is
-// the top-left sixth, bit 5 the bottom-right), skipping 21 and 42: the left
-// and right halves already exist as U+258C and U+2590.
+// Sextants U+1FB00..U+1FB3B skip masks 21 and 42 (already U+258C / U+2590).
 bool isSextant(char32_t codepoint)
 {
     return codepoint >= 0x1fb00 && codepoint <= 0x1fb3b;
@@ -453,7 +439,7 @@ QVector<QRectF> sextantRectangles(char32_t codepoint, const QRectF &cell, qreal 
         if (!left && !right) {
             continue;
         }
-        // A full row is one rectangle so no seam shows at the middle column.
+        // Merge full row into one rect to avoid a middle-column seam.
         result.push_back(
             alignedRect(cell, left ? 0.0 : 0.5, qreal(row) / 3.0, right ? 1.0 : 0.5, qreal(row + 1) / 3.0, ratio));
     }
@@ -523,14 +509,11 @@ QVector<QRectF> TerminalBlockElements::rectangles(const QString &text, const QRe
     }
 }
 
-// ---- Braille ---------------------------------------------------------------
-
 namespace {
 
 constexpr char16_t kBrailleFirst = 0x2800;
 constexpr char16_t kBrailleLast = 0x28ff;
 constexpr int kBrailleDotCount = 8;
-// Unicode dot order: 1,2,3,7 on the left; 4,5,6,8 on the right.
 constexpr std::array<int, kBrailleDotCount> kDotColumns = {0, 0, 0, 1, 1, 1, 0, 1};
 constexpr std::array<int, kBrailleDotCount> kDotRows = {0, 1, 2, 0, 1, 2, 3, 3};
 constexpr int kCircleSegments = 16;
@@ -567,11 +550,7 @@ TerminalBrailleGeometry TerminalBraille::geometry(const QString &text, const QRe
         return result;
     }
 
-    // A Braille cell is exactly two columns by four rows of one terminal-wide
-    // lattice. Preserve fractional physical-pixel phases when a snapped cell
-    // size is not divisible by two or four: rounding each glyph's origin or
-    // moving the remainder into its margins creates a larger gap at cell
-    // boundaries and bends diagonals that cross terminal rows.
+    // Preserve fractional physical-pixel phase across Braille cells so diagonals don't bend at cell boundaries.
     const qreal horizontalPitchPixels = physicalWidth / 2.0;
     const qreal verticalPitchPixels = physicalHeight / 4.0;
     const qreal firstCenterX = physicalLeft + horizontalPitchPixels / 2.0;

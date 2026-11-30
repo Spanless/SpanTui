@@ -11,9 +11,6 @@ namespace span::platform::dialogs {
 
 namespace {
 
-// A Core Foundation alert: no window, event loop or Qt GUI needed, so it also
-// works when the QML window never appeared. True when the default (first)
-// button was chosen.
 bool alert(const QString &title, const QString &text, const QString &defaultButton, const QString &otherButton)
 {
     CFStringRef cfTitle = title.toCFString();

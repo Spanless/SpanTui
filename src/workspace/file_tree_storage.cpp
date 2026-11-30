@@ -32,9 +32,7 @@ struct MoveResult {
 void scanCopyTree(const QString &source, const QString &target, CopyPlan *plan) {
     const QFileInfo info(source);
     if (info.isSymLink()) {
-        // Recreating links portably is not possible (QFile::link writes a
-        // shortcut, not a reparse point), so refuse the whole move instead of
-        // silently dropping the entry and deleting the source afterwards.
+        // Refuse cross-volume link moves: QFile::link writes a shortcut, not a reparse point.
         plan->valid = false;
         plan->failure = QStringLiteral("Cannot move across volumes: %1 is a symbolic link or reparse point.")
                             .arg(QDir::toNativeSeparators(source));
@@ -52,8 +50,7 @@ void scanCopyTree(const QString &source, const QString &target, CopyPlan *plan) 
         return;
     }
     plan->directories.push_back({source, target});
-    // Include hidden/system entries: a move must never drop desktop.ini and
-    // similar files just because Explorer hides them.
+    // Include hidden/system entries so moves never drop .git or desktop.ini.
     const QFileInfoList entries = QDir(source).entryInfoList(
         QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
     for (const QFileInfo &entry : entries) {
@@ -97,9 +94,8 @@ bool executeCopyPlan(const CopyPlan &plan, QPromise<MoveResult> *promise) {
     return true;
 }
 
-// removeRecursively() keeps going past an entry it cannot delete, so a failed
-// source removal leaves the source partially gone. Put every missing entry
-// back from the completed copy before the copy itself may be discarded.
+// removeRecursively() skips locked entries, leaving partial source state;
+// restore missing entries from the completed copy before discarding it.
 bool restoreSourceFromCopy(const CopyPlan &plan) {
     bool restored = true;
     for (const auto &directory : plan.directories) {
@@ -121,7 +117,7 @@ bool sameVolume(const QString &first, const QString &second) {
         && QString::compare(a.rootPath(), b.rootPath(), Qt::CaseInsensitive) == 0;
 }
 
-} // namespace
+}
 
 bool FileTreeModel::validateName(const QString &name) const {
     if (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' '))) {
@@ -138,7 +134,6 @@ bool FileTreeModel::validateName(const QString &name) const {
         const_cast<FileTreeModel *>(this)->setError(tr("Invalid file name."));
         return false;
     }
-    // Win32 reserved device names (with or without extension).
     const QString base = QFileInfo(trimmed).completeBaseName().isEmpty()
                              ? trimmed
                              : QFileInfo(trimmed).completeBaseName();
@@ -170,24 +165,17 @@ void FileTreeModel::movePathAsync(const QString &from, const QString &to,
         return;
     }
     if (QFileInfo::exists(to)) {
-        // Never let the copy fallback overwrite a target that appeared after
-        // the caller's pre-check.
         setError(tr("Destination already exists: %1").arg(to));
         if (completion) completion(false);
         return;
     }
-    // On one volume a failed rename means something holds the item (an open
-    // file, a process's current directory); copying and deleting would only
-    // strip the source down to its locked entries.
+    // Same-volume rename failure means a locked item; never fall back to copy+delete.
     if (!m_copyMovesForTesting && sameVolume(from, targetParent)) {
         if (completion) completion(false);
         setError(tr("Could not move %1: it or an item inside it is in use.")
                      .arg(QDir::toNativeSeparators(from)));
         return;
     }
-    // Cross-volume rename falls back to an asynchronous recursive copy. The
-    // source is removed only after the destination completed, preserving the
-    // previous rollback/undo semantics.
     m_progressTitle = tr("Moving files");
     beginAsyncLoad();
     emit progressChanged(-1, tr("Scanning files"));
@@ -229,8 +217,6 @@ void FileTreeModel::movePathAsync(const QString &from, const QString &to,
                 result.ok = info.isDir() ? QDir(source).removeRecursively()
                                          : QFile::remove(source);
                 if (!result.ok) {
-                    // The copy is now the only complete image; drop it only
-                    // once the source is whole again.
                     discardTarget = restoreSourceFromCopy(plan);
                     result.error = discardTarget
                         ? FileTreeModel::tr("Could not move %1: an item inside it is in use. "
@@ -260,7 +246,6 @@ QString FileTreeModel::defaultTrashRoot() {
 
 bool FileTreeModel::purgeTrash(const QString &trashRoot) {
     const QString clean = QDir::cleanPath(trashRoot);
-    // Refuse to wipe anything that is not unmistakably a leaf directory.
     if (clean.isEmpty() || QDir(clean).isRoot()) {
         return false;
     }

@@ -23,7 +23,6 @@ QString normalizedRenderMode(const QString &value)
     return value == kRenderSoftware ? QString(kRenderSoftware) : QString(kRenderAuto);
 }
 
-// String entries of a stored JSON object; `keepEmpty` keeps "" values.
 QVariantMap storedStringMap(const QString &json, bool keepEmpty)
 {
     QVariantMap map;
@@ -51,7 +50,7 @@ QString compactJson(const QVariantMap &map)
     return QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(map)).toJson(QJsonDocument::Compact));
 }
 
-} // namespace
+}
 
 WorkspaceSettings::WorkspaceSettings(SettingsStore *store, QObject *parent) : QObject(parent), m_store(store) {}
 
@@ -65,9 +64,7 @@ void WorkspaceSettings::load()
     m_performanceMonitorIntervalSeconds = std::clamp(
         m_store->value(kSettingMonitorIntervalSeconds, QString::number(kMonitorIntervalDefaultSeconds)).toInt(),
         kMonitorIntervalMinSeconds, kMonitorIntervalMaxSeconds);
-    // Unknown ids and unparsable sequences are kept and written back verbatim
-    // (a newer build's entries survive an older one); the registry ignores
-    // what it cannot use.
+    // Preserve unknown/unparsable entries verbatim for forward compatibility.
     m_shortcutOverrides = storedStringMap(m_store->value(kSettingShortcutBindings, QStringLiteral("{}")), true);
     m_toolPathOverrides = storedStringMap(m_store->value(kSettingToolPaths, QStringLiteral("{}")), false);
     m_worktreeRoot = normalizedFolder(m_store->value(kSettingGitWorktreeRoot));
@@ -105,8 +102,7 @@ void WorkspaceSettings::setRenderMode(const QString &value)
     }
     m_renderMode = normalized;
     store(kSettingRenderMode, m_renderMode);
-    // Written at once: a launch that dies while its graphics start must
-    // still leave the choice for the next one.
+    // Flush immediately so a graphics-startup crash still leaves software mode saved.
     if (m_store) {
         m_store->flush();
     }
@@ -155,4 +151,4 @@ void WorkspaceSettings::setWorktreeRoot(const QString &value)
     emit worktreeRootChanged();
 }
 
-} // namespace span::application
+}

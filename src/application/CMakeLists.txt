@@ -1,5 +1,3 @@
-# Application state, cross-domain wiring and diagnostics. runtime/ is not part
-# of this library: it is the executable's composition root.
 add_library(SpanApplication STATIC
     application_constants.h
     appearance_settings.cpp
@@ -85,8 +83,4 @@ target_link_libraries(SpanApplication
         Qt6::Sql
         Qt6::Svg
 )
-# The SpanTui QML module declares this library's QObject types as foreign
-# types (src/application/runtime/qml_types.h); its type registrar reads the
-# metatypes extracted here. The other libraries with QML-facing types do the
-# same.
 qt_extract_metatypes(SpanApplication)

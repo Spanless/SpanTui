@@ -45,7 +45,6 @@ void TerminalViewportTrace::record(const QString &session, const QString &stage,
     if (!directory.mkpath(QStringLiteral("."))) return;
     const QString path = directory.filePath(QStringLiteral("viewport.jsonl"));
     QFile file(path);
-    // Bound both the active trace and its single predecessor during long runs.
     if (file.size() >= 2 * 1024 * 1024) {
         const QString previous = directory.filePath(QStringLiteral("viewport.1.jsonl"));
         if (QFile::exists(previous) && !QFile::remove(previous)) return;

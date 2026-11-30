@@ -15,7 +15,6 @@ constexpr int kToolCount = 4;
 struct ToolSlot {
     bool published = false;
     QString path;
-    // A found default is kept; a missing one is looked up again next time.
     QString defaultPath;
 };
 
@@ -26,7 +25,7 @@ ToolSlot &slot(ExternalTool tool)
     return g_tools[int(tool)];
 }
 
-} // namespace
+}
 
 QString toolId(ExternalTool tool)
 {
@@ -55,11 +54,11 @@ QStringList executableSearchPath()
             && entry.endsWith(QLatin1Char('"'))) {
             entry = entry.mid(1, entry.size() - 2);
         }
+        // Drop relative PATH entries so bare names never resolve against CWD.
         if (entry.isEmpty() || !QDir::isAbsolutePath(entry)) {
             continue;
         }
         const QString clean = QDir::cleanPath(entry);
-        // Both platforms' default file systems ignore case.
         const QString key = clean.toCaseFolded();
         if (!seen.contains(key)) {
             seen.insert(key);
@@ -71,7 +70,7 @@ QStringList executableSearchPath()
 
 QString findExecutableIn(const QString &fileName, const QStringList &directories)
 {
-    // QStandardPaths falls back to the process PATH for an empty list.
+    // QStandardPaths falls back to process PATH when given an empty list.
     if (directories.isEmpty()) {
         return {};
     }
@@ -83,9 +82,7 @@ QString defaultToolExecutable(ExternalTool tool)
 {
     const QString name = executableFileName(toolId(tool));
     const QStringList known = knownToolDirectories(tool);
-    // The system OpenSSH client wins over other ssh copies on PATH (on Windows
-    // Git's MSYS build cannot use the askpass pipe); Git and
-    // Tailscale prefer the user's PATH and fall back to their install folders.
+    // Prefer system OpenSSH over PATH (Git's MSYS ssh cannot use the askpass pipe).
     if (tool == ExternalTool::Ssh || tool == ExternalTool::Sftp) {
         const QString system = findExecutableIn(name, known);
         return system.isEmpty() ? findExecutableIn(name, executableSearchPath()) : system;
@@ -113,4 +110,4 @@ void setToolExecutable(ExternalTool tool, const QString &path)
     entry.path = path;
 }
 
-} // namespace span::core
+}

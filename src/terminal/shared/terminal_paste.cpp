@@ -49,17 +49,13 @@ QString quoteSingle(const QString &text, const QString &escapedQuote)
     return QLatin1Char('\'') + quoted + QLatin1Char('\'');
 }
 
-// Bare in PowerShell and cmd: what neither splits, expands nor treats as an
-// operator (',' builds an array and a leading '@' splats in PowerShell; '%'
-// expands in cmd).
 bool windowsShellSafe(QChar c)
 {
     return (c >= QLatin1Char('a') && c <= QLatin1Char('z')) || (c >= QLatin1Char('A') && c <= QLatin1Char('Z'))
         || (c >= QLatin1Char('0') && c <= QLatin1Char('9')) || QStringView(u"_.:/\\-").contains(c);
 }
 
-// PowerShell also ends a single-quoted string at the typographic single
-// quotes, so each of them is doubled as well.
+// PowerShell also terminates single-quoted strings on typographic quotes.
 QString powerShellQuote(const QString &path)
 {
     QString quoted;
@@ -72,8 +68,7 @@ QString powerShellQuote(const QString &path)
     return quoted + QLatin1Char('\'');
 }
 
-// Windows paths cannot hold '"'. '%' still expands between double quotes,
-// so it leaves them as ^%, which escapes it.
+// cmd still expands '%' inside double quotes; escape as ^%.
 QString cmdQuote(const QString &path)
 {
     QString quoted = path;
@@ -87,7 +82,6 @@ QString posixQuote(const QString &path)
     return quoteSingle(path, QStringLiteral("'\\''"));
 }
 
-// C:\Users\a -> /mnt/c/Users/a; \\wsl$\Ubuntu\home\a -> /home/a.
 QString wslPath(const QString &path)
 {
     QString unix = path;
@@ -122,8 +116,6 @@ void pruneStagingDirectory(const QString &directory, const QDateTime &now)
     }
 }
 
-// paste-20261117-093012-345.png; a suffix keeps two pastes in one
-// millisecond apart.
 QString uniquePath(const QDir &directory, const QDateTime &now, const QString &name)
 {
     const QString stamp = now.toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));

@@ -188,8 +188,7 @@ bool WorkspaceController::closeTerminalTile(const QString &tileId,
         }
         return closed;
     }
-    // removeSession owns the order: tile -> catalog -> TerminalManager.  The
-    // latter stops the ConPTY job before deleting its session object.
+    // Order matters: tile -> catalog -> TerminalManager (stops PTY job before deleting session).
     return removeSession(sessionId);
 }
 
@@ -215,8 +214,6 @@ bool WorkspaceController::removeSession(const QString &sessionId)
 
 bool WorkspaceController::removeProject(const QString &projectPath)
 {
-    // Reached for a folder that is gone too, which canonicalProjectPath()
-    // cannot resolve: the registry answers with the stored path.
     const QString project = m_projects->registeredPath(projectPath);
     if (project.isEmpty()) {
         return false;
@@ -229,8 +226,6 @@ bool WorkspaceController::removeProject(const QString &projectPath)
             return false;
         }
     }
-    // Nothing can run in a folder that is gone: its tiles and sessions go
-    // with the entry instead of blocking it.
     for (const QString &path : affected) {
         if (!m_projects->isAvailable(path)) {
             discardProjectWork(path);
@@ -341,7 +336,6 @@ QString WorkspaceController::worktreeLocation(const QString &root, const QString
 
 QString WorkspaceController::worktreeFolderName(const QString &name) const
 {
-    // A branch like `feature/login` becomes one folder, `feature-login`.
     static const QRegularExpression pathCharacters(QStringLiteral("[\\\\/:*?\"<>|\\s]+"));
     QString folder = name.trimmed();
     folder.replace(pathCharacters, QStringLiteral("-"));
@@ -398,8 +392,6 @@ bool WorkspaceController::createWorktree(const QString &projectPath, const QStri
                 emit self->errorOccurred(tr("Could not create worktree “%1”: %2").arg(name, error));
                 return;
             }
-            // Listed under its main project (the registry reads the link)
-            // and opened in a new terminal.
             self->openProjectFolder(target, true);
         });
     if (!started) {
@@ -421,7 +413,6 @@ bool WorkspaceController::deleteWorktree(const QString &projectPath, bool force)
     }
     m_projects->refreshFolders();
     if (!m_projects->isAvailable(project)) {
-        // Already gone from disk: only the entry is left.
         return removeProject(project);
     }
     if (m_worktreeCommands->busy()) {
@@ -449,7 +440,6 @@ bool WorkspaceController::deleteWorktree(const QString &projectPath, bool force)
 
 QString WorkspaceController::openProjectFolder(const QString &path, bool newTerminal)
 {
-    // The registry reports a folder that cannot be a project.
     if (!m_projects->addProject(path)) {
         return {};
     }
@@ -499,7 +489,7 @@ bool WorkspaceController::removeRemoteHost(const QString &hostId)
     if (!m_remotes || !m_remotes->contains(hostId)) {
         return false;
     }
-    // The host goes first: when it cannot be deleted, its terminals stay.
+    // Remove host first so terminals survive if deletion fails.
     if (!m_remotes->removeHost(hostId)) {
         return false;
     }
@@ -674,4 +664,4 @@ DocumentManager *WorkspaceController::existingDocumentsForTile(const span::works
     return context ? context->existingEditorDocuments(tile.id) : nullptr;
 }
 
-} // namespace span::application
+}

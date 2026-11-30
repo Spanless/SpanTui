@@ -19,7 +19,6 @@ GraphicsModeService::GraphicsModeService(WorkspaceSettings *state, bool safeLaun
         m_softwareReason = QStringLiteral("setting");
     }
     if (interruptedStart && state && !stored) {
-        // Stored at once: if this launch dies too, the next one still knows.
         state->setRenderMode(kRenderSoftware);
     }
     if (state) {
@@ -40,7 +39,6 @@ void GraphicsModeService::setMode(const QString &mode)
 
 bool GraphicsModeService::restartRequired() const
 {
-    // --safe-graphics holds for this launch only; it is not a pending change.
     const bool wanted = mode() == kRenderSoftware || m_softwareReason == QStringLiteral("launchOption");
     return wanted != softwareActive();
 }
@@ -64,4 +62,4 @@ QString GraphicsModeService::fallbackNotice() const
               "Settings → Environment → Rendering.");
 }
 
-} // namespace span::application
+}

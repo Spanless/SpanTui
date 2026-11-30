@@ -30,10 +30,7 @@ QMutex g_problemsMutex;
 QStringList g_problems;
 std::atomic_bool g_dialogsEnabled{false};
 
-// Dialog wording is resolved once on the GUI thread at install time: the
-// fatal path can run on any thread, where installing a translator is not
-// allowed. Before preferences are readable the user's language choice is
-// unknown, so the system UI language decides.
+// Resolve dialog strings on the GUI thread; fatal path may run on any thread.
 class LaunchFailureText {
     Q_DECLARE_TR_FUNCTIONS(LaunchFailureText)
 
@@ -156,8 +153,6 @@ void installLaunchLogging()
     const QString path = span::core::ProductPaths::launchLogPath();
     QDir().mkpath(QFileInfo(path).absolutePath());
     auto *file = new QFile(path);
-    // Without a writable log the handler still runs: stderr and the failure
-    // dialog are then the only places a launch problem can surface.
     if (file->open(QIODevice::WriteOnly | QIODevice::Truncate
                    | QIODevice::Text)) {
         g_launchLog = file;

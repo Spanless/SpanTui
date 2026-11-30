@@ -28,7 +28,7 @@ bool hasPortableMarker(const QString &applicationDir)
                .isFile();
 }
 
-} // namespace
+}
 
 QString ProductPaths::resolveRoot(const QString &overridePath, const QString &applicationDir, const QString &dataParent)
 {
@@ -52,8 +52,6 @@ QString ProductPaths::moveLegacyRoot(const QString &legacyRoot, const QString &r
     if (legacyRoot.isEmpty() || !QFileInfo(legacyRoot).isDir() || QFileInfo::exists(root)) {
         return QString();
     }
-    // A failed move leaves the old folder untouched; this launch then starts
-    // with an empty root, and the warning names both folders.
     if (!QDir().mkpath(QFileInfo(root).absolutePath()) || !QDir().rename(legacyRoot, root)) {
         return QStringLiteral("Could not move the data folder %1 to %2; it was left in place.")
             .arg(QDir::toNativeSeparators(legacyRoot), QDir::toNativeSeparators(root));
@@ -101,7 +99,6 @@ void ProductPaths::installApplicationSettings()
 {
     const QString directory = root();
     QDir().mkpath(directory);
-    // Builds before settings.ini kept default QSettings at <root>\Span\SpanTui.ini.
     const QString legacyDirectory = QDir(directory).filePath(QStringLiteral("Span"));
     const QString legacy = QDir(legacyDirectory).filePath(QStringLiteral("SpanTui.ini"));
     if (QFileInfo(legacy).isFile() && !QFileInfo::exists(settingsPath())) {
@@ -117,4 +114,4 @@ void ProductPaths::installApplicationSettings()
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, directory);
 }
 
-} // namespace span::core
+}

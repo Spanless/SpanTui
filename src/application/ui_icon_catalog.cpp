@@ -63,7 +63,7 @@ bool looksFilled(const QStringView fill, const QStringView stroke) {
     return hasFill && noStroke;
 }
 
-} // namespace
+}
 
 UiIconCatalog::ParsedIcon UiIconCatalog::parseSvg(const QString &filePath) {
     QFile file(filePath);
@@ -106,7 +106,7 @@ UiIconCatalog::ParsedIcon UiIconCatalog::parseSvg(const QString &filePath) {
         if (!id.isEmpty()) {
             ids.insert(id, data);
         }
-        // <defs> holds geometry only motion uses; the static glyph skips it.
+        // Static glyphs skip <defs>, which only holds motion-only paths.
         if (defsDepth > 0) {
             continue;
         }

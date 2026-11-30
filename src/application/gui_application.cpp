@@ -23,4 +23,4 @@ bool GuiApplication::notify(QObject *receiver, QEvent *event)
     }
 }
 
-} // namespace span::application
+}

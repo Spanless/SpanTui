@@ -85,6 +85,7 @@ QStringList sshShellArguments(const SshEndpoint &endpoint)
         + destination(endpoint) + QStringList{QStringLiteral("exec /bin/sh")};
 }
 
+// BatchMode=no must precede -b: OpenSSH is first-wins and -b injects BatchMode=yes.
 QStringList sftpBatchArguments(const SshEndpoint &endpoint)
 {
     QStringList arguments{QStringLiteral("-o"), QStringLiteral("BatchMode=no")};
@@ -172,6 +173,7 @@ QString shellQuote(const QString &value)
     return QLatin1Char('\'') + quoted + QLatin1Char('\'');
 }
 
+// Escape only " and \: sftp protects * ? [ inside quotes, so backslashing corrupts names.
 QString sftpQuote(const QString &value)
 {
     QString quoted(QLatin1Char('"'));

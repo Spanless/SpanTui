@@ -28,13 +28,11 @@ QVariantList toVariantList(const QVector<T> &values)
     return list;
 }
 
-} // namespace
+}
 
 WorkspaceLayout::WorkspaceLayout(QObject *parent)
     : QAbstractListModel(parent)
 {
-    // Every geometry change may have moved a side between docked and
-    // floating; sidesChanged follows it once the geometry is consistent.
     connect(this, &WorkspaceLayout::geometryChanged, this, &WorkspaceLayout::syncSides);
     resetToDefault();
 }
@@ -172,7 +170,6 @@ bool WorkspaceLayout::insertCenterTile(const QString &id, int column, int slot)
     m_columnWidths = widths;
     m_rowRatios = ratios;
     ensureRowRatioCount();
-    // A new column raises the center's minimum, which may float a side.
     fillCenterColumns();
     notifyAllTilesChanged();
     emit geometryChanged();
@@ -188,8 +185,6 @@ QVariantMap WorkspaceLayout::previewCenterInsert(const QString &id, int column, 
     if (!tile_grid::moveTile(tiles, widths, ratios, id, column, slot, centerPixelWidth())) {
         return {};
     }
-    // What insertCenterTile's fill does after the move: the moved tile may
-    // float a side, or dock one back.
     const SidePlan sides = planSides(tiles, int(widths.size()));
     const int center = std::max(0, m_windowInnerWidth - sides.left - sides.right);
     if (!widths.isEmpty()) {
@@ -277,8 +272,6 @@ bool WorkspaceLayout::setSideWidth(int px, int windowInnerWidth, int &stored, bo
             changed = true;
         }
     } else {
-        // Up to what leaves the center its column minimums: a seam drag
-        // never pushes the other side into floating.
         const int maxWidth = std::max(minWidth, sideMaxWidth(otherWidth));
         const int clamped = std::clamp(px, minWidth, maxWidth);
         if (stored != clamped || collapsed) {
@@ -328,8 +321,6 @@ bool WorkspaceLayout::setSideShown(const QString &zone, bool shown)
     if (!floating) {
         setSideCollapsed(zone, !shown);
     }
-    // Docking it may have floated it at once (the window is too narrow):
-    // then the overlay shows what the user asked for.
     if (floating) {
         bool &overlay = left ? m_leftOverlayOpen : m_rightOverlayOpen;
         bool &other = left ? m_rightOverlayOpen : m_leftOverlayOpen;
@@ -424,8 +415,6 @@ void WorkspaceLayout::beginViewportTransaction()
 
 void WorkspaceLayout::commitOrDeferGeometry()
 {
-    // User seam edits are durable. Snapshotting them into the preview baseline
-    // keeps a later window-size preview from rewinding the seam.
     captureCommittedGeometry();
     if (m_viewportTransactionActive) {
         m_viewportCommitPending = true;
@@ -451,10 +440,8 @@ bool WorkspaceLayout::previewViewport(int width, int height)
         return false;
     }
     beginViewportTransaction();
-    // Every preview is derived from the last committed geometry. Otherwise
-    // rounding and minimum-size clamps accumulate across a resize storm, so
-    // the final layout depends on how many intermediate WM_SIZE events were
-    // delivered instead of only on the latest viewport.
+    // Derive every preview from m_committed so rounding/clamp errors do not
+    // accumulate across intermediate WM_SIZE events.
     if (m_committed.columnWidths.size() == m_columnWidths.size()) {
         m_columnWidths = m_committed.columnWidths;
     }
@@ -492,8 +479,6 @@ void WorkspaceLayout::commitViewport()
 
 QString WorkspaceLayout::toJson() const
 {
-    // While a viewport transaction is open, the committed geometry is the
-    // durable one.
     return layoutToJson({m_tiles, m_viewportTransactionActive ? m_committed : currentGeometry(), m_focusedTileId});
 }
 
@@ -721,7 +706,6 @@ QString WorkspaceLayout::insertNewTile(const Tile &tile)
 void WorkspaceLayout::placeInCenter(Tile &tile)
 {
     const int columns = tile_grid::columnCount(m_tiles);
-    // Share the first column that holds a single full-height tile.
     for (int column = 0; column < columns; ++column) {
         const QVector<int> occupants = tile_grid::columnOccupants(m_tiles, column);
         const int occupant = occupants.size() == 1 ? occupants.constFirst() : -1;
@@ -735,7 +719,6 @@ void WorkspaceLayout::placeInCenter(Tile &tile)
             return;
         }
     }
-    // Otherwise open a new full-height column on the right.
     tile.column = columns;
     tile.row = 0;
     tile.rowSpan = 2;
@@ -788,7 +771,6 @@ void WorkspaceLayout::notifyTilesChanged()
 void WorkspaceLayout::notifyAllTilesChanged()
 {
     if (!m_tiles.isEmpty()) {
-        // Empty roles: every role may have changed.
         emit dataChanged(index(0, 0), index(m_tiles.size() - 1, 0));
     }
     notifyTilesChanged();
@@ -815,7 +797,7 @@ bool hasLeftZoneTile(const QVector<Tile> &tiles)
     return std::any_of(tiles.cbegin(), tiles.cend(), [](const Tile &tile) { return !tile.inCenter(); });
 }
 
-} // namespace
+}
 
 int WorkspaceLayout::centerMinWidth() const
 {
@@ -824,7 +806,6 @@ int WorkspaceLayout::centerMinWidth() const
 
 WorkspaceLayout::SidePlan WorkspaceLayout::planSides(const QVector<Tile> &tiles, int columns) const
 {
-    // The narrowest each side docks at; a side that wants none never floats.
     const int left = hasLeftZoneTile(tiles) && !m_leftCollapsed ? std::min(m_leftWidthStored, kMinLeftWidth) : 0;
     const int right = m_rightCollapsed ? 0 : std::min(m_rightWidthStored, kMinRightWidth);
     const int need = columnMinimumsSum(tiles, columns);
@@ -833,9 +814,6 @@ WorkspaceLayout::SidePlan WorkspaceLayout::planSides(const QVector<Tile> &tiles,
     };
     bool leftFloats = m_leftFloating && left > 0;
     bool rightFloats = m_rightFloating && right > 0;
-    // Narrowing floats the right side first, then the left; widening docks
-    // them back in the reverse order, each once the center keeps its
-    // minimums plus the hysteresis with the sides at their minimums.
     if (!rightFloats && right > 0 && centerFor(leftFloats, rightFloats) < need) {
         rightFloats = true;
     }
@@ -857,7 +835,6 @@ WorkspaceLayout::SidePlan WorkspaceLayout::sideWidths(const QVector<Tile> &tiles
     SidePlan plan{leftFloats, rightFloats, 0, 0};
     plan.left = hasLeftZoneTile(tiles) && !m_leftCollapsed && !leftFloats ? m_leftWidthStored : 0;
     plan.right = !m_rightCollapsed && !rightFloats ? m_rightWidthStored : 0;
-    // What the center's minimums leave; the right side gives way first.
     int excess = plan.left + plan.right - (m_windowInnerWidth - columnMinimumsSum(tiles, columns));
     const auto giveWay = [&excess](int &width, int minimum) {
         const int give = std::clamp(excess, 0, std::max(0, width - minimum));
@@ -948,5 +925,5 @@ void WorkspaceLayout::setFocused(const QString &id)
     emit focusedTileIdChanged();
 }
 
-} // namespace workspace
-} // namespace span
+}
+}

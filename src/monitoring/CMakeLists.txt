@@ -12,5 +12,4 @@ if(WIN32)
 else()
     target_sources(SpanMonitoring PRIVATE macos/platform_resource_sampler.cpp)
 endif()
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanMonitoring)

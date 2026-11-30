@@ -24,7 +24,6 @@ QString lastLines(const QByteArray &output)
         line = line.trimmed();
     }
     lines.removeAll(QString());
-    // The batch echo ("sftp> put ...") is noise next to the error itself.
     lines.erase(std::remove_if(lines.begin(), lines.end(), [](const QString &line) {
                     return line.startsWith(QStringLiteral("sftp>"));
                 }),
@@ -125,7 +124,7 @@ void RemoteTransferQueue::startNext()
     });
     m_process = process;
     process->start();
-    // A failed start is reported synchronously and already moved the queue on.
+    // Failed start emits synchronously and may have already advanced the queue.
     if (m_process != process) {
         return;
     }

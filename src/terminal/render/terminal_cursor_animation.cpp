@@ -24,10 +24,7 @@ bool TerminalCursorAnimation::presentationChanged(const Frame &before,
 
 bool TerminalCursorAnimation::shouldReset(const Frame &before,
                                           const Frame &after) {
-    // Position changes are common while a TUI paints a frame. Restarting at
-    // full opacity for every move turns a smooth cycle into rapid flashes.
-    // Keep the phase continuous and reset only when presentation semantics
-    // change.
+    // Don't reset blink phase on cursor moves; only on visibility/blink/shape changes.
     return before.cursor.visible != after.cursor.visible || before.cursor.blink != after.cursor.blink
         || before.cursor.shape != after.cursor.shape;
 }

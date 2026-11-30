@@ -69,8 +69,6 @@ bool sampleProcess(DWORD processId, ProcessUsage *out)
         out->cpuMs = fileTimesToMilliseconds(kernel, user);
     }
     if (gotMem) {
-        // PrivateUsage ≈ Task Manager "Commit size" / private bytes.
-        // WorkingSetSize ≈ Task Manager default "Memory" column.
         out->privateBytes = qint64(counters.PrivateUsage);
         out->workingSetBytes = qint64(counters.WorkingSetSize);
     }
@@ -269,7 +267,7 @@ private:
     void *m_gpuPdhCounter = nullptr;
 };
 
-} // namespace
+}
 
 std::shared_ptr<ResourceSampleProvider> createPlatformResourceSampleProvider()
 {

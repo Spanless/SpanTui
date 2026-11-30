@@ -22,8 +22,7 @@ QProcess *startGit(QObject *parent, const QString &repository, const QStringList
     auto *process = new QProcess(parent);
     process->setProcessEnvironment(GitLaneScheduler::environment());
     process->setProcessChannelMode(QProcess::SeparateChannels);
-    // Always an absolute path (never a bare "git"); empty while Git is
-    // unavailable, which fails the start.
+    // Absolute git path prevents resolving bare "git" against the repository CWD.
     process->start(span::core::toolExecutable(span::core::ExternalTool::Git), commonArguments(repository) + arguments,
                    QIODevice::ReadOnly);
     return process;
@@ -45,7 +44,7 @@ bool usableRepository(const QString &repository)
     return !repository.isEmpty() && QFileInfo(repository).isDir();
 }
 
-} // namespace
+}
 
 GitWorktreeCommands::GitWorktreeCommands(QObject *parent) : QObject(parent) {}
 
@@ -110,7 +109,7 @@ bool GitWorktreeCommands::startWrite(const QString &repository, const QStringLis
     };
     connect(process, &QProcess::finished, this, finish);
     connect(process, &QProcess::errorOccurred, this, [process, finish](QProcess::ProcessError error) {
-        // finished() follows every other error.
+        // FailedToStart skips finished(); every other QProcess error emits it.
         if (error == QProcess::FailedToStart && process->state() == QProcess::NotRunning) {
             finish();
         }

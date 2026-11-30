@@ -19,6 +19,7 @@ enum class MessageKind : quint8 {
     Error,
 };
 
+// Never filter/dedupe non-empty warnings; diagnostics always deliver queued.
 class MessageCenter final : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(int count READ count NOTIFY countChanged FINAL)
@@ -86,8 +87,6 @@ private:
         bool toastVisible = false;
     };
 
-    // Storage writes are queued and flushed in one transaction; entry ids are
-    // model-local and map to autoincrement row ids once a flush inserts them.
     struct PendingWrite {
         enum class Kind : quint8 { Insert, Remove, MarkAllRead, Clear };
         Kind kind = Kind::Insert;
@@ -130,4 +129,4 @@ private:
     QTimer m_flushTimer;
 };
 
-} // namespace span::application
+}

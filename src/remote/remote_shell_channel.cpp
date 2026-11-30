@@ -15,8 +15,6 @@ namespace {
 constexpr char kMarkStart = '\x01';
 constexpr char kMarkEnd = '\x02';
 constexpr qsizetype kMaxStderr = 4096;
-// A listing of a few hundred thousand entries stays well below this; past
-// it the channel is treated as broken rather than buffering without bound.
 constexpr qsizetype kMaxFrame = 256 * 1024 * 1024;
 
 QByteArray randomNonce()
@@ -48,8 +46,6 @@ QVector<RemoteShellFrameParser::Frame> RemoteShellFrameParser::feed(const QByteA
         if (!m_inFrame) {
             const qsizetype begin = m_buffer.indexOf(prefix);
             if (begin < 0) {
-                // Login noise before the first marker: keep only a possible
-                // partial prefix at the tail.
                 m_buffer = m_buffer.right(prefix.size() - 1);
                 return frames;
             }

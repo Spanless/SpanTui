@@ -29,9 +29,6 @@ namespace {
 
 constexpr int kHeartbeatMs = 250;
 constexpr int kWatchdogPollMs = 250;
-// While minimized the heartbeat backs off by the same factor as idle
-// background work (IdleGovernor consumers); the watchdog widens its stall
-// threshold by the longer gap so the slower pulse is not read as a stall.
 constexpr int kMinimizedBackoff = 5;
 constexpr size_t kStallReportCapacity = 12288;
 constexpr size_t kStackSampleCapacity = 4096;
@@ -48,8 +45,7 @@ quint64 currentThreadId()
     return quint64(quintptr(QThread::currentThreadId()));
 }
 
-// The watchdog writes while the GUI thread may hold Qt's locks: standard
-// streams only.
+// Use std streams only: GUI thread may hold Qt locks during a stall.
 void writeAll(const std::filesystem::path &path, std::ios::openmode mode, const char *text, size_t length)
 {
     std::ofstream log(path, std::ios::binary | mode);
@@ -59,7 +55,7 @@ void writeAll(const std::filesystem::path &path, std::ios::openmode mode, const 
     }
 }
 
-} // namespace
+}
 
 struct UiHealthMonitor::Snapshot {
     std::mutex wakeMutex;
@@ -83,7 +79,6 @@ struct UiHealthMonitor::Snapshot {
     std::atomic<int> persistenceQueueDepth{0};
     std::atomic<unsigned> ringWrite{0};
     std::array<std::atomic<quint64>, 32> ring{};
-    // Set before the watchdog starts; read-only afterwards.
     std::filesystem::path logPath;
     int stallThresholdMs = 2000;
     std::shared_ptr<span::platform::GuiThreadStackTarget> guiStackTarget;
@@ -233,7 +228,6 @@ UiHealthMonitor::UiHealthMonitor(span::application::WindowTransitionCoordinator 
       m_window(window),
       m_snapshot(std::make_shared<Snapshot>())
 {
-    // Below one heartbeat every normal gap would read as a stall.
     m_snapshot->stallThresholdMs = std::max(kHeartbeatMs, stallThresholdMs);
     m_snapshot->guiStackTarget = span::platform::captureCurrentThreadStackTarget();
     const QString directory =
@@ -260,10 +254,9 @@ void UiHealthMonitor::applyHeartbeatInterval()
         return;
     }
     if (minimized) {
-        // Widen the threshold before the pulse slows down.
+        // Widen slack before slowing pulse; narrow only after a fresh pulse.
         m_snapshot->heartbeatSlackMs.store(interval - kHeartbeatMs, std::memory_order_release);
     } else if (m_started.load(std::memory_order_acquire)) {
-        // Narrow it only after a fresh pulse.
         pulse();
     }
     m_heartbeatTimer.setInterval(interval);
@@ -292,9 +285,8 @@ void UiHealthMonitor::start()
     pulse();
     m_heartbeatTimer.start();
     const auto snapshot = m_snapshot;
-    // Never joined: it may be inside a stall report. It owns Snapshot via
-    // shared_ptr, so GUI teardown cannot UAF. Detached here, while it is
-    // certainly alive: detaching in the destructor raced its exit after stop.
+    // Detach watchdog at creation, never in destructor (avoids Windows shutdown race);
+    // shared_ptr<Snapshot> keeps teardown UAF-free without joining.
     std::thread([snapshot]() { UiHealthMonitor::watchdogLoop(snapshot); }).detach();
 }
 
@@ -354,4 +346,4 @@ void UiHealthMonitor::pulse()
     snapshot->heartbeatSerial.fetch_add(1, std::memory_order_release);
 }
 
-} // namespace span::application::diagnostics
+}

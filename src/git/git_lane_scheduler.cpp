@@ -12,7 +12,7 @@
 namespace {
 constexpr qsizetype kDefaultOutputLimit = qsizetype(16) * 1024 * 1024;
 constexpr qsizetype kHistoryOutputLimit = qsizetype(128) * 1024 * 1024;
-} // namespace
+}
 
 const QProcessEnvironment &GitLaneScheduler::environment()
 {
@@ -22,6 +22,7 @@ const QProcessEnvironment &GitLaneScheduler::environment()
         environment.insert(QStringLiteral("GIT_EDITOR"), QStringLiteral("true"));
         environment.insert(QStringLiteral("LC_ALL"), QStringLiteral("C.UTF-8"));
         environment.insert(QStringLiteral("LANG"), QStringLiteral("C.UTF-8"));
+        // GIT_OPTIONAL_LOCKS=0 keeps read-only git commands from locking/rewriting index.
         environment.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
         return environment;
     }();
@@ -55,24 +56,18 @@ GitLaneScheduler::OperationTraits GitLaneScheduler::operationTraits(const QStrin
         QLatin1StringView name;
         OperationTraits traits;
     };
-    // Operations not listed (refresh, base-content, commit, ...) take the
-    // OperationTraits defaults.
     static const Row rows[] = {
         {kGitOperationHistory, {Lane::History, nullptr, true}},
         {kGitOperationHistoryParse, {Lane::History, nullptr, false}},
         {kGitOperationBranches, {Lane::History, nullptr, false}},
         {kGitOperationWorktrees, {Lane::History, nullptr, false}},
-        // Discovery and refresh both read the worktree state.
         {kGitOperationDiscover, {Lane::Status, kGitOperationRefresh.data(), false}},
-        // One commit view loads in steps; a newer selection supersedes
-        // whichever step of the older one is running.
         {kGitOperationCommitDetails, {Lane::Diff, "commit-view", true}},
         {kGitOperationCommitFiles, {Lane::Diff, "commit-view", true}},
         {kGitOperationCommitFilesStats, {Lane::Diff, "commit-view", true}},
         {QLatin1StringView("diff-stats"), {Lane::Diff, nullptr, false}},
         {QLatin1StringView("commit-preview"), {Lane::Peek, nullptr, false}},
         {QLatin1StringView("diff-body"), {Lane::DiffBody, nullptr, false}},
-        // One worktree at a time; a new round supersedes the running probe.
         {kGitOperationWorktreeStatus, {Lane::Probe, nullptr, false}},
     };
     for (const Row &row : rows) {
@@ -242,9 +237,7 @@ void GitLaneScheduler::failStart(Lane id)
     const QString message = tr("Git executable could not be started: %1")
                                 .arg(lane.process.errorString());
 
-    // FailedToStart does not emit finished(). Drive the same ownership
-    // transitions here so completions, queued work and discovery polling
-    // cannot remain stranded.
+    // FailedToStart skips finished(); run the same lane transitions here.
     if (lane.superseded) {
         lane.superseded = false;
         lane.completion = {};
@@ -284,8 +277,6 @@ bool GitLaneScheduler::enqueue(Lane lane, const QString &directory,
                                const QStringList &arguments, const QString &operation,
                                Completion completion, bool reportBusy)
 {
-    // Only the same kind is superseded; other kinds keep running and this one
-    // queues: killing them would drop their follow-on loads.
     LaneState &state = laneState(lane);
     const QString key = supersedeKey(operation);
     const bool runningSameKind = laneRunning(lane) && !state.superseded
@@ -297,13 +288,11 @@ bool GitLaneScheduler::enqueue(Lane lane, const QString &directory,
             break;
         }
     }
-    // A silent request never takes over a user-visible one of its kind.
     if (!reportBusy
         && ((runningSameKind && completionOwnsBusy(state.runningOperation))
             || (waiting >= 0 && completionOwnsBusy(state.queue.at(waiting).operation)))) {
         return false;
     }
-    // Close the superseded request's progress before this one opens its own.
     if (runningSameKind)
         settleSupersededBusy(lane);
     if (reportBusy) {
@@ -384,12 +373,10 @@ bool GitLaneScheduler::startProcess(Lane lane, const QString &directory,
     args.append(arguments);
     state.process.setProcessEnvironment(environment());
     state.process.setProcessChannelMode(QProcess::SeparateChannels);
-    // Always an absolute path (never a bare "git", which CreateProcess would
-    // also look up in the opened folder); empty while Git is unavailable.
+    // Always pass absolute git path; bare "git" resolves against opened folder on Windows.
     state.process.start(span::core::toolExecutable(span::core::ExternalTool::Git), args,
                         QIODevice::ReadOnly);
-    // Only once the process runs: a busyChanged listener asking for more Git
-    // work must find the lane occupied and queue.
+    // Mark busy only after start so busyChanged listeners queue instead of preempting.
     if (reportBusy && state.process.state() != QProcess::NotRunning)
         setLaneBusy(lane, true, operation);
     return true;
@@ -415,8 +402,7 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
     if (!lane.cancelRequested && !stale && !lane.outputLimitExceeded) {
         lane.stdoutBytes += lane.process.readAllStandardOutput();
         lane.stderrBytes += lane.process.readAllStandardError();
-        // A child that writes past the limit can exit before kill() lands; the
-        // limit holds on what it left behind, not on whether the kill won.
+        // Enforce limit on buffered output even if child exited before kill() landed.
         if (lane.stdoutBytes.size() > lane.outputLimit || lane.stderrBytes.size() > lane.outputLimit)
             lane.outputLimitExceeded = true;
     }
@@ -442,7 +428,6 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
                            tr("Repository changed while the operation was running."));
         }
         lane.cancelRequested = false;
-        // The switch cleared the queue; what waits now is for the new path.
         startNextQueued(id);
         emit staleLaneFinished(id);
         return;
@@ -468,7 +453,6 @@ void GitLaneScheduler::finishLane(Lane id, int exitCode, QProcess::ExitStatus st
                                     : span::core::OperationOutcome::Failed,
                                  ok ? QString() : m_failureDetail(stderrBytes));
     }
-    // The completion may itself have started this lane's next process.
     startNextQueued(id);
 }
 
@@ -494,8 +478,7 @@ void GitLaneScheduler::laneBusyStateChanged()
     for (const LaneState &lane : m_lanes)
         anyBusy = anyBusy || lane.busy;
     m_busy = anyBusy;
-    // Per-lane loading flags hang off this signal, so it fires for every lane
-    // change, not only when the aggregate flips.
+    // Always emit so per-lane loading flags update even when aggregate busy stays true.
     emit busyChanged();
 }
 

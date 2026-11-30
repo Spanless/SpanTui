@@ -72,4 +72,4 @@ void ResourceReporter::writeSnapshot() {
     m_file->flush();
 }
 
-} // namespace span::application::diagnostics
+}

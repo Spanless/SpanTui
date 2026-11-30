@@ -32,9 +32,8 @@ int runTerminalApplication(QGuiApplication &app,
                            const LaunchOptions &options,
                            bool headless)
 {
-    // Declared before the engine so the singletons outlive every QML object.
+    // Declared before engine so singletons outlive QML teardown.
     Preferences preferences;
-    // One path: the logging handler files a critical as one Error message.
     const auto reportError = [](const QString &message) {
         qCritical().noquote() << "Terminal preferences error:" << message;
     };
@@ -49,8 +48,6 @@ int runTerminalApplication(QGuiApplication &app,
     appearance.setSystemWheelScrollLines(app.styleHints()->wheelScrollLines());
     appearance.refreshSystemReduceMotion();
     QGuiApplication::setFont(appearance.uiFont(appearance.uiFontSize()));
-    // Same rendering choice as the workspace. Preferences are read-only
-    // here, so this mode keeps no start marker of its own.
     const GraphicsModeService graphics(&preferences.workspace, options.safeGraphics, false);
     if (graphics.softwareActive()) {
         span::platform::diagnostics::preferSoftwareRendering();
@@ -63,7 +60,6 @@ int runTerminalApplication(QGuiApplication &app,
     WindowChrome windowFacts;
     span::terminal::TerminalManager terminalManager;
     QObject::connect(&terminalManager, &span::terminal::TerminalManager::errorOccurred, &app, reportError);
-    // Standalone mode has no task-progress surface; notifications still land.
     connectTerminalHostEvents(&terminalManager, nullptr);
     const auto applyTerminalSurfaceColors = [&terminalManager, &preferences]() {
         const span::terminal::TerminalColorScheme scheme = preferences.terminal.activeColorScheme();
@@ -75,7 +71,6 @@ int runTerminalApplication(QGuiApplication &app,
     const QString sessionId =
         QUuid::createUuid().toString(QUuid::WithoutBraces);
     QVariantMap terminalOptions;
-    // Without an explicit command the window starts the default shell profile.
     const QString commandLine = !options.commandLine.isEmpty()
         ? options.commandLine
         : ShellProfileRegistry(&preferences.terminal).commandLine({});
@@ -89,7 +84,6 @@ int runTerminalApplication(QGuiApplication &app,
     }
     terminalManager.setActiveSession(sessionId);
 
-    // The services this window's QML reaches (qml_types.h).
     exposePreferences(preferences);
     QmlInstance<ShortcutRegistry>::set(&shortcuts);
     QmlInstance<MessageCenter>::set(MessageCenter::instance());
@@ -107,8 +101,7 @@ int runTerminalApplication(QGuiApplication &app,
     if (!window) {
         return -1;
     }
-    // Any number of terminal windows run at once: read the workspace's cache,
-    // never write it. The window is exposed on the next event loop turn.
+    // Multiple terminal windows may run concurrently: read workspace cache, never write.
     span::platform::diagnostics::configurePipelineCache(
         window, span::core::ProductPaths::pipelineCachePath(), false);
     QObject::connect(&windowFacts, &WindowChrome::interactiveResizeStarted,
@@ -138,4 +131,4 @@ int runTerminalApplication(QGuiApplication &app,
     return app.exec();
 }
 
-} // namespace span::application::runtime
+}

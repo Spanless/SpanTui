@@ -39,7 +39,6 @@ class TerminalSession final : public QObject {
     Q_PROPERTY(bool hasCommandLine READ hasCommandLine CONSTANT FINAL)
     Q_PROPERTY(bool launchAttempted READ launchAttempted NOTIFY stateChanged FINAL)
     Q_PROPERTY(int exitCode READ exitCode NOTIFY stateChanged FINAL)
-    // OSC 9;4 progress: 0 none, 1 normal, 2 error, 3 indeterminate, 4 paused.
     Q_PROPERTY(int progressState READ progressState NOTIFY progressChanged FINAL)
     Q_PROPERTY(int progressValue READ progressValue NOTIFY progressChanged FINAL)
 
@@ -72,10 +71,7 @@ public:
     bool starting() const;
     QString startupError() const { return m_startupError; }
     bool hasCommandLine() const;
-    // For the next start(); a running process keeps its own.
     void setLaunchOptions(const QVariantMap &options);
-    // Focus routing may auto-start only while false; an exited session needs
-    // an explicit restart.
     bool launchAttempted() const;
     int columns() const;
     int rows() const;
@@ -85,7 +81,6 @@ public:
     CoreState coreState() const { return m_coreState; }
     qsizetype pendingOutputBytes() const;
     qsizetype pendingInputBytes() const;
-    // 0 when not running.
     quint32 processId() const;
     QList<quint32> jobProcessIds() const;
 
@@ -96,60 +91,38 @@ public:
     void detachRenderConsumer(quint64 token);
     void setRenderConsumer(quint64 token, bool active, int maximumFramesPerSecond);
     void setDirectFrameConsumer(quint64 token, TerminalFrameStore::DirectConsumer consumer);
-    // Viewport and selection are owned by the core; each call shows up in a
-    // later snapshot. Returns the id that snapshot carries in scrollRequest,
-    // 0 when nothing was queued.
     quint64 scrollViewport(quint64 token, qint64 row);
     quint64 scrollViewportToBottom(quint64 token);
-    // Negative: older prompts.
     void scrollToPrompt(quint64 token, int delta);
     void selectionEvent(quint64 token, const TerminalSelectionEvent &event);
     void selectAll(quint64 token);
     void clearSelection(quint64 token);
-    // Non-blocking: returns the latest selected text cached by the core.
     QString selectedText() const;
     void setSearchNeedle(quint64 token, const QString &needle);
     void selectSearchMatch(quint64 token, bool newer);
     void setDefaultCursorShape(CursorShape shape);
-    // Logical pixels, for XTWINOPS 14/16 replies.
     void setCellPixelSize(QSize size);
     int progressState() const { return int(m_progressState); }
     int progressValue() const { return m_progressValue; }
-    // Protocol state too: TUIs query them through OSC 10/11.
     void setDefaultColors(const QColor &foreground, const QColor &background);
     void setAnsiPalette(const QVector<QColor> &palette);
     QColor defaultForeground() const { return m_defaultForeground; }
     QColor defaultBackground() const { return m_defaultBackground; }
     QVector<QColor> ansiPalette() const { return m_ansiPalette; }
     QString colorFgBg() const;
-    // The notification stays reserved until this call, so a fast PTY stream
-    // does not turn every output chunk into a GUI event.
     void acknowledgeFrame(quint64 token, quint64 sequence);
     void sendKeyStroke(const TerminalKeyStroke &stroke);
 
     Q_INVOKABLE bool start();
-    // Terminates the session's process tree.
     Q_INVOKABLE void stop();
-    // Product: 500 ms.
     void setRetryIntervalForTesting(int milliseconds) { m_retryTimer.setInterval(milliseconds); }
     Q_INVOKABLE void sendText(const QString &text);
     Q_INVOKABLE void paste(const QString &text);
-    // A clipboard paste (shortcut, menu, middle click). A child that enabled
-    // Kitty paste events (mode 5522) gets an event and reads what it wants;
-    // otherwise the text is pasted, or else the path of the PNG saved under
-    // the cache. A remote session pastes no local path.
     void pasteClipboard(const QString &text, const QByteArray &png);
-    // Local files (a drop, or file URLs on the clipboard) as quoted paths;
-    // files in the system temp folder are copied to the cache first.
     void pasteFiles(const QStringList &paths);
-    // How the session's shell reads a pasted path.
     PathQuoting pathQuoting() const;
     Q_INVOKABLE void interrupt();
-    // Only a snapshot carrying the returned generation may replace the view's
-    // frame.
     quint64 commitViewport(int columns, int rows);
-    // Older generations are ignored. The Core resizes its grid, then the
-    // child, in its own order.
     void requestViewport(int columns, int rows, quint64 viewportEpoch);
     Q_INVOKABLE void clearDisplay();
     Q_INVOKABLE void sendMouseMove(int row, int column, int modifiers = int(Qt::NoModifier));
@@ -166,11 +139,9 @@ signals:
     void stateChanged();
     void activityChanged();
     void titleChanged();
-    // Views keep viewport state outside the engine and must reset it here.
     void transportEpochChanged();
     void errorOccurred(const QString &message);
     void bellRang();
-    // OSC 9 / OSC 777; title may be empty.
     void notificationRequested(const QString &title, const QString &body);
     void progressChanged();
 
@@ -179,6 +150,7 @@ private:
     enum class Lifecycle { Stopped, StartingCore, StartingProcess, RetryWait, Running, Failed, Exited };
     void transitionTo(Lifecycle state);
     void beginStartAttempt();
+    bool awaitingFirstViewport();
     void launchProcess();
     void startPreparedProcess(quint64 generation);
     void failStart(const QString &error);
@@ -214,7 +186,6 @@ private:
     QSize m_cellPixelSize;
     TerminalProgressState m_progressState = TerminalProgressState::None;
     int m_progressValue = 0;
-    // Latest viewport the view requested; the Core and the child follow it.
     int m_columns = kDefaultColumns;
     int m_rows = kDefaultRows;
     quint64 m_viewportEpoch = 0;
@@ -232,6 +203,8 @@ private:
     Lifecycle m_lifecycle = Lifecycle::Stopped;
     QString m_startupError;
     QTimer m_retryTimer;
+    QTimer m_viewportWaitTimer;
+    bool m_viewportSettled = false;
     int m_startAttempts = 0;
     std::shared_ptr<TerminalInputEpoch> m_inputEpoch;
     QPointer<QObject> m_renderConsumerOwner;
@@ -252,8 +225,6 @@ private:
     ProcessFactory m_processFactory;
     EngineFactory m_engineFactory;
     std::shared_ptr<CallbackState> m_callbackState;
-    // Set while running. Releasing the last reference stops the process on a
-    // short-lived thread of its own, so nothing waits for Windows.
     std::shared_ptr<TerminalProcess> m_process;
 };
 

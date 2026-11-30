@@ -49,10 +49,9 @@ private:
 
     SingleInstanceAcceptWorker *m_acceptWorker = nullptr;
     QThread *m_acceptThread = nullptr;
-    // Held while this router is the primary.
     span::platform::InstanceLock m_primaryLock;
     QString m_endpointName;
     std::atomic_bool m_primaryListening{false};
 };
 
-} // namespace span::application
+}

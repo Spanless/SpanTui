@@ -9,7 +9,7 @@
 namespace span::platform {
 namespace {
 
-// WARP reports Microsoft's vendor id and the Basic Render Driver device id.
+// WARP vendor/device IDs (Microsoft Basic Render Driver).
 constexpr UINT kMicrosoftVendorId = 0x1414;
 constexpr UINT kBasicRenderDriverDeviceId = 0x8c;
 

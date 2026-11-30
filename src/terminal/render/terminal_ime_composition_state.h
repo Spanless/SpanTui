@@ -22,8 +22,6 @@ struct TerminalImeLayoutMetrics {
     qreal cursorX = 0.0;
 };
 
-// GUI-thread local IME state. It never enters the engine and never emits PTY
-// bytes; only QInputMethodEvent::commitString is sent by TerminalView.
 class TerminalImeCompositionState final {
 public:
     bool active() const;

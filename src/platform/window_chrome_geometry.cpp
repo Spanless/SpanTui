@@ -7,8 +7,7 @@ namespace window_chrome_geometry {
 HitRegion hitTest(const QPoint &pos, const QSize &clientSize, int resizeBand, int titleBarHeight,
                   const QRect &maxButtonRect, const QVector<QRect> &interactiveRects, bool maximized)
 {
-    // Maximized WS_THICKFRAME windows overhang the work area; hits in that
-    // strip (e.g. over the taskbar) must not claim HTCLIENT or the bar dies.
+    // Maximized WS_THICKFRAME overhangs the work area; don't claim HTCLIENT over the taskbar.
     if (pos.x() < 0 || pos.y() < 0 || pos.x() >= clientSize.width() || pos.y() >= clientSize.height()) {
         return HitRegion::Nowhere;
     }

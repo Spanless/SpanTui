@@ -24,10 +24,6 @@ struct TerminalCursorResolution {
     TerminalImeAnchor imeAnchor;
 };
 
-// Resolves painting and IME from one committed, same-epoch presentation. A
-// hidden protocol cursor may still yield an IME fallback, but is never painted
-// as SpanTui's own cursor. Nothing resolves unless the view shows the whole
-// live screen (`liveViewport`), so a scrolled view keeps no cursor or anchor.
 class TerminalCursorResolver final {
 public:
     static TerminalCursorResolution resolve(const Frame &frame, quint64 frameTransportEpoch, bool liveViewport);

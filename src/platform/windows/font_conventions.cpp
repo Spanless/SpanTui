@@ -7,7 +7,6 @@ namespace span::platform {
 
 namespace {
 
-// First of `families` that is installed, in the database's spelling.
 QString firstInstalled(const QStringList &installed, const QStringList &families)
 {
     for (const QString &family : families) {

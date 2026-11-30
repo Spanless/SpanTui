@@ -13,8 +13,6 @@ bool TerminalScrollModel::setRange(qint64 firstLine, qint64 liveTop)
     m_liveTop = liveTop;
     if (m_animating && m_targetBottom) m_target = double(m_liveTop);
     m_target = clamped(m_target);
-    // Following keeps the bottom; otherwise the same line stays on top until
-    // its row leaves the history.
     return moveTo(m_following ? double(m_liveTop) : m_top);
 }
 
@@ -40,7 +38,6 @@ bool TerminalScrollModel::animateBy(double lines, qint64 nowMs)
         m_animating = true;
         m_lastMs = nowMs;
     }
-    // A target that is where the view already is ends nothing new.
     if (std::abs(m_target - m_top) < kScrollSettleLines) return scrollTo(m_target);
     return false;
 }
