@@ -1,16 +1,17 @@
-name: Set up Qt and MinGW
+name: Set up Qt
 description: >-
-  Restores (or installs and caches) the pinned Qt and MinGW from
-  tools/toolchain-versions.json and points the build scripts at them through
-  SPANTUI_QT_SDK_ROOT. Shared by the CI test job and the release job.
+  Restores (or installs and caches) the pinned Qt from
+  tools/toolchain-versions.json for the runner's OS. Windows also gets the
+  pinned MinGW, and the build scripts find both through SPANTUI_QT_SDK_ROOT;
+  macOS gets the clang_64 kit, whose root goes to SPANTUI_QT_ROOT for
+  CMAKE_PREFIX_PATH. Shared by the CI test jobs and the release job.
 
-# Qt and MinGW travel as one actions/cache archive (about 420 MB) keyed on the
-# pinned versions and modules; on a hit nothing else runs. The install
-# action's own cache still cost a minute per run: it set up a fresh Python and
-# built aqtinstall's dependencies from source before looking at its cache. The
-# action sets no environment or PATH either way — the build scripts find the
-# kit through SPANTUI_QT_SDK_ROOT — so a hit builds exactly like the miss that
-# filled the cache.
+# The kit travels as one actions/cache archive (about 420 MB on Windows) keyed
+# on the OS, the pinned versions and the modules; on a hit nothing else runs.
+# The install action's own cache still cost a minute per run: it set up a
+# fresh Python and built aqtinstall's dependencies from source before looking
+# at its cache. The action sets no environment or PATH either way, so a hit
+# builds exactly like the miss that filled the cache.
 inputs:
   modules:
     description: >-
@@ -30,12 +31,17 @@ runs:
         QT_MODULES: ${{ inputs.modules }}
       run: |
         $v = Get-Content tools/toolchain-versions.json -Raw | ConvertFrom-Json
+        $windows = $env:RUNNER_OS -eq 'Windows'
+        $mingw = if ($windows) { $v.mingwTool } else { '' }
         "qt=$($v.qt)" >> $env:GITHUB_OUTPUT
-        "mingw=$($v.mingwTool)" >> $env:GITHUB_OUTPUT
-        "dir=$env:RUNNER_WORKSPACE\Qt" >> $env:GITHUB_OUTPUT
-        "key=qt-windows-$($v.qt)-$($v.mingwTool)-$($env:QT_MODULES -replace ' ', '+')" >> $env:GITHUB_OUTPUT
+        "host=$(if ($windows) { 'windows' } else { 'mac' })" >> $env:GITHUB_OUTPUT
+        "arch=$(if ($windows) { 'win64_mingw' } else { 'clang_64' })" >> $env:GITHUB_OUTPUT
+        "mingw=$mingw" >> $env:GITHUB_OUTPUT
+        "dir=$(Join-Path $env:RUNNER_WORKSPACE 'Qt')" >> $env:GITHUB_OUTPUT
+        $suffix = if ($mingw) { "-$mingw" } else { '' }
+        "key=qt-$($env:RUNNER_OS.ToLowerInvariant())-$($v.qt)$suffix-$($env:QT_MODULES -replace ' ', '+')" >> $env:GITHUB_OUTPUT
 
-    - name: Restore Qt and MinGW
+    - name: Restore Qt
       id: cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -45,36 +51,48 @@ runs:
     # aqtinstall 3.3.0 (the newest on PyPI) cannot read the per-arch
     # repository layout Qt 6.11+ is published in, so it comes from a pinned
     # upstream commit until a release supports it.
-    - name: Install Qt and MinGW
+    - name: Install Qt
       if: steps.cache.outputs.cache-hit != 'true'
       uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
       with:
         aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@076e1659807d0b362a3ed684d54c2e9c775eb9c7'
         version: ${{ steps.versions.outputs.qt }}
-        host: windows
+        host: ${{ steps.versions.outputs.host }}
         target: desktop
-        arch: win64_mingw
+        arch: ${{ steps.versions.outputs.arch }}
         modules: ${{ inputs.modules }}
         tools: ${{ steps.versions.outputs.mingw }}
         cache: false
         set-env: false
         add-tools-to-path: false
 
-    - name: Save Qt and MinGW
+    - name: Save Qt
       if: steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.versions.outputs.dir }}
         key: ${{ steps.versions.outputs.key }}
 
-    # tools/toolchain.ps1 discovers <root>\<qt>\mingw_64 and
+    # Windows: tools/toolchain.ps1 discovers <root>\<qt>\mingw_64 and
     # <root>\Tools\mingw*_64; CMake and Ninja come from the runner PATH.
+    # macOS: the one kit under <root>/<qt>/ (aqtinstall names it macos).
     # The Qt install leaves aqtinstall.log in the checkout, which the layout
     # check would report.
-    - name: Point the build scripts at Qt
+    - name: Point the build at Qt
       shell: pwsh
       env:
         QT_DIR: ${{ steps.versions.outputs.dir }}
+        QT_VERSION: ${{ steps.versions.outputs.qt }}
       run: |
-        "SPANTUI_QT_SDK_ROOT=$env:QT_DIR" >> $env:GITHUB_ENV
+        if ($env:RUNNER_OS -eq 'Windows') {
+          "SPANTUI_QT_SDK_ROOT=$env:QT_DIR" >> $env:GITHUB_ENV
+        } else {
+          $kits = @(Get-ChildItem -Path (Join-Path $env:QT_DIR $env:QT_VERSION) -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'lib/cmake/Qt6/Qt6Config.cmake') })
+          if ($kits.Count -ne 1) {
+            Write-Host "::error::Expected one Qt kit under $env:QT_DIR/$env:QT_VERSION, found $($kits.Count)."
+            exit 1
+          }
+          "SPANTUI_QT_ROOT=$($kits[0].FullName)" >> $env:GITHUB_ENV
+        }
         Remove-Item -LiteralPath aqtinstall.log -ErrorAction SilentlyContinue
