@@ -4,6 +4,15 @@ All notable changes to SpanTui are recorded here. Versions follow [Semantic Vers
 
 ## [Unreleased]
 
+## [0.1.2]
+
+- Edit files in the code view: typing, cut, copy and paste, undo and redo, and save (Ctrl+S, ⌘S on macOS); the file's tab marks unsaved changes, and saving keeps the line endings and UTF-8 BOM it was opened with. A file changed on disk while it has unsaved edits offers to reload it or keep your changes instead of overwriting either.
+- Editor and terminal panes share one header style.
+- Terminals use far less memory per screen cell, scroll by moving rows already drawn instead of redrawing them, and handle input on the terminal's own thread; copying a selection no longer waits on that thread.
+- The file tree watches whole projects without a folder limit and no longer checks files on the UI thread; Git history loads without temporary files or polling.
+- Hang reports (`hang-latest.log`) include the UI thread's call stack.
+- macOS: Control and Command clicks and scrolls reach terminal programs as the keys pressed; remote SSH terminal commands are split by POSIX rules; Git worktree paths resolve correctly. Every change is now built and tested on macOS (Apple Silicon) in CI; releases remain Windows-only.
+
 ## [0.1.1]
 
 - Paste images into terminals: a program that takes Kitty paste events (mode 5522) receives the image itself; otherwise a local session saves the image and pastes its path. Pasted text also goes to such programs as a paste event, and each paste keeps its place among the keys typed around it.
