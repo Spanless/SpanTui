@@ -3,13 +3,9 @@ param(
     [switch]$Clean,
     [switch]$Configure,
     [switch]$SkipLaunch,
-    # Build, launch, wait, assert still alive (or clean exit). Then kill the smoke process.
-    # Use this in automation so packaging never ships a binary that fails to start.
     [switch]$Smoke,
     [int]$SmokeSeconds = 5,
-    # Do not show the Qt main window (passes --headless). Default for -Smoke.
     [switch]$NoWindow,
-    # Force a visible window even under -Smoke.
     [switch]$ShowWindow,
     [switch]$AllTargets,
     [ValidateSet('Debug', 'Release', 'RelWithDebInfo', 'MinSizeRel')]
@@ -25,8 +21,6 @@ Set-StrictMode -Version Latest
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $build = Resolve-SpanTuiBuildDirectory -Root $root
-# Local start image is SpanTui-test; package image is SpanTui-pre.
-# Never overwrite the user's installed SpanTui.exe or a running interactive session.
 $appName = 'SpanTui-test'
 $app = Join-Path $build "$appName.exe"
 
@@ -34,8 +28,7 @@ $startSw = [System.Diagnostics.Stopwatch]::StartNew()
 
 $toolchain = Resolve-SpanTuiToolchain
 Use-SpanTuiToolchainPath $toolchain
-# Constant rcc timestamp so fresh worktree checkouts reuse cached qrc_*.cpp.obj
-# objects across checkouts (matches CI; package/release builds keep real mtimes).
+# Constant rcc mtime lets worktrees share qrc_*.obj via sccache.
 if ([string]::IsNullOrWhiteSpace($env:QT_RCC_SOURCE_DATE_OVERRIDE)) {
     $env:QT_RCC_SOURCE_DATE_OVERRIDE = '946684800'
 }
@@ -52,8 +45,6 @@ function Show-LaunchDiagnostics {
     }
 }
 
-# Redirected starts carry the variables a GUI-subsystem exe needs to log to
-# stderr at all.
 function Start-RedirectedApp([switch]$Hidden) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $app
@@ -72,21 +63,15 @@ function Start-RedirectedApp([switch]$Hidden) {
     return $proc
 }
 
-# Smoke defaults to headless so automation does not flash a GUI. -ShowWindow opts out.
 $useHeadless = $NoWindow -or ($Smoke -and -not $ShowWindow)
 $effectiveAppArgs = @($AppArgs)
 if ($useHeadless -and -not ($effectiveAppArgs -contains '--headless' -or $effectiveAppArgs -contains '--no-window')) {
     $effectiveAppArgs = @('--headless') + $effectiveAppArgs
 }
-# `dev run` / smoke never touch the live product root: their data root is
-# the checkout's .dev\data unless the caller names another --data-dir.
 if ($effectiveAppArgs -notcontains '--data-dir') {
     $effectiveAppArgs += Get-SpanTuiDevDataArgs -Root $root
 }
-# A workspace smoke must not depend on, migrate, or lock the user's live
-# workspace data. Isolation is independent from the screenshot harness: a
-# visible smoke must remain alive for the normal lifetime check and must not
-# inherit the screenshot timer's auto-exit behavior.
+# Isolate smoke persistence from user workspace data without triggering screenshot auto-exit.
 if ($Smoke -and $effectiveAppArgs -notcontains '--isolated-workspace' -and
     -not @($effectiveAppArgs | Where-Object { $_.StartsWith('--workspace-shot=') }).Count) {
     $effectiveAppArgs += '--isolated-workspace'
@@ -148,12 +133,9 @@ if ($useHeadless) {
     exit 0
 }
 
-# Attached launch: stream the child's stdout/stderr into this console and wait
-# for exit, so a failed launch surfaces here instead of vanishing silently.
-Write-Host "Starting $appName (attached — output streams here; Ctrl+C detaches)..."
+Write-Host "Starting $appName (attached -- output streams here; Ctrl+C detaches)..."
 $proc = Start-RedirectedApp
-# Event scriptblocks run on threadpool threads where Windows PowerShell has no
-# runspace (crashes the worker); CopyToAsync pumps the pipes in pure .NET.
+# CopyToAsync avoids threadpool scriptblock crashes under Windows PowerShell.
 $null = $proc.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
 $null = $proc.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
 $proc.WaitForExit()

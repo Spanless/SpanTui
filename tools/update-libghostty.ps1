@@ -1,17 +1,5 @@
-# Rebuild the vendored libghostty-vt static
-# library (x86_64-windows-gnu, linked by MinGW) from an upstream Ghostty commit.
-#
-# Clones Ghostty into a fresh directory under .dev\tmp\ (or uses -Source, an
-# existing checkout at that commit), builds it with Zig, strips debug info and
-# the `.drectve` linker directives GNU ld does not understand, repacks the
-# archive under bare member names, and replaces
-# src/terminal/vendor/libghostty-vt/{include,lib}. Prints the hash to record
-# in docs/legal/libghostty-vt.md. Needs Zig (minimum version in Ghostty's
-# build.zig.zon) and LLVM's llvm-ar/llvm-strip/llvm-objcopy; network access
-# unless -Source and Zig's package cache already hold everything. Run it only
-# when upgrading.
-#
-# Usage:  tools\update-libghostty.ps1 -Commit <sha> -Zig <path\to\zig.exe>
+# Rebuilds vendored libghostty-vt (x86_64-windows-gnu) from an upstream Ghostty commit (record hash in docs/legal/libghostty-vt.md).
+# Usage: tools\update-libghostty.ps1 -Commit <sha> -Zig <path\to\zig.exe> [-Source <dir>] [-LlvmBin <dir>]
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Commit,

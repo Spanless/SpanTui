@@ -1,16 +1,4 @@
-# `dev worktree`: parallel checkouts of this repository, one per task. Each
-# worktree has its own branch, .dev\ and build tree (<SPANTUI_BUILD_ROOT>\wt-<id>,
-# or its own target\build) and reads machine settings from the main
-# checkout's .env, so a second task never needs a stash or a branch switch.
-# add, remove and prune also tell the shared sccache server the new set of
-# checkouts (Use-SpanTuiCompilerCache in toolchain.ps1).
-#
-#   add <branch> [<base>]   check out <branch> in a new worktree; a branch that
-#                           does not exist yet is created from <base> (default dev)
-#   list                    checkouts, branches and build trees
-#   remove <id|branch>      remove a clean worktree and its build tree (the branch stays)
-#   prune                   forget deleted worktrees and remove build trees no
-#                           worktree owns any more (e.g. after deleting a folder)
+# `dev worktree` (add|list|remove|prune): parallel checkouts with isolated build trees & .dev\, shared sccache.
 [CmdletBinding()]
 param(
     [string]$Action = 'list',

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Opt-in: git config core.hooksPath .githooks
-# master and dev change only through pull requests (docs/workflow/release.md):
+# master and dev change only through pull requests (docs/dev.md):
 # pushes to them are refused here. Any other push first runs the static
-# checks, `dev check` (docs/workflow/verification.md); the build and the
+# checks, `dev check` (docs/dev.md); the build and the
 # tests run in GitHub CI on the pull request. `git push --no-verify`
 # skips the checks.
 zero=0000000000000000000000000000000000000000

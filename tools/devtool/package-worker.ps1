@@ -1,10 +1,7 @@
-# `dev package`: Release build of SpanTui and the Explorer command DLL, deployed into a portable tree, plus the signed shell identity package and
-# the Inno Setup installer. Everything is assembled in <output>.staging and
-# replaces <output> only after every step passed.
+# `dev package`: Release build, portable tree, signed shell identity MSIX, Inno Setup installer.
 [CmdletBinding()]
 param(
     [switch]$Clean,
-    # Portable tree only: no shell identity package, no installer.
     [switch]$PortableOnly,
     [switch]$ForceConfigure,
     [int]$Jobs = 0
@@ -23,8 +20,6 @@ $staging = "$output.staging"
 $portable = Join-Path $staging 'SpanTui-portable'
 $installerScript = Join-Path $root 'installer\SpanTui.iss'
 $shellSource = Join-Path $root 'installer\shell-extension'
-# Built as SpanTui-pre so it never collides with a running SpanTui-test or the
-# installed SpanTui; it ships as SpanTui.exe.
 $preImage = Join-Path $build 'SpanTui-pre.exe'
 $watch = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -35,7 +30,7 @@ function Find-PackagingTool([string]$Name, [string[]]$Candidates) {
     $found = Get-FirstExistingPath $Candidates
     $command = Get-Command $Name -ErrorAction SilentlyContinue
     if (-not $found -and $command) { $found = $command.Source }
-    if (-not $found) { Fail "$Name was not found; see docs/workflow/build.md, or use dev package --quick (portable only)." }
+    if (-not $found) { Fail "$Name was not found; see docs/dev.md, or use dev package --quick (portable only)." }
     return $found
 }
 
@@ -111,10 +106,7 @@ try {
             Copy-Item -LiteralPath $sbom[0].FullName -Destination (Join-Path $licenses 'Qt')
         }
 
-        # Qt Virtual Keyboard is GPL-3.0 only in open-source Qt and unused. Its
-        # input-context plugin is skipped, which keeps its library out too; no
-        # --no-virtualkeyboard here, since windeployqt only accepts that flag when
-        # the module is installed. Only the SQLite driver ships.
+        # Skip GPL-only Virtual Keyboard plugin (avoid --no-virtualkeyboard, which fails when absent).
         $filters = @('--release', '--no-opengl-sw',
             '--skip-plugin-types', 'qmltooling,platforminputcontexts',
             '--exclude-plugins', 'qsqlibase,qsqlmimer,qsqloci,qsqlodbc,qsqlpsql')
@@ -123,8 +115,6 @@ try {
         $gplOnly = @(Get-ChildItem -LiteralPath $portable -Recurse -File -Filter '*VirtualKeyboard*')
         if ($gplOnly.Count -gt 0) { Fail ('GPL-only Qt Virtual Keyboard files reached the package: ' + ($gplOnly.FullName -join ', ')) }
 
-        # Build stamp of the installed image: the update check compares a
-        # package's builtAtUtc with it (docs/services/update/updater.md).
         $stamp = Get-Content -LiteralPath (Join-Path $build 'spantui-build.json') -Raw | ConvertFrom-Json
         [ordered]@{
             version = $stamp.version
@@ -136,8 +126,6 @@ try {
     $artifacts = @('SpanTui-portable/SpanTui.exe', 'SpanTui-portable/SpanTui-shell-extension.dll')
     if (-not $PortableOnly) {
         Invoke-SpanTuiTimedStep 'Shell identity package' {
-            # Sparse package that gives the Explorer command DLL its identity on
-            # Windows 11 (docs/services/platform/windows/explorer-integration.md).
             $layout = Join-Path $staging 'shell-identity'
             New-Item -ItemType Directory -Path (Join-Path $layout 'Assets') -Force | Out-Null
             (Get-Content -LiteralPath (Join-Path $shellSource 'AppxManifest.xml.in') -Raw).Replace('@VERSION@', "$version.0") |
@@ -164,9 +152,7 @@ try {
     }
 
     Invoke-SpanTuiTimedStep 'Portable archive' {
-        # The portable download of a release; installed copies update from the
-        # Setup (docs/services/update/updater.md). Windows' own bsdtar writes
-        # zip; a GNU tar earlier on PATH would not.
+        # Use Windows bsdtar (GNU tar on PATH does not write zip via -a).
         $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
         & $tar -a -c -f (Join-Path $staging "SpanTui-$version-portable.zip") -C $staging 'SpanTui-portable'
         if ($LASTEXITCODE -ne 0) { Fail "tar failed to create the portable archive with exit code $LASTEXITCODE." }

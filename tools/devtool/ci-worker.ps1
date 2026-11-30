@@ -1,15 +1,8 @@
-# `dev check` / `dev ci`: the gate GitHub CI runs (.github/workflows/ci.yml),
-# runnable locally. `check` runs the lint scripts and needs no toolchain;
-# `ci` runs them, then an incremental build and the full test suite. With
-# -Core (pull requests into dev) the tests are the ones labelled core plus the
-# ones the changes since -Base touch. The pre-push hook (.githooks/pre-push)
-# runs `dev check`.
+# `dev check` / `dev ci`: local mirror of .github/workflows/ci.yml.
 [CmdletBinding()]
 param(
     [switch]$StaticOnly,
     [switch]$Core,
-    # Revision the changes are measured from (working tree included); defaults
-    # to the merge base with origin/dev.
     [string]$Base = '',
     [int]$Jobs = 0
 )
@@ -20,38 +13,44 @@ Set-StrictMode -Version Latest
 $tools = Split-Path -Parent $PSScriptRoot
 $root = Split-Path -Parent $tools
 
-# Libraries most others link (src/*/CMakeLists.txt): the ownership checks name
-# a few tests for them, but a change there can break any test.
-$foundation = @('src/core/*', 'src/platform/*')
+# Changes here can affect any target -> fall back to full test suite.
+$fullSuitePatterns = @(
+    'src/core/*', 'src/platform/*', 'CMakeLists.txt', '*/CMakeLists.txt',
+    'tools/*', '.github/*', 'tests/support/*'
+)
 
-# The regex of the tests a change set touches: the `dev.bat test -R ...`
-# checks of every docs/ownership.json entry owning a changed file. $null when
-# a change can reach any test: foundation libraries, build scripts and tools
-# (`<affected tests>`), or test support files other than one test's own source.
+# Inline path -> consolidated CTest target routing.
+$testRoutes = @(
+    @{ Patterns = @('src/documents/*', 'tests/documents/*', 'tests/markdown/*'); Tests = @('^documents_unit_tests$') }
+    @{ Patterns = @('src/workspace/*', 'tests/workspace/*'); Tests = @('^workspace_unit_tests$') }
+    @{ Patterns = @('src/application/*', 'src/main.cpp', 'qml/*', 'translations/*', 'assets/*'); Tests = @('^application_tests$', '^workspace_startup_smoke$') }
+    @{ Patterns = @('src/update/*', 'src/monitoring/*', 'tests/application/*', 'tests/update/*'); Tests = @('^application_tests$') }
+    @{ Patterns = @('src/git/*', 'tests/git/*'); Tests = @('^git_unit_test$', '^git_smoke_test$') }
+    @{ Patterns = @('src/remote/*', 'tests/remote/*'); Tests = @('^remote_unit_test$', '^remote_security_win_test$') }
+    @{ Patterns = @('src/terminal/*', 'tests/terminal/*', 'shaders/*'); Tests = @('^terminal_unit_test$', '^terminal_session_test$', '^win_conpty_process_test$', '^mac_pty_process_test$') }
+    @{ Patterns = @('tests/core/*'); Tests = @('^core_unit_tests$') }
+    @{ Patterns = @('tests/platform/*'); Tests = @('^process_containment_test$', '^credential_protection_test$') }
+)
+
 function Get-AffectedTestRegex([string[]]$Files) {
-    $map = Get-Content -LiteralPath (Join-Path $root 'docs\ownership.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $patterns = [System.Collections.Generic.SortedSet[string]]::new()
     foreach ($file in $Files) {
-        if (@($foundation | Where-Object { $file -like $_ }).Count -gt 0) { return $null }
-        foreach ($entry in $map.entries) {
-            if (@($entry.paths | Where-Object { $file -like $_ }).Count -eq 0) { continue }
-            foreach ($check in $entry.checks) {
-                if ($check -notmatch '^dev\.bat test (-R .+)$') { continue }
-                $selectors = $Matches[1]
-                if ($selectors -eq '-R <changed test>' -and $file -match '^tests/.*/([^/]+_test)\.cpp$') {
-                    [void]$patterns.Add("^$($Matches[1])$")
-                } elseif ($selectors.Contains('<')) {
-                    return $null
-                } else {
-                    foreach ($match in [regex]::Matches($selectors, '-R\s+(\S+)')) { [void]$patterns.Add($match.Groups[1].Value) }
-                }
+        if ([string]::IsNullOrWhiteSpace($file)) { continue }
+        $norm = $file.Replace('\', '/')
+        if (@($fullSuitePatterns | Where-Object { $norm -like $_ }).Count -gt 0) { return $null }
+        $matched = $false
+        foreach ($route in $testRoutes) {
+            if (@($route.Patterns | Where-Object { $norm -like $_ }).Count -gt 0) {
+                $matched = $true
+                foreach ($test in $route.Tests) { [void]$patterns.Add($test) }
             }
         }
+        if (-not $matched -and ($norm -like 'src/*' -or $norm -like 'tests/*')) { return $null }
     }
     return ($patterns -join '|')
 }
 
-foreach ($check in @('check-docs.ps1', 'check-layout.ps1', 'check-style.ps1', 'check-translations.ps1', 'check-icons.ps1')) {
+foreach ($check in @('check-docs.ps1', 'check-layout.ps1', 'check-hygiene.ps1', 'check-style.ps1', 'check-translations.ps1', 'check-icons.ps1')) {
     Write-Host ">> $check"
     & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $tools $check)
     if ($LASTEXITCODE -ne 0) {
@@ -64,8 +63,6 @@ if ($StaticOnly) {
     exit 0
 }
 
-# Decided before the long build so a bad base fails at once. Native stderr
-# is not redirected: under Stop, Windows PowerShell turns it into an error.
 $testArgs = @{ Jobs = $Jobs }
 $testLabel = 'full suite'
 if ($Core) {

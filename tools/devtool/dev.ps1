@@ -1,10 +1,5 @@
-# Development entry point behind dev.bat: maps `dev <command> [options]` onto
-# the worker scripts beside this file and runs them in this console. Commands
-# of one repository share its build tree, so a second invocation waits for
-# the running one instead of racing it.
-#
-# Arguments are read from $args (no param block) so GNU-style options such as
-# `-R` and `--` reach the parser below verbatim.
+# Entry point behind dev.bat; serializes per-checkout commands via mutex.
+# Reads $args directly so GNU-style flags (-R, --) pass through verbatim.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -20,7 +15,7 @@ Usage (first time: dev doctor, then dev build):
               --dry-run: report the gates, build and check the package, publish nothing)
   dev diag    [<probe> [args...]]  (no probe lists what is available)
   dev clean   (deletes .dev\: dev-run data, test TEMP/APPDATA, scratch)
-  dev check   (lint scripts: docs, layout, QML style; no toolchain needed)
+  dev check   (lint scripts: docs, layout, hygiene, QML style, translations, icons; no toolchain needed)
   dev ci      [--core [--base rev]] [--jobs N]  (what GitHub CI runs: check, build, full test suite;
               --core: core tests plus those the changes since rev touch, as pull requests into dev)
   dev worktree add <branch> [<base>] | list | remove <id|branch> | prune
@@ -30,10 +25,6 @@ Usage (first time: dev doctor, then dev build):
 $command = if ($args.Count -gt 0) { [string]$args[0] } else { 'help' }
 $options = @($args | Select-Object -Skip 1 | ForEach-Object { [string]$_ })
 
-# Each command lists its options: a flag maps to a worker switch, an option
-# with a value to a worker parameter. `-R` repeats and its values are OR-ed
-# into one CTest regex, so callers never need a literal `|` (cmd would read
-# it as a pipe). `--function` also repeats and names QtTest functions to run.
 $flags = @{
     build   = @{ '--all' = 'AllTargets'; '--clean' = 'Clean'; '--reconfigure' = 'Configure' }
     run     = @{ '--all' = 'AllTargets'; '--clean' = 'Clean'; '--reconfigure' = 'Configure'

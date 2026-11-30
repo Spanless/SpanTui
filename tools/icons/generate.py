@@ -5,8 +5,7 @@
 
 Static icons become one-path SVGs. Animated icons (motion.py) become SVGs whose
 visible parts are id'd <path> elements in paint order plus a <defs> block for
-geometry only the motion uses, and a sibling <name>.motion.json. Formats and
-rules: docs/ui/icons.md.
+geometry only the motion uses, and a sibling <name>.motion.json.
 """
 import argparse
 import glob

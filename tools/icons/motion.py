@@ -1,4 +1,4 @@
-"""Per-icon motion specs (docs/ui/icons.md). Emitted by generate.py.
+"""Per-icon motion specs. Emitted by generate.py.
 
 Model (mirrors IconMotionPlayer in src/application/icon_motion.cpp):
   icon   = parts; each an independently transformable path, optional parent.

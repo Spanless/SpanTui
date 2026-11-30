@@ -1,25 +1,6 @@
-# Translation catalog lint.
-#
-# translations/SpanTui_zh_CN.ts must hold exactly the user-visible strings of
-# the sources, each under the context Qt looks it up in at runtime
-# (docs/workflow/localization.md). Checks:
-#   * context     - every C++ tr() resolves to a class with a tr() context;
-#   * missing     - every qsTr()/tr()/QCoreApplication::translate() string has
-#                   an entry under its context;
-#   * stale       - no entry that no source uses (an entry filed under another
-#                   context is never shown);
-#   * unfinished  - no entry marked unfinished or with an empty translation;
-#   * placeholder - a translation keeps its source's %1/%L1/%n placeholders.
-#
-# Contexts: QML qsTr() takes `pragma Translator: "X"` or the file's base name.
-# C++ tr() takes the moc name (namespaces included) of its Q_OBJECT/Q_GADGET
-# class, or the Q_DECLARE_TR_FUNCTIONS argument; outside the class body, that
-# of the class whose member function is defined around the call. lupdate is
-# not the reference: it decodes some escapes differently and misses
-# QCoreApplication::translate() contexts.
-#
-# Usage:  tools\check-translations.ps1
-# Exit:   0 clean, 1 violations found.
+# Translation catalog lint for translations/SpanTui_zh_CN.ts (context/missing/stale/unfinished/placeholder).
+# Does not rely on lupdate (which mis-decodes escapes and misses QCoreApplication::translate).
+# Usage: tools\check-translations.ps1  (0 clean, 1 violations)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

@@ -7,7 +7,7 @@ SpanTui 是一款基于 Qt 6 / QML 的 Windows 原生工作区与终端应用。
 ## 可以做什么
 
 - 管理多个本地项目与文件目录树。
-- 只读查看代码与普通文本，提供查找、跳转行、行号、Git hunk 色条与 Markdown 预览。
+- 高性能纯色代码查看与编辑器，支持直接编辑、撤销重做、原子保存、只读锁、固定行号 Gutter、缩进引导线、查找跳转、Git hunk 色条与 Markdown 预览。
 - 查看 Git 状态、提交历史图谱和差异比对（Diff）；写操作统一在终端内完成。
 - 在应用内分屏运行多个 ConPTY 终端，保留本次运行期间的滚动历史，基于 libghostty-vt 支持 OSC 8 链接、Kitty 图像与键盘协议、同步输出等现代终端协议，并自带 ConPTY。
 - SSH 远程主机：通过 SFTP 浏览远程文件、打开远程终端，使用系统自带的 OpenSSH 客户端。
@@ -40,7 +40,7 @@ SpanTui 是一款基于 Qt 6 / QML 的 Windows 原生工作区与终端应用。
 - MinGW 13.1 64-bit、CMake ≥ 3.22、Ninja（Qt 安装器的 Tools 中均可选装）
 - 仅打包安装程序时需要 Inno Setup 6 与 Windows SDK
 
-Qt 装在某盘的 `\Qt`（安装器默认 `C:\Qt`）或其 `qmake`/`cmake` 在 `PATH` 上时，构建脚本会自动发现，`dev.bat doctor` 列出找到的工具链；否则把 `.env.example` 复制为 `.env`，设置 `SPANTUI_QT_SDK_ROOT` 为 Qt 安装根目录（或逐项设置 `SPANTUI_QT_ROOT`、`SPANTUI_CMAKE`、`SPANTUI_MINGW_BIN`、`SPANTUI_NINJA_DIR`）；同名环境变量仍然优先。详见 [构建规范](docs/workflow/build.md)。
+Qt 装在某盘的 `\Qt`（安装器默认 `C:\Qt`）或其 `qmake`/`cmake` 在 `PATH` 上时，构建脚本会自动发现，`dev.bat doctor` 列出找到的工具链；否则把 `.env.example` 复制为 `.env`，设置 `SPANTUI_QT_SDK_ROOT` 为 Qt 安装根目录（或逐项设置 `SPANTUI_QT_ROOT`、`SPANTUI_CMAKE`、`SPANTUI_MINGW_BIN`、`SPANTUI_NINJA_DIR`）；同名环境变量仍然优先。详见 [开发、测试与发布](docs/dev.md)。
 
 构建树与安装包放在仓库内已忽略的 `target\`；要放到别处，在 `.env` 里设置 `SPANTUI_BUILD_ROOT` 与 `SPANTUI_ARTIFACT_ROOT`。开发运行、测试与临时文件只写进已忽略的 `.dev\`，不碰你自己的 `%APPDATA%` 与 TEMP；`dev.bat clean` 删除它。
 
@@ -56,7 +56,7 @@ dev.bat clean                    :: 删除 .dev\（开发数据、测试临时�
 
 ## 开发者
 
-技术文档从 [docs/index.md](docs/index.md) 进入，整体结构见 [架构总览](docs/architecture/overview.md)。[AGENTS.md](AGENTS.md) 是 AI 编码助手在本仓库中遵循的约定。参与贡献请先读 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题按 [SECURITY.md](SECURITY.md) 私下报告。
+技术文档共 4 篇核心契约：[架构约束](docs/architecture.md)、[安全边界](docs/security.md)、[终端不变量](docs/terminal.md)、[开发、测试与发布](docs/dev.md)。[AGENTS.md](AGENTS.md) 是 AI 编码助手在本仓库中遵循的约定。参与贡献请先读 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题按 [SECURITY.md](SECURITY.md) 私下报告。
 
 ## 许可证
 
