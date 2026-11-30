@@ -1,19 +1,13 @@
 import QtQuick
 import SpanTui
 
-// Seam-resize state machine for WorkspaceCanvas. A drag previews in memory
-// (preview* + one accent preview line) and writes WorkspaceLayout exactly
-// once, on release; while a seam is held the transition coordinator runs a
-// local resize so tiles freeze their animations.
 QtObject {
     id: seams
 
-    // Owning WorkspaceCanvas (width, island geometry).
     required property Item canvas
     required property QtObject geometry
 
     property bool seamDragging: false
-    // "left" | "right" edge seams, "column" | "row" grid seams.
     property string seamKind: ""
     property int seamIndex: 0
     property real previewLeftWidth: 0

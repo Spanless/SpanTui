@@ -27,7 +27,6 @@ AppDialog {
             callback(name)
     }
 
-    // Compact identity prompt: sm tier with the accent signature rim.
     size: "sm"
     accentRim: true
     confirmText: dialog.confirmLabel

@@ -28,8 +28,7 @@ Item {
     Connections {
         target: SessionModel
         function onActiveIndexChanged() {
-            // Do not steal focus from editor, dialogs, or chrome on passive
-            // catalog sync. Only retake keys when focus is already in this pane.
+            // Do not steal focus on passive catalog sync; only reclaim when focus is in this pane.
             const win = root.Window.window
             const focus = win ? win.activeFocusItem : null
             if (!focus)

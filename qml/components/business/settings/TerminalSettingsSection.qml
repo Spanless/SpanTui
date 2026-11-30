@@ -4,12 +4,9 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import SpanTui
 
-// Terminal section: shells, then display & execution. Terminal typography
-// lives with the other fonts on the interface section.
 SettingsSection {
     id: root
 
-    // Group: Shells — what a new local terminal starts.
     SectionLabel {
         text: qsTr("Shells")
     }
@@ -23,7 +20,6 @@ SettingsSection {
         AppComboBox {
             Layout.preferredWidth: Theme.fieldMd
             Layout.alignment: Qt.AlignVCenter
-            // A short list of programs: a picker with their icons, not a filter.
             filterable: false
             model: Shells.launchProfiles
             itemTextForIndex: (index, modelData) => modelData.name
@@ -49,7 +45,6 @@ SettingsSection {
 
             title: name
             description: qsTr("Arguments passed to the program when a terminal starts.")
-            // The program path stays visible: two shells may share a name.
             hint: available ? executable
                             : qsTr("Not found: %1. Remove this shell or install the program again.").arg(executable)
             hintTone: available ? "muted" : "warning"
@@ -123,7 +118,6 @@ SettingsSection {
         onAccepted: Shells.addCustomProfileUrl(selectedFile)
     }
 
-    // Group: Terminal Display & Execution
     SectionLabel {
         text: qsTr("Terminal Display & Execution")
     }
@@ -157,7 +151,6 @@ SettingsSection {
             itemTextForIndex: (index, modelData) => qsTr("%1 Hz").arg(modelData)
             suffixText: "Hz"
             currentValue: TerminalSettings.refreshRate
-            // Face shows the bare number; the unit lives in the suffix slot.
             valueText: value => String(value)
             currentIndex: model.indexOf(TerminalSettings.refreshRate)
             parseInput: text => {

@@ -5,11 +5,6 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Terminal color scheme management: the two active slots (dark/light theme),
-// the scheme list with preview strips, and the embedded editor. Built-in
-// schemes are read-only; Edit/Duplicate on them opens the editor in copy
-// mode, user schemes save in place. Both faces are plain section content —
-// the sheet's shared viewport scrolls them.
 SettingsSection {
     id: root
 
@@ -47,8 +42,6 @@ SettingsSection {
         visible: !root.editorOpen
         spacing: Theme.spaceMd
 
-        // Grid row: label 4 + combo 6 + label 4 + combo 6 + button 4 = 24.
-        // Combos fill their cell — the grid, not the content, owns the width.
         GridRow {
             Layout.fillWidth: true
             gutter: Theme.spaceMd
@@ -140,8 +133,6 @@ SettingsSection {
                     Layout.fillWidth: true
                     spacing: Theme.spaceMd
 
-                    // Preview strip: scheme background with the 16 ANSI
-                    // slots and a default-foreground sample.
                     CrispSurface {
                         devicePixelRatio: root.renderDpr
                         radius: Theme.radiusSm

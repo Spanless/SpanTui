@@ -4,21 +4,13 @@ import QtQuick
 import QtQuick.Controls
 import SpanTui
 
-// Workspace canvas: left zone, center tile grid ("island"), right dock and
-// the seams between them. Geometry, seam resizing and tile drag-and-drop
-// live in CanvasGeometry / CanvasSeamController / TileDragController; this
-// file only lays the layers out.
 Item {
     id: root
 
     property bool interactionAnimationsEnabled: true
     readonly property bool resizeActive: seams.seamDragging
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
-    // Flush pane grid: zones and tiles meet on single hairline seams owned by
-    // each tile's right/bottom edge — no floating card, no ambient gutters.
     readonly property real hairline: PixelGrid.hairline(renderDpr)
-    // Canvas layer order (one sibling stack): zone slots → grid seams →
-    // edge handles → perimeter hairlines → seam preview → drop target → ghost.
     readonly property int layerSlot: 1
     readonly property int layerColumnSeam: 20
     readonly property int layerRowSeam: 21
@@ -27,11 +19,8 @@ Item {
     readonly property int layerDragPreview: 35
     readonly property int layerDropTarget: 40
     readonly property int layerDragGhost: 50
-    // A floating side (window too narrow to dock it) slides in over the
-    // canvas, above everything the canvas draws; the title bar stays above.
     readonly property int layerOverlayCatcher: 60
     readonly property int layerOverlay: 61
-    // The canvas share a floating side may cover.
     readonly property real overlayMaxShare: 0.85
     readonly property bool overlayOpen: WorkspaceLayout.leftOverlayOpen || WorkspaceLayout.rightOverlayOpen
     readonly property real islandX: WorkspaceLayout.leftWidth
@@ -76,8 +65,6 @@ Item {
         return Math.min(panelWidth, Math.round(root.width * root.overlayMaxShare))
     }
 
-    // Focus moves into an opened overlay (so Esc reaches it) and back to
-    // where it was when the overlay closes.
     readonly property string openOverlay: WorkspaceLayout.leftOverlayOpen ? "left"
                                           : WorkspaceLayout.rightOverlayOpen ? "right" : ""
     property Item focusBeforeOverlay: null
@@ -93,9 +80,6 @@ Item {
         }
     }
 
-    // Under an open overlay: a press anywhere else on the canvas closes it
-    // and goes no further. The title bar is above the canvas, so its side
-    // toggles keep working as toggles.
     MouseArea {
         anchors.fill: parent
         z: root.layerOverlayCatcher
@@ -128,8 +112,6 @@ Item {
         strokeEnabled: false
     }
 
-    // Docked, a side is a column of the canvas; floating, the same item
-    // (and the same tiles in it) slides in from its edge as an overlay.
     FocusScope {
         id: leftSlot
         readonly property bool floating: WorkspaceLayout.leftFloating
@@ -231,7 +213,6 @@ Item {
                     }
                 }
 
-                // Grid seam preview (column / row drags), island-local.
                 PixelLine {
                     visible: seams.seamDragging && (seams.seamKind === "column"
                                                     || seams.seamKind === "row")
@@ -316,7 +297,6 @@ Item {
         onClicked: WorkspaceController.toggleSidePanel("left")
     }
 
-    // Edge seam preview (left / right side drags), canvas-local.
     PixelLine {
         visible: seams.seamDragging && (seams.seamKind === "left" || seams.seamKind === "right")
         z: root.layerDragPreview
@@ -328,9 +308,6 @@ Item {
         lineColor: Theme.accent
     }
 
-    // Window-edge rail: the grid owns the left perimeter seam; tiles and the
-    // right dock own interior plus right/bottom seams, and each zone's top
-    // header owns the aligned horizontal hairline under the shared top band.
     PixelLine {
         anchors.left: parent.left
         anchors.top: parent.top

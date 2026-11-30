@@ -7,8 +7,6 @@ AppComboBox {
     id: root
 
     property string selectedFamily: ""
-    // Family names can legitimately be absent from the filtered list model —
-    // the face still shows the stored family instead of going blank.
     displayText: currentIndex >= 0 && currentIndex < count
                  ? itemTextForIndex(currentIndex, model[currentIndex])
                  : selectedFamily

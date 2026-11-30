@@ -1,10 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Floating palette card for one scheme color. Opens anchored to the swatch
-// that requested it, edits live (colorEdited fires on every change so the
-// editor draft and preview track the drag), and commits on close. The old
-// swatch resets to the color the popup opened with.
 AnchorPanel {
     id: root
 
@@ -12,7 +8,7 @@ AnchorPanel {
     property color value: "#ffffff"
     property color originalColor: "#ffffff"
     property bool alphaEnabled: false
-    // Assigning a hex string here coerces it to a color before decomposition.
+    // Assign hex string to a color property to coerce before channel reads.
     property color coerced: "#ffffff"
     readonly property real planeWidth: 216
     readonly property real planeHeight: 132
@@ -66,8 +62,6 @@ AnchorPanel {
             elide: Text.ElideRight
         }
 
-        // Saturation/value plane: a hue base washed by white (left to right)
-        // and black (top to bottom) composites the classic HSV square.
         Item {
             width: root.planeWidth
             height: root.planeHeight
@@ -123,7 +117,6 @@ AnchorPanel {
             }
         }
 
-        // Hue strip.
         Item {
             width: root.planeWidth
             height: root.barHeight
@@ -172,8 +165,6 @@ AnchorPanel {
             }
         }
 
-        // Opacity strip; the mid-gray base stands in for a checkerboard so
-        // transparency reads without a pattern dependency.
         Item {
             visible: root.alphaEnabled
             width: root.planeWidth
@@ -231,7 +222,6 @@ AnchorPanel {
             spacing: Theme.spaceMd
 
             CrispSurface {
-                // Original color; clicking it reverts the live edit.
                 width: 36          // style-ok: color swatch
                 height: 24         // style-ok: color swatch
                 radius: Theme.radiusXs
@@ -278,7 +268,7 @@ AnchorPanel {
                 property bool syncing: false
                 function syncFromColor(color) {
                     syncing = true
-                    const full = color.toString() // #aarrggbb
+                    const full = color.toString()
                     text = color.a >= 1 ? full.substring(full.length - 7) : full
                     syncing = false
                 }

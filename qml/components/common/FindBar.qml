@@ -3,19 +3,12 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Floating find bar shared by the file viewer and the terminal: query field,
-// match-case / whole-word / regex toggles (owners without them hide them),
-// a match counter and previous / next / close. The owner runs the search and
-// feeds back `matchCount`, `currentIndex` and `valid`; the bar only reports
-// intent. Enter / Shift+Enter step to the next / previous match, Escape closes.
 Item {
     id: root
 
     property bool valid: true
     property int matchCount: 0
-    // 1-based selected match, 0 when the owner tracks no selection.
     property int currentIndex: 0
-    // The count is not final (capped, or still counting); it shows "N+".
     property bool truncated: false
     property bool matchOptionsVisible: true
     readonly property alias text: searchField.text
@@ -25,7 +18,6 @@ Item {
     signal nextRequested(bool backwards)
     signal closeRequested()
 
-    // Focuses the field; a non-empty `seed` replaces the query first.
     function focusSearch(seed) {
         if (seed !== undefined && seed.length > 0)
             searchField.text = seed
@@ -38,8 +30,6 @@ Item {
                           matchOptions.isChecked("word"), matchOptions.isChecked("regex"))
     }
 
-    // The field takes the standard input tier: a compact one clips the
-    // primary-size query text.
     implicitHeight: PixelGrid.snapSize(Theme.sizeMd + Theme.spaceSm * 2, renderDpr)
 
     PopupSurface {

@@ -1,8 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Shared non-modal popup exit: fast fade with a slight shrink, mirroring the
-// entrance. Modal dialogs own the richer slide+pop recipe in AppDialog.
 Transition {
     enabled: !Appearance.reduceMotion
     ParallelAnimation {

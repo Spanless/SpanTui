@@ -1,17 +1,9 @@
 import QtQuick
 import SpanTui
 
-// One ref decoration chip (branch / remote / tag) shared by the history rows
-// and the commit hover card. Per-kind hue: local branches take the accent
-// lane, remotes read blue, tags purple, the "+N" overflow chip stays muted.
-// HEAD pins a solid ring of the same hue instead of the soft stroke. A local
-// branch may carry `remotes` (names of remotes whose same-named branch
-// points at the same commit); they trail the label in a quieter tone.
 CrispSurface {
     id: badge
     required property var ref
-    // Surface the chip sits on; the tint mixes from it so the chip reads
-    // the same on a pane row and on a floating card.
     property color baseColor: Theme.plate
 
     readonly property var remotes: ref.remotes || []

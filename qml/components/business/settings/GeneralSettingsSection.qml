@@ -3,11 +3,9 @@ import QtQuick.Layouts
 import QtQuick.Window
 import SpanTui
 
-// General section: appearance & window plus application updates.
 SettingsSection {
     id: root
 
-    // Group: Appearance & Window
     SectionLabel {
         text: qsTr("Appearance & Window")
     }
@@ -16,8 +14,6 @@ SettingsSection {
         title: qsTr("Language")
         description: qsTr("Choose the display language. Changes apply immediately to all interface components.")
 
-        // Each language is named in itself, not translated, so it can be
-        // found whatever the current language is.
         AppComboBox {
             id: languageBox
 
@@ -67,13 +63,10 @@ SettingsSection {
         }
     }
 
-    // Group: Application Updates
     SectionLabel {
         text: qsTr("Application Update")
     }
 
-    // Local updates (Developer settings) replace the GitHub channel
-    // entirely, so the section says which source is in use.
     SettingRow {
         title: qsTr("Update source")
         description: qsTr("SpanTui updates from the latest stable release published on GitHub. Turning on local updates in Developer settings replaces it with a local build folder.")
@@ -95,7 +88,6 @@ SettingsSection {
         }
     }
 
-    // Only an installed copy runs the installer (UpdateService.canInstall).
     SettingRow {
         visible: AppUpdate.canInstall
         title: qsTr("Apply updates automatically")
@@ -114,11 +106,6 @@ SettingsSection {
                      ? AppUpdate.statusMessage
                      : qsTr("Compare this installation with the configured update source.")
 
-        // One stateful button: idle "Check" → busy "Checking…" → when the
-        // check finds a newer version it flips to "Update & restart"
-        // (primary; "Download" for a copy that cannot install) until the
-        // update is applied or the source changes. While the update installs
-        // it reopens the progress card.
         ChromeButton {
             Layout.alignment: Qt.AlignVCenter
             kind: AppUpdate.updateAvailable ? "primary" : "secondary"

@@ -4,10 +4,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// The confirmed update step by step (download or copy, verify, start Setup),
-// each with its own progress. Hiding the card leaves the update running in
-// the sidebar's task row; after a failure it shows why until it is closed.
-// SpanTui quits as soon as Setup has started, so success needs no state.
 AppDialog {
     id: root
 
@@ -35,8 +31,6 @@ AppDialog {
                 Layout.fillWidth: true
                 spacing: Theme.spaceMd
 
-                // Finished and running steps carry a badge, the ones still
-                // ahead their number.
                 Item {
                     implicitWidth: Theme.iconSm
                     implicitHeight: Theme.iconSm

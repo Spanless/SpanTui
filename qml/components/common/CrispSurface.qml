@@ -3,14 +3,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import SpanTui
 
-// One RHI quad for analytic rounded fills, rims, and shadows. All metric
-// properties ending in Px are physical pixels; radii remain logical pixels so
-// the visual proportions track the rest of the QML layout.
-// `elevation` pre-fills fill/rim/shadow from the Theme elevation recipes
-// (design-system.md §5); "none" leaves every channel to the caller, and a
-// call site may still override a single channel of a preset. `focusRing`
-// takes over the rim and shadow channels for keyboard/edit focus: accent
-// rim plus a zero-offset accent falloff, replacing the elevation shadow.
 Item {
     id: root
 
@@ -21,7 +13,6 @@ Item {
     property real bottomRightRadius: radius
     property real bottomLeftRadius: radius
 
-    // "none" | "sunken" | "raised" | "floating"
     property string elevation: "none"
     readonly property bool _sunken: elevation === "sunken"
     readonly property bool _raised: elevation === "raised"
@@ -49,8 +40,7 @@ Item {
                                 : _raised ? Theme.shadowRaised
                                 : _floating ? Theme.shadowFloating
                                 : "transparent"
-    // Gaussian sigma in physical pixels; visible falloff is roughly 3x this
-    // value, so callers must not treat it as a CSS box-shadow blur radius.
+    // Gaussian sigma in physical px (~3x visible falloff, not CSS blur radius).
     property real shadowBlurPx: focusRing ? Theme.focusRingBlurPx
                                 : _raised ? Theme.raisedShadowBlur * devicePixelRatio
                                 : _floating ? Theme.floatingShadowBlur * devicePixelRatio
@@ -65,12 +55,8 @@ Item {
     readonly property real shadowPaddingPx: shadowEnabled
                                                  ? Math.ceil(shadowBlurPx * 3 + Math.abs(shadowOffsetYPx))
                                                  : 0
-    // The quad reaches one physical pixel past the shape (and its shadow).
-    // The shader snaps each edge to the nearest pixel boundary; a far edge
-    // on an exact half pixel (an odd logical coordinate at 150%) rounds
-    // outward, and that last pixel row or column lay outside an unpadded
-    // quad, whose bottom/right edge rasterization excludes it — the bottom
-    // and right rim came out thin or missing.
+    // +1 physical px pad: half-pixel far edges (e.g. 150% DPR) round outward past
+    // an unpadded quad, clipping the bottom/right rim.
     readonly property real quadPaddingPx: shadowPaddingPx + 1
     readonly property bool softwareRenderer: GraphicsInfo.api === GraphicsInfo.Software
     readonly property bool fallbackActive: softwareRenderer
@@ -116,8 +102,6 @@ Item {
         fragmentShader: "qrc:/shaders/crisp_surface.frag.qsb"
     }
 
-    // Capability fallback, not a second outline. It is instantiated only when
-    // the software scene graph is active or the baked shader failed to load.
     Loader {
         anchors.fill: parent
         active: root.fallbackActive && (root.fillEnabled || root.strokeEnabled)

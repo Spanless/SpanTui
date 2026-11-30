@@ -3,14 +3,11 @@ pragma Translator: "WorkspaceCanvas"
 import QtQuick
 import SpanTui
 
-// Drag ghost: a floating card centered on the pointer.
 Item {
     required property QtObject dragController
     property real devicePixelRatio: 1
 
     visible: dragController.draggingTileId.length > 0
-    // Ghost card width: fixed so the tile label elides instead of the
-    // preview ballooning with long titles.
     readonly property int ghostW: 220
     width: ghostW
     height: Theme.sizeMd + Theme.spaceSm * 2

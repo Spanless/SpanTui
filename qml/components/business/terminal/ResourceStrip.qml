@@ -4,37 +4,22 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Header resource readout: a single control (load dot, CPU and memory
-// figures, disclosure chevron) that opens the detail panel; the panel's own
-// pin keeps it open. Remote tiles show the server, local tiles the
-// terminal's process tree. Load level: worst metric, elevated from 60 %,
-// high from 85 %.
 Item {
     id: root
 
-    // The host's monitor for a remote tile, null for local.
     property RemoteSystemMonitor server: null
     property string sessionId: ""
     property bool running: false
     property bool focused: false
     property bool pinned: false
-    // Set by the host when its header has no room left for the readout
-    // (measured against fitWidth, never the live width).
     property bool collapsed: false
 
     readonly property bool remote: server !== null
-    // Focus asks for the readout; a pinned panel keeps it (and sampling) on.
     readonly property bool active: running && (focused || pinned)
-    // A collapsed readout neither shows nor samples.
     readonly property bool wanted: active && !collapsed
-    // Figures appear once a sampling round has covered the session (a fresh
-    // local readout would otherwise flash "0 B"). Read off the sample itself,
-    // never a change of its figures: a readout created after sampling began
-    // sees no change, and an idle shell's figures can stay put for minutes.
     readonly property bool sampled: perf.memoryBytes !== undefined
     readonly property bool shown: wanted && (remote ? server.available : sampled)
 
-    // The detail panel is about to open; the host closes its other popups.
     signal detailOpening()
 
     implicitWidth: pill.implicitWidth
@@ -65,13 +50,10 @@ Item {
     function toneOf(level) {
         return level >= 2 ? "danger" : level === 1 ? "warning" : "default"
     }
-    // The detail panel colours a healthy figure too.
     function figureTone(level) {
         return level >= 2 ? "danger" : level === 1 ? "warning" : "success"
     }
 
-    // Short load bar of the detail table: level-coloured fill on a tinted
-    // track of the same hue.
     component LoadBar: Rectangle {
         property real percent: 0
         readonly property color fillColor: root.levelColor(root.levelOf(percent))
@@ -82,7 +64,6 @@ Item {
         color: Theme.withAlpha(fillColor, Theme.fadeSm)
         Rectangle {
             readonly property real share: Math.max(0, Math.min(1, parent.percent / 100))
-            // A small share still shows as a dot rather than an empty track.
             width: share > 0 ? Math.max(parent.height, parent.width * share) : 0
             height: parent.height
             radius: parent.radius
@@ -90,11 +71,6 @@ Item {
         }
     }
 
-    // Label and figure of one header metric, the figure set right after its
-    // label. Its slot is as wide as the first reading and only grows while
-    // the readout shows (`widest`): no room is reserved up front, and a
-    // reading that loses a digit leaves trailing room instead of pulling
-    // the next metric back.
     component Metric: Row {
         id: metric
         property alias label: labelText.text
@@ -126,7 +102,6 @@ Item {
         if (server)
             server.setConsumerVisible(root, wanted)
     }
-    // The panel hangs off the readout: it goes when the readout does.
     function dismiss() {
         pinned = false
         detail.close()
@@ -135,16 +110,8 @@ Item {
         syncConsumers()
         refreshPerf()
     }
-    // The width a host budgets for the readout: its width as last shown,
-    // held while it is hidden. A collapsed readout stops sampling and starts
-    // over at the typical widths, so its live width shrinks; a budget read
-    // off that would fit it again the moment it collapsed, and the header
-    // would flip it in and out on every polish. Until it first shows, the
-    // live width stands in (a never-shown readout has nothing to shrink).
-    // Noted on a later turn of the event loop: `shown` hangs off `collapsed`,
-    // which the host derives from this budget, so a synchronous write from
-    // inside the `shown` (or `perf`) notification would re-enter that very
-    // binding (a binding loop).
+    // Hold last shownWidth so collapsing does not shrink fitWidth and flip-flop the header;
+    // Qt.callLater breaks the synchronous shown -> collapsed -> fitWidth binding loop.
     property real shownWidth: 0
     readonly property real fitWidth: shownWidth > 0 ? shownWidth : implicitWidth
     function noteFitWidth() {
@@ -152,7 +119,6 @@ Item {
             shownWidth = implicitWidth
     }
     onImplicitWidthChanged: Qt.callLater(noteFitWidth)
-    // A hidden readout starts over at the typical widths.
     onShownChanged: {
         if (shown) {
             Qt.callLater(noteFitWidth)
@@ -179,11 +145,7 @@ Item {
             consumedServer.setConsumerVisible(root, false)
     }
 
-    // The session's latest sample; empty until a round has covered it (and
-    // while not wanted, or for a remote tile). Re-read on every round, not
-    // bound: a binding could only subscribe by reading the monitor's figures
-    // into an unused local, and the QML compiler drops such a read — the
-    // readout then never saw a sample.
+    // Refreshed imperatively per sample: qmlcachegen drops unused-local dependency reads in bindings.
     property var perf: ({})
     function refreshPerf() {
         perf = wanted && !server && sessionId.length > 0 ? ResourceMonitor.sessionMetrics(sessionId) : ({})
@@ -199,11 +161,8 @@ Item {
     readonly property int cpuLevel: levelOf(cpuPercent)
     readonly property int memoryLevel: levelOf(memoryPercent)
     readonly property int level: Math.max(cpuLevel, memoryLevel)
-    // The server's memory reads as a share; a terminal's as its size.
     readonly property string memoryText: remote ? formatPercent(memoryPercent) : formatMemory(memoryBytes)
 
-    // One click target: hover and pressed fill cover the dot, both figures
-    // and the chevron.
     ChromeButton {
         id: pill
         size: "sm"
@@ -247,8 +206,6 @@ Item {
             }
             Icon {
                 anchors.verticalCenter: parent.verticalCenter
-                // Points up while the detail is open: a separate glyph, not a
-                // rotation — PixelSnap leaves a rotated icon off the grid.
                 name: detail.opened ? "chevron-up" : "chevron-down"
                 size: pill.iconSize
                 color: pill.fg
@@ -259,9 +216,6 @@ Item {
         }
     }
 
-    // Width probes: never shown (an invisible item takes no layout slot),
-    // they measure the widest reading in its own font for the detail
-    // table's right-aligned columns.
     readonly property string widestPercent: formatPercent(100)
     readonly property string widestMemory: qsTr("%1 GB").arg("88.88")
     readonly property string widestRate: formatRate(888.8 * 1024)
@@ -275,36 +229,24 @@ Item {
 
     AnchorPopup {
         id: detail
-        // As wide as its figures, and only ever wider while open: detail
-        // text that shrinks between samples must not pull the edge back.
         property real widest: 0
         popupWidth: Math.max(widest, Math.ceil(table.implicitWidth))
         heading: root.remote ? qsTr("Server resources") : qsTr("Terminal resources")
         alignRight: true
-        // Sized by its content binding rather than a snapshot at open: rows
-        // appear (network, disk) as the first readings land.
         autoSizeToContent: false
         width: implicitWidth
         height: implicitHeight
-        // No focus: closing a focused popup returns focus to its opener,
-        // yanking it from the pane whose click closed the panel.
+        // focus: false avoids stealing focus back when an outside click activates another pane.
         focus: false
         closeOnEscape: false
         closeOnOutside: !root.pinned
-        // Per-frame anchor tracking would keep the window rendering for as
-        // long as a pinned panel stays open; it follows samples and window
-        // resizes instead.
         followAnchor: !root.pinned
-        // A pinned panel stays put while the user works elsewhere: popups
-        // and menus opened later always stack above it.
         z: root.pinned ? Theme.zBelow : 0
         onOpening: widest = Math.ceil(table.implicitWidth)
         onPopupClosed: root.pinned = false
         readonly property bool showNetwork: root.remote && root.server.networkAvailable
         readonly property bool showDisk: root.remote && root.server.diskTotalBytes > 0
 
-        // Heading with the pin, then rows: label, figure and a load bar in
-        // the metric's level colour, then the detail.
         contentItem: ColumnLayout {
             id: table
             spacing: Theme.spaceSm
@@ -328,9 +270,6 @@ Item {
                     emphasis: true
                     elide: Text.ElideRight
                 }
-                // Pinned: outside clicks keep the panel, and the tile keeps
-                // sampling after it loses focus. Labelled: a bare pin glyph
-                // in the corner read as a stray mark, not a toggle.
                 ChromeButton {
                     size: "sm"
                     kind: root.pinned ? "selected" : "ghost"
@@ -356,7 +295,6 @@ Item {
                 columnSpacing: Theme.spaceMd
                 rowSpacing: Theme.spaceSm
 
-                // CPU
                 UiText { tone: "muted"; text: qsTr("CPU") }
                 UiText {
                     Layout.minimumWidth: valueProbe.implicitWidth
@@ -372,7 +310,6 @@ Item {
                           ? (root.server.loadAverage.length > 0 ? qsTr("Load %1").arg(root.server.loadAverage) : "")
                           : qsTr("Shell and its child processes")
                 }
-                // Memory
                 UiText { tone: "muted"; text: qsTr("Memory") }
                 UiText {
                     Layout.minimumWidth: valueProbe.implicitWidth
@@ -388,7 +325,6 @@ Item {
                           ? qsTr("%1 / %2").arg(root.formatMemory(root.memoryBytes)).arg(root.formatMemory(root.memoryTotal))
                           : ""
                 }
-                // Network (remote): rates only, no share to show as load.
                 UiText { visible: detail.showNetwork; tone: "muted"; text: qsTr("Network") }
                 Item { visible: detail.showNetwork }
                 Item { visible: detail.showNetwork }
@@ -406,7 +342,6 @@ Item {
                         text: root.remote ? "↑ " + root.formatRate(root.server.txBytesPerSecond) : ""
                     }
                 }
-                // Root filesystem (remote)
                 UiText { visible: detail.showDisk; tone: "muted"; text: qsTr("Disk /") }
                 UiText {
                     visible: detail.showDisk
@@ -432,8 +367,6 @@ Item {
         }
     }
 
-    // A pinned panel does not track its anchor per frame; it re-places
-    // itself when a sample lands or the window resizes.
     function placePinned() {
         if (pinned && detail.opened)
             detail.reposition()
@@ -451,8 +384,7 @@ Item {
             root.placePinned()
         }
     }
-    // Window.window is an Item attached property: read it on root, not
-    // inside the Connections object.
+    // Window.window is an Item attached property: read on root, not inside Connections.
     readonly property Window hostWindow: Window.window
     Connections {
         target: root.hostWindow

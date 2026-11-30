@@ -2,16 +2,9 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Records one key chord for a shortcut binding. Focus arms recording and
-// the next chord is reported through `recorded`; the owner decides whether
-// to accept it, so `sequenceText` only changes through the registry.
-// While recording every key is claimed through ShortcutOverride, so window
-// shortcuts and the sheet's Escape never fire underneath. Escape cancels,
-// Backspace/Delete clears the binding, and plain Tab keeps moving focus.
 UiField {
     id: root
 
-    // Display (native) text of the current binding.
     property string sequenceText: ""
     readonly property bool recording: activeFocus
 
@@ -46,8 +39,7 @@ UiField {
             root.finish()
             return
         }
-        // Finish before reporting: applying a binding rebuilds the owner's
-        // rows, which can destroy this field inside the signal.
+        // Finish before emitting: applying a binding rebuilds rows and may destroy this item.
         if (plain && (event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete)) {
             root.finish()
             root.cleared()

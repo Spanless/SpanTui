@@ -2,11 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Interface section: every font setting. The font set (Appearance.fontPreset)
-// picks the faces of all five groups — UI, auxiliary, hint, viewer and
-// terminal; outside the custom set each group is its size row alone. Only
-// the terminal group warns about a non-monospace face: only the terminal
-// grid needs one.
 SettingsSection {
     id: root
 

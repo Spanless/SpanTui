@@ -7,9 +7,8 @@ ToolTip {
 
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
 
-    // Multi-line hints: wrap plus width clamp; single-line tips stay implicit-sized.
     property bool wrap: false
-    property real maxTextWidth: 0    // 0 = unbounded
+    property real maxTextWidth: 0
     property real minTextWidth: 0
     property int textVPad: Theme.spaceSm
     property real textLineHeight: 1.0
@@ -38,7 +37,6 @@ ToolTip {
         bottomPadding: control.textVPad
     }
 
-    // One text line tall: the popup radiusLg would round it into a pill.
     background: PopupSurface {
         devicePixelRatio: control.renderDpr
         radius: Theme.radiusSm

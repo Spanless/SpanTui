@@ -13,9 +13,6 @@ AppComboBox {
         return String(option.style) + " · " + String(option.weight)
     }
 
-    // Exact match wins; otherwise snap to the nearest listed weight —
-    // the face never falls back to index 0 just because the stored
-    // weight is not offered by the current family.
     function syncCurrentIndex() {
         var best = -1
         var bestDistance = Infinity
@@ -43,9 +40,6 @@ AppComboBox {
     onSelectedWeightChanged: syncCurrentIndex()
     onModelChanged: syncCurrentIndex()
     Component.onCompleted: syncCurrentIndex()
-    // Echo the pick immediately — the app-state round trip re-syncs via
-    // selectedWeight anyway, but the face must never look like the click
-    // was ignored while that settles.
     onActivated: index => {
         if (index >= 0 && index < count)
             currentIndex = index

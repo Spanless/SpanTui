@@ -8,7 +8,6 @@ Item {
     required property GitRepository repository
     readonly property GitRepository gitRepository: repository
 
-    // "diff" | "history" — owned by the dock's segmented switch.
     property string section: "diff"
 
     ColumnLayout {
@@ -19,9 +18,8 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: root.gitRepository !== null
-            // Persistent pages: swapping bodies through a Loader destroys the
-            // old page and can abort in-flight delegate incubation, which
-            // surfaces "Cannot create delegate" warnings as message toasts.
+            // Keep pages alive instead of swapping via Loader: destroying a ListView during
+            // delegate incubation emits "Cannot create delegate" warnings to MessageCenter.
             currentIndex: root.section === "history" ? 1 : 0
 
             GitCommitDiffList {

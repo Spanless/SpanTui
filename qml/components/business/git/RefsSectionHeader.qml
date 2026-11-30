@@ -2,9 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Top-level section header of the branch popup (local, other worktrees,
-// remote, tags): a quiet caption, so the headers rank below the rows they
-// introduce. Toggle is owned by ListItem.expandable.
 ListItem {
     id: root
 

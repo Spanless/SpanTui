@@ -13,13 +13,9 @@ ApplicationWindow {
     minimumWidth: 980  // style-ok: window default geometry
     minimumHeight: 640  // style-ok: window default geometry
     flags: Qt.Window | Qt.FramelessWindowHint
-    // The title band is drawn under the system title bar (macOS traffic
-    // lights), so the content is not inset by its safe area.
     topPadding: 0
     visible: false
     title: Qt.application.displayName || qsTr("SpanTui")
-    // Solid workspace paper. Panels and panes sit flush on it and carry the
-    // hairline grid themselves; there is no ambient or material layer below.
     color: Theme.surfaceBase
     font: Appearance.uiFont(Appearance.uiFontSize, Appearance.fontRevision)
 
@@ -35,10 +31,7 @@ ApplicationWindow {
 
     property alias projectFolderDialog: projectFolderDialog
 
-    // Top-level view switch: "workspace" shows the canvas; "settings" opens
-    // the modal Settings sheet over the window overlay.
     property string page: "workspace"
-    // Screenshot-harness hook staged by the workspace-shot driver after load.
     property string shotRightPage: ""
     onShotRightPageChanged: {
         if (shotRightPage.length > 0) {
@@ -47,11 +40,8 @@ ApplicationWindow {
         }
     }
 
-    // Sidebar rows anchor the app popups: the rail sits at the bottom-left,
-    // so both popups flip open above their anchor row.
     function openInbox(item) { messagePopup.openBelow(item) }
     function openTaskPopup(item) { taskPopup.openBelow(item) }
-    // The first worktree asks for the default worktree folder first.
     function openNewWorktree(projectPath) {
         if (WorkspaceSettings.worktreeRoot.length === 0)
             worktreeRootDialog.openFor(projectPath)
@@ -87,8 +77,6 @@ ApplicationWindow {
             return
         const from = AppUpdate.currentVersion || qsTr("current")
         const to = AppUpdate.availableVersion || qsTr("newer build")
-        // Only an installed copy runs the installer; the others get the
-        // update by hand from the release page or the local folder.
         if (!AppUpdate.canInstall) {
             updateConfirmDialog.openFor(
                 qsTr("Download the update?"),
@@ -115,9 +103,7 @@ ApplicationWindow {
         }
     }
 
-
     function requestUpdate() {
-        // A running update reopens its progress card.
         if (AppUpdate.applying) {
             updateProgressDialog.open()
             return
@@ -134,9 +120,6 @@ ApplicationWindow {
         AppUpdate.checkNow(false)
     }
 
-
-    // The window's commands: the system menu bar runs them where there is one
-    // (macOS), window shortcuts elsewhere — never both, so a chord runs once.
     AppCommands {
         id: appCommands
         window: window
@@ -176,7 +159,6 @@ ApplicationWindow {
         function onPhaseChanged() { window.syncAnimationPolicy() }
     }
 
-
     Component.onCompleted: {
         Theme.animateColors = false
         syncTheme()
@@ -191,11 +173,6 @@ ApplicationWindow {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        // Transparent chrome overlay on top of the workspace's top header band
-        // (y = 0..topBarHeight). Holds window-anchored controls (macOS traffic
-        // lights via the system, SidebarToggles, and Windows WindowControls)
-        // while Sidebar, top-row center tiles and RightDock share one aligned
-        // header row directly below.
         readonly property rect captionRect: WindowChrome.captionButtonsRect
         readonly property bool hasSystemCaption: captionRect.width > 0
         readonly property bool captionShown: hasSystemCaption && window.visibility !== Window.FullScreen
@@ -239,9 +216,6 @@ ApplicationWindow {
         interactionAnimationsEnabled: window.interactionAnimationsEnabled
     }
 
-    // Settings is a modal sheet, not a tile: the Loader instantiates it on
-    // demand and opens it over the window overlay; the canvas stays alive
-    // and visible under the scrim, so pane state survives untouched.
     Loader {
         id: settingsPageLoader
         anchors.left: parent.left
@@ -278,8 +252,7 @@ ApplicationWindow {
         id: updateProgressDialog
         z: Theme.zModal
     }
-    // Worktree dialogs live here, not in a sidebar tile: a sidebar may be
-    // closed (or shown twice) while a Git command answers.
+    // Hosted at window scope: a sidebar tile can close while a Git command is in flight.
     WorktreeRootDialog {
         id: worktreeRootDialog
         z: Theme.zModal
@@ -293,7 +266,6 @@ ApplicationWindow {
         id: worktreeForceDialog
         z: Theme.zModal
     }
-    // ssh/sftp password, passphrase and host-key questions for remote hosts.
     SshPromptDialog {
         z: Theme.zModal
     }
@@ -317,8 +289,6 @@ ApplicationWindow {
         function onApplyStarted() { updateProgressDialog.open() }
     }
 
-    // Git refused to delete a worktree (changes, untracked files): offer
-    // the forced removal with the reason it gave.
     Connections {
         target: WorkspaceController
         function onWorktreeDeleteFailed(projectPath, error) {

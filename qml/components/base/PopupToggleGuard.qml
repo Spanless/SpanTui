@@ -1,8 +1,7 @@
 import QtQuick
 
-// CloseOnPressOutside closes on the press; the same click then reaches the
-// trigger and would reopen. A Timer, not recursive Qt.callLater: destruction
-// mid-press must cancel the wait, not run closures on a dead context.
+// CloseOnPressOutside closes on press before the same click hits the trigger; a Timer
+// (not recursive Qt.callLater) cancels cleanly if destroyed mid-press.
 QtObject {
     id: root
 
@@ -35,8 +34,7 @@ QtObject {
 
     property int _cleanTicks: 0
 
-    // Two released reads: the first can precede the re-delivered press.
-    // A named property because QtObject has no default property.
+    // Two released ticks (first can precede re-delivered press); named because QtObject lacks a default property.
     property Timer _disarmPoll: Timer {
         interval: 16
         repeat: true

@@ -3,16 +3,12 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import SpanTui
 
-// Creates a worktree of a main project on a new branch. The location follows
-// `<worktree root>\<project>\<name>` until it is edited by hand; the base
-// branch defaults to the project's current branch.
 AppDialog {
     id: dialog
 
     property string projectPath: ""
     property var branches: []
     property bool loadingBranches: false
-    // The location was typed or picked; the name no longer drives it.
     property bool locationEdited: false
 
     readonly property string name: nameField.text.trim()
@@ -137,8 +133,6 @@ AppDialog {
         wrapMode: Text.WordWrap
     }
 
-    // Picks the folder the worktree goes into; its own folder is named
-    // after the worktree inside it.
     FolderDialog {
         id: locationPicker
         title: qsTr("Choose where to create the worktree")
