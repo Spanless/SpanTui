@@ -1,21 +1,5 @@
-# Icon asset lint.
-#
-# UiIconCatalog loads every SVG under assets/icons at startup and fails closed
-# (no icon at all) on a duplicate name, a broken SVG or a broken motion file;
-# a name nothing provides shows an empty icon. Checks (docs/ui/icons.md):
-#   * stem   - every SVG file name (the icon name) is unique;
-#   * svg    - every SVG is well-formed XML rooted at <svg> with at least one
-#              <path d> outside <defs>;
-#   * qml    - every literal `icon: "name"` / `iconName: "name"` in qml/ names
-#              an SVG;
-#   * files  - every icon file-icons.json maps a file, folder, extension or
-#              file name to names an SVG;
-#   * motion - every *.motion.json sits beside the SVG of its name, parses as
-#              a JSON object with parts, and its parts' path/morph name path
-#              ids of that SVG.
-#
-# Usage:  tools\check-icons.ps1
-# Exit:   0 clean, 1 violations found.
+# Icon asset lint: unique SVG stems, valid <svg>/<path d>, QML/file-icons.json refs, motion JSON paths.
+# Usage: tools\check-icons.ps1  (0 clean, 1 violations)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

@@ -1,9 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Deterministic real-window fixture for the D3D11/RHI pixel test. The primary
-// surface uses deliberately high-contrast colors; the second card exercises
-// the production PaneCard composition for visual QA without affecting probes.
 Window {
     id: root
     width: 640
@@ -32,8 +29,7 @@ Window {
         strokeColor: "#f4f7ff"
     }
 
-    // Premultiplied QColor probe. A second RGB*alpha in the shader turns this
-    // half-white swatch visibly dark gray.
+    // Premultiplied QColor probe: a second RGB*alpha multiply turns this dark gray.
     CrispSurface {
         x: 16
         y: 360
@@ -46,9 +42,6 @@ Window {
         strokeEnabled: false
     }
 
-    // Elevation recipes for visual DPI QA (no probes read this strip): a
-    // sunken track holding a concentric raised thumb, a focus ring, and a
-    // floating surface.
     CrispSurface {
         x: 508
         y: 380

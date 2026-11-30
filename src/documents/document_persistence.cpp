@@ -7,7 +7,6 @@
 #include <QSet>
 
 namespace {
-// Same threshold as a large open in document_manager.cpp.
 constexpr qint64 kAsyncReadBytes = 1024 * 1024;
 }
 
@@ -41,7 +40,6 @@ void DocumentManager::restore() {
         document.markdown = isMarkdownPath(document.path);
         if (query.value(3).toBool()) m_activeIndex = m_documents.size();
         if (QFileInfo(document.path).size() >= kAsyncReadBytes) {
-            // Read like a large open, once the model is populated.
             largeDocuments.push_back(document);
         } else {
             const ReadResult disk = readTextFile(document.path);

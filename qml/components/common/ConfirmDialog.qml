@@ -25,6 +25,5 @@ AppDialog {
         root.close()
         if (action) action()
     }
-    // Any other dismissal drops the pending confirmation.
     onClosed: callback = null
 }

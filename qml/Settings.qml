@@ -6,18 +6,13 @@ import QtQuick.Layouts
 import QtQuick.Window
 import SpanTui
 
-// A modal sheet driven by `window.page === "settings"`: the Main.qml Loader
-// opens it and popupClosed resets the page.
 AppPopup {
     id: root
 
     property string activeSection: "general"
 
-    // Page-level sheet size cap: the dialog ladder tops out at 640 and the
-    // settings form needs more room, so the sheet keeps its own named size.
     readonly property int sheetW: 800
     readonly property int sheetH: 720
-    // Form column cap inside the shared viewport.
     readonly property int contentW: 860
 
     anchors.centerIn: Overlay.overlay
@@ -30,8 +25,6 @@ AppPopup {
     padding: Theme.spaceLg
     modal: true
     dimmed: true
-    // While the scheme editor is up, Esc steps back to the scheme list
-    // instead of dismissing the whole sheet.
     closeOnEscape: !colorSchemesPage.editorOpen
 
     Shortcut {
@@ -40,7 +33,6 @@ AppPopup {
         onActivated: colorSchemesPage.closeEditor()
     }
 
-    // Section switches and editor takeovers reopen at the top of the sheet.
     onActiveSectionChanged: sectionView.contentItem.contentY = 0
     Connections {
         target: colorSchemesPage
@@ -52,7 +44,6 @@ AppPopup {
     contentItem: ColumnLayout {
         spacing: Theme.spaceLg
 
-        // Header: title & dynamic subtitle + close button.
         RowLayout {
             Layout.fillWidth: true
             spacing: Theme.spaceMd
@@ -114,7 +105,6 @@ AppPopup {
             opacity: Theme.fadeMd
         }
 
-        // Body: left nav list + vertical seam + content plane.
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -142,7 +132,6 @@ AppPopup {
                         { key: "environment", icon: "cpu",     text: qsTr("Environment") },
                         { key: "developer", icon: "code",      text: qsTr("Developer") }
                     ]
-                    glideHover: true
                     delegate: NavRow {
                         required property var modelData
                         width: ListView.view.width
@@ -167,8 +156,6 @@ AppPopup {
                 Layout.fillHeight: true
                 Layout.leftMargin: colorSchemesPage.editorOpen ? 0 : Theme.spaceLg
 
-                // The only scroll viewport; sections never scroll. It bleeds
-                // through the right padding so the bar sits on the edge.
                 DesktopScrollView {
                     id: sectionView
                     anchors.fill: parent
@@ -182,7 +169,6 @@ AppPopup {
                                         root.contentW)
                         spacing: Theme.spaceLg
 
-                        // Colors Section (Terminal Color Scheme Manager)
                         TerminalColorSchemeSettings {
                             id: colorSchemesPage
                             visible: root.activeSection === "colors"

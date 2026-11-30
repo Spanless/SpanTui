@@ -10,9 +10,7 @@
 namespace span::git {
 namespace {
 
-// Small files only: `.git`, `commondir`, `gitdir` and `HEAD` hold one line.
 constexpr qint64 kPointerFileLimit = 4096;
-// A detached HEAD shows as this many leading digits of its commit.
 constexpr qsizetype kShortCommitDigits = 7;
 
 QString firstLine(const QString &path)
@@ -26,7 +24,6 @@ QString firstLine(const QString &path)
     return QString::fromUtf8(end < 0 ? bytes : bytes.left(end)).trimmed();
 }
 
-// `relative` resolved against `base`; absolute paths stay as they are.
 QString resolved(const QString &base, const QString &relative)
 {
     return QDir::cleanPath(QDir(base).absoluteFilePath(relative));
@@ -38,7 +35,7 @@ QString canonicalDirectory(const QString &path)
     return info.isDir() ? QDir::cleanPath(info.canonicalFilePath()) : QString();
 }
 
-} // namespace
+}
 
 QString mainWorktreeOf(const QString &folder)
 {
@@ -60,7 +57,6 @@ QString mainWorktreeOf(const QString &folder)
         return {};
     }
     const QString commonDir = resolved(gitDir, commonPointer);
-    // A bare repository's linked worktrees have no main worktree.
     if (QFileInfo(commonDir).fileName() != QLatin1String(".git")) {
         return {};
     }
@@ -79,7 +75,6 @@ QList<LinkedWorktree> linkedWorktreesOf(const QString &mainWorktree)
     const QStringList ids = admin.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString &id : ids) {
         const QString entry = admin.filePath(id);
-        // `gitdir` names the worktree's `.git` file.
         const QString gitFile = firstLine(entry + QStringLiteral("/gitdir"));
         if (gitFile.isEmpty()) {
             continue;

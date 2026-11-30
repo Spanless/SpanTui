@@ -10,8 +10,6 @@
 namespace span::platform::dialogs {
 namespace {
 
-// No owner window exists, so the box must not open behind whatever the
-// user was looking at when the launch failed.
 constexpr UINT kErrorStyle = MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST;
 
 int messageBox(const QString &title, const QString &text, UINT buttons)

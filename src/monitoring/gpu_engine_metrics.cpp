@@ -29,6 +29,7 @@ quint32 parseGpuEnginePid(QStringView instanceName)
     return any ? quint32(pid) : 0;
 }
 
+// Peak across parallel engines (not summed) to match Task Manager.
 double gpuPercentForPids(const QVector<GpuEngineReading> &readings, const QSet<quint32> &pids)
 {
     if (pids.isEmpty() || readings.isEmpty()) {

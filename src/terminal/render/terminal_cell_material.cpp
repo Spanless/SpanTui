@@ -19,8 +19,6 @@ namespace span::terminal {
 
 namespace {
 
-// Qt Quick's QT_DF_BASE, QT_DF_BASEDEVIATION, QT_DF_SCALEFORMAXDEV,
-// QT_DF_SCALEFORNODEV and QT_DF_RANGE defaults.
 constexpr float kFieldBase = 0.5f;
 constexpr float kFieldDeviation = 0.065f;
 constexpr float kFieldFullDeviationScale = 0.15f;
@@ -62,10 +60,7 @@ public:
 
     bool updateUniformData(RenderState &state, QSGMaterial *newMaterial, QSGMaterial *) override
     {
-        // std140 block (144 bytes): mat4 modelViewMatrix, mat4 projectionMatrix,
-        // float qt_Opacity, float dpr, float maskSize, float blinkOpacity. The
-        // shader snaps the mesh origin to device pixels between the two
-        // matrices, so they travel apart.
+        // std140 (144B): modelView, projection (kept apart for device-pixel snap), qt_Opacity, dpr, maskSize, blinkOpacity.
         QByteArray *buffer = state.uniformData();
         bool changed = false;
         if (state.isMatrixDirty()) {
@@ -94,7 +89,6 @@ public:
 
     bool updateGraphicsPipelineState(RenderState &, GraphicsPipelineState *state, QSGMaterial *, QSGMaterial *) override
     {
-        // Each channel keeps what is behind it by its own weight.
         state->blendEnable = true;
         state->srcColor = GraphicsPipelineState::One;
         state->dstColor = GraphicsPipelineState::OneMinusSrc1Color;
@@ -111,8 +105,6 @@ private:
         const auto *material = static_cast<TerminalCellMaterial *>(newMaterial);
         TerminalAtlasTexture *page = binding == 1 ? material->mask() : binding == 2 ? material->colors() : nullptr;
         if (!page) return;
-        // Glyphs placed since the last frame reach the texture before the
-        // rows that use them are drawn.
         page->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
         *texture = page;
     }
@@ -125,8 +117,6 @@ TerminalAtlasTexture::TerminalAtlasTexture(std::shared_ptr<const TerminalGlyphAt
     : m_atlas(std::move(atlas)),
       m_page(page)
 {
-    // Distance fields are scaled onto their quads. Bitmap quads cover whole
-    // device pixels and sample texel centres, which filtering leaves exact.
     setFiltering(QSGTexture::Linear);
     setMipmapFiltering(QSGTexture::None);
     setHorizontalWrapMode(QSGTexture::ClampToEdge);
@@ -189,8 +179,7 @@ TerminalCellMaterial::TerminalCellMaterial(TerminalAtlasTexture *mask, TerminalA
 
 bool TerminalCellMaterial::supportsSubpixel(QSGRendererInterface::GraphicsApi api)
 {
-    // Its shader is built for Direct3D only, where dual-source blending is
-    // always there.
+    // Dual-source subpixel shader is built for Direct3D only.
     return api == QSGRendererInterface::Direct3D11 || api == QSGRendererInterface::Direct3D12;
 }
 
@@ -229,7 +218,6 @@ QSGMaterialShader *TerminalCellMaterial::createShader(QSGRendererInterface::Rend
 
 int TerminalCellMaterial::compare(const QSGMaterial *other) const
 {
-    // The two pages of one atlas always go together.
     const auto *rhs = static_cast<const TerminalCellMaterial *>(other);
     const qint64 left = m_mask->comparisonKey();
     const qint64 right = rhs->m_mask->comparisonKey();
@@ -286,7 +274,6 @@ QImage TerminalCellRasterizer::paint(const QVector<TerminalCellVertex> &vertices
     const auto maskTexel = [this, texels](int tx, int ty) {
         return m_mask.constScanLine(std::clamp(ty, 0, texels - 1))[std::clamp(tx, 0, texels - 1)] / 255.0f;
     };
-    // A field's distance between texel centres, filtered as on the GPU.
     const auto distance = [texels, &maskTexel](float u, float v) {
         const float x = u * texels - 0.5f;
         const float y = v * texels - 0.5f;
@@ -310,7 +297,6 @@ QImage TerminalCellRasterizer::paint(const QVector<TerminalCellVertex> &vertices
             x[k] = corner[k]->x * dpr - originX;
             y[k] = corner[k]->y * dpr - originY;
         }
-        // Device pixels a field texel spans, from how far u moves a pixel.
         float fieldScale = 1;
         if (field) {
             const float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
@@ -330,8 +316,6 @@ QImage TerminalCellRasterizer::paint(const QVector<TerminalCellVertex> &vertices
                 ink[2] += weights[k] * corner[k]->b;
                 ink[3] += weights[k] * corner[k]->a;
             }
-            // A field becomes greyscale coverage, as the shader turns it;
-            // then everything is texel times ink.
             float scale[4];
             if (color) {
                 const int tx = std::clamp(int(u * colorTexels), 0, colorTexels - 1);

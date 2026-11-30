@@ -4,14 +4,9 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Shortcuts section: every configurable command from the shortcut registry,
-// grouped by where it applies, plus the fixed keys that cannot be rebound.
-// The registry validates each recording; a rejection stays on that row's
-// hint line until the next attempt.
 SettingsSection {
     id: root
 
-    // Action id -> rejection message for the last attempt on that row.
     property var errors: ({})
     readonly property var catalog: {
         Shortcuts.revision
@@ -33,9 +28,10 @@ SettingsSection {
         case "terminal.paste": return qsTr("Paste")
         case "terminal.previousPrompt": return qsTr("Previous prompt")
         case "terminal.nextPrompt": return qsTr("Next prompt")
+        case "editor.save": return qsTr("Save file")
         case "editor.find": return qsTr("Find in file")
         case "editor.goToLine": return qsTr("Go to line")
-        case "editor.copyLine": return qsTr("Copy current line")
+        case "editor.copyLine": return qsTr("Copy selection or line")
         case "git.copyHash": return qsTr("Copy commit hash")
         }
         return id
@@ -55,9 +51,10 @@ SettingsSection {
         case "terminal.paste": return qsTr("Paste the clipboard into the terminal: text as one bracketed paste, copied files as their paths, an image as the path of a saved copy.")
         case "terminal.previousPrompt": return qsTr("Scroll to the previous shell prompt. Needs shell integration (OSC 133); otherwise the key goes to the terminal.")
         case "terminal.nextPrompt": return qsTr("Scroll to the next shell prompt. Needs shell integration (OSC 133); otherwise the key goes to the terminal.")
-        case "editor.find": return qsTr("Open the find bar in the file viewer.")
-        case "editor.goToLine": return qsTr("Jump to a line number in the file viewer.")
-        case "editor.copyLine": return qsTr("Copy the line under the cursor in the file viewer.")
+        case "editor.save": return qsTr("Write the active document's changes to disk.")
+        case "editor.find": return qsTr("Open the find bar in the editor.")
+        case "editor.goToLine": return qsTr("Jump to a line number in the editor.")
+        case "editor.copyLine": return qsTr("Copy the selection, or the current line when nothing is selected.")
         case "git.copyHash": return qsTr("Copy the hash of the selected commit in the history list.")
         }
         return ""
@@ -67,7 +64,7 @@ SettingsSection {
         switch (group) {
         case "app": return qsTr("Window")
         case "terminal": return qsTr("Terminal")
-        case "editor": return qsTr("File viewer")
+        case "editor": return qsTr("Editor")
         case "git": return qsTr("Git history")
         }
         return group
@@ -82,7 +79,6 @@ SettingsSection {
         root.errors = next
     }
 
-    // A shared chord is allowed: a press runs every bound action that applies.
     function sharedHint(ids) {
         if (!ids || ids.length === 0)
             return ""
@@ -167,7 +163,7 @@ SettingsSection {
                         iconName: "undo"
                         enabled: row.modelData.customized
                         tip: qsTr("Restore default (%1)").arg(row.modelData.defaultNativeText)
-                        // Resetting rebuilds the rows; read the id first.
+                        // Read id before reset: resetting rebuilds the delegate list.
                         onClicked: {
                             const id = row.modelData.id
                             root.setError(id, "")
@@ -185,7 +181,6 @@ SettingsSection {
 
     Repeater {
         model: [
-            // The physical Control key on every keyboard.
             { keys: Shortcuts.nativeMenuBar ? "⌃C" : "Ctrl+C", title: qsTr("Terminal: copy or interrupt"),
               description: qsTr("Copies when text is selected; otherwise sends an interrupt to the running program.") },
             { keys: "Enter / Shift+Enter", title: qsTr("Find bar: next / previous match"),

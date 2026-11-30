@@ -1,9 +1,4 @@
-# libghostty-vt (docs/legal/libghostty-vt.md). Windows: prebuilt for
-# x86_64-windows-gnu by tools/update-libghostty.ps1 and vendored; the
-# Zig-built archive needs only the CRT and ntdll. macOS: built locally for
-# aarch64-macos from the same pinned commit and passed in as
-# SPANTUI_LIBGHOSTTY_VT_LIBRARY; the vendored headers serve both. GLOBAL: the
-# engine's tests include its header too.
+# libghostty-vt: prebuilt static lib on Windows, SPANTUI_LIBGHOSTTY_VT_LIBRARY on macOS; GLOBAL for tests.
 add_library(SpanGhosttyVt STATIC IMPORTED GLOBAL)
 set_target_properties(SpanGhosttyVt PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/vendor/libghostty-vt/include
@@ -94,10 +89,7 @@ if(WIN32)
         platform/windows/win_conpty_process.h
         platform/windows/win_shell_catalog.cpp
     )
-    # Bundled ConPTY (docs/legal/conpty.md). conpty.dll starts the
-    # OpenConsole.exe in its own folder, so both sit next to every executable
-    # of the build tree — the app and the terminal tests run the same console
-    # host as a release; the package step copies them next to SpanTui.exe.
+    # Co-locate conpty.dll + OpenConsole.exe beside build executables (conpty.dll loads sibling OpenConsole.exe).
     foreach(conpty_file conpty.dll OpenConsole.exe)
         configure_file(vendor/conpty/x64/${conpty_file} ${CMAKE_BINARY_DIR}/${conpty_file} COPYONLY)
     endforeach()
@@ -110,15 +102,10 @@ else()
 endif()
 target_link_libraries(SpanTerminal
     PUBLIC SpanCore Qt6::Core Qt6::Gui Qt6::Quick
-    # QRhi uploads only the new part of a glyph atlas texture, and Qt's
-    # distance-field generator gives text glyphs their fields.
     PRIVATE SpanGhosttyVt Qt6::GuiPrivate
 )
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanTerminal)
 
-# Terminal cell shaders (render/terminal_cell_material.cpp). Compiled into the
-# library so every target that draws a terminal, tests included, has them.
 qt_add_shaders(SpanTerminal "spanterminal_shaders"
     BATCHABLE
     PREFIX "/shaders/terminal"
@@ -127,7 +114,7 @@ qt_add_shaders(SpanTerminal "spanterminal_shaders"
         ${CMAKE_SOURCE_DIR}/shaders/terminal_cell.vert
         ${CMAKE_SOURCE_DIR}/shaders/terminal_cell.frag
 )
-# Subpixel text needs dual-source blending; it is drawn on Direct3D only.
+# Subpixel text requires dual-source blending (Direct3D only).
 qt_add_shaders(SpanTerminal "spanterminal_subpixel_shaders"
     NOGLSL
     NOMSL

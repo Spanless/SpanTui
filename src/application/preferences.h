@@ -8,16 +8,12 @@
 
 namespace span::application {
 
-// The preference objects of one process over one settings store. Hosts open()
-// it (the gallery does not and serves defaults) and expose it to QML
-// (runtime/qml_types.h) before creating their QML engine; it must outlive
-// that engine.
+// Must outlive the QML engine.
 struct Preferences final {
     Preferences() = default;
     Preferences(const Preferences &) = delete;
     Preferences &operator=(const Preferences &) = delete;
 
-    // Opens the store, then loads every preference object from it.
     bool open(SettingsStore::Mode mode);
 
     SettingsStore store;
@@ -27,4 +23,4 @@ struct Preferences final {
     Clipboard clipboard;
 };
 
-} // namespace span::application
+}

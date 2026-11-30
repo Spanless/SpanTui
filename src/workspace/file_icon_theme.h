@@ -6,8 +6,6 @@
 #include <QString>
 #include <QStringList>
 
-// Resolves file/folder names to first-party catalog stems (type-cpp, file, …).
-// Associations live in :/icons/file-icons.json. Drawing stays in UiIconCatalog.
 class FileIconTheme final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool ready READ ready CONSTANT FINAL)
@@ -17,11 +15,8 @@ public:
 
     bool ready() const;
 
-    // Restrict resolved stems to this set. Empty set accepts any mapped name.
-    // Workspace startup passes UiIconCatalog::names() so unknown stems fall back.
     void setKnownNames(const QStringList &names);
 
-    // Catalog stem such as "type-cpp" or "folder-open".
     Q_INVOKABLE QString iconName(const QString &name,
                                  bool isDir,
                                  bool expanded = false,

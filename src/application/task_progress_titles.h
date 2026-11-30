@@ -17,4 +17,4 @@ inline QString gitProgressTitle(const QString &operation)
     return QCoreApplication::translate("TaskProgress", "Working");
 }
 
-} // namespace span::application
+}

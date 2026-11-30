@@ -33,20 +33,18 @@ constexpr int kRingSlots = 64;
 constexpr int kRingLineMax = 512;
 constexpr int kPathMax = 1024;
 constexpr int kStackFrames = 48;
-// Room for the handler itself when the fault is a stack overflow.
 constexpr size_t kAltStackBytes = 64 * 1024;
 constexpr int kFatalSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
 
 std::atomic_bool g_installed{false};
 std::atomic_bool g_reported{false};
 
-// Pre-allocated for the signal path, which may not allocate or lock.
+// Pre-allocated for signal handler (no heap/locks).
 char g_latestPath[kPathMax] = {};
 char g_historyPath[kPathMax] = {};
 char g_executablePath[kPathMax] = {};
 
-// Recent Qt log lines — written from the message handler under a mutex; the
-// crash path copies them best-effort without locking.
+// Written under mutex; read lock-free best-effort on crash.
 char g_ring[kRingSlots][kRingLineMax];
 std::atomic<unsigned> g_ringWrite{0};
 std::mutex g_ringMutex;
@@ -71,8 +69,7 @@ void writeCString(int fd, const char *text)
     }
 }
 
-// vsnprintf into a stack buffer: not formally async-signal-safe, but it does
-// not allocate for these plain formats, which is what a crash report needs.
+// vsnprintf into stack buffer avoids allocation for plain formats.
 void writeFmt(int fd, const char *fmt, ...)
 {
     char buffer[1024];
@@ -148,8 +145,6 @@ void signalHandler(int sig, siginfo_t *info, void *)
     char reason[64];
     std::snprintf(reason, sizeof(reason), "POSIX signal %d (%s)", sig, sys_signame[sig]);
     report(reason, info);
-    // Restore the default action and re-raise so the process still ends the
-    // usual way (and the system crash reporter sees it).
     struct sigaction fallback{};
     fallback.sa_handler = SIG_DFL;
     sigemptyset(&fallback.sa_mask);
@@ -196,7 +191,6 @@ void install(const QString &logDirectory)
     uint32_t executableSize = sizeof(g_executablePath);
     if (_NSGetExecutablePath(g_executablePath, &executableSize) != 0) g_executablePath[0] = '\0';
 
-    // Startup breadcrumb so we know the handler armed and where reports go.
     {
         QFile breadcrumb(history);
         if (breadcrumb.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
@@ -210,7 +204,7 @@ void install(const QString &logDirectory)
 
     std::set_terminate(terminateHandler);
 
-    // Allocated once and never freed: it must outlive any fault.
+    // Intentionally leaked: sigaltstack must outlive any fault.
     stack_t altStack{};
     altStack.ss_sp = std::malloc(kAltStackBytes);
     altStack.ss_size = kAltStackBytes;

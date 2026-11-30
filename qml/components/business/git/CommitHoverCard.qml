@@ -6,8 +6,6 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Opens beside the list so it never covers the rows. The owner keeps it open
-// while `hovered`, so the pointer can reach the card.
 Tip {
     id: card
 
@@ -28,20 +26,15 @@ Tip {
     readonly property bool previewReady: preview.hash === hash && hash.length > 0
     readonly property var coAuthors: previewReady ? (preview.coAuthors || []) : []
     readonly property string body: previewReady ? (preview.body || "") : ""
-    // Folded body shows a few lines; expanded, the full text scrolls inside
-    // a viewport of expandedBodyLines. Each commit starts folded.
     property bool bodyExpanded: false
     readonly property int collapsedBodyLines: 6
     readonly property int expandedBodyLines: 16
     readonly property int unboundedBodyLines: 2147483647
-    // Evaluated whenever the anchor row changes; the dock does not move
-    // while the pointer sits on it.
     readonly property bool roomLeft: row
         ? row.mapToItem(null, 0, 0).x >= width + gap + margins
         : false
 
-    // Fetch only once the card is actually shown: sweeping the pointer down
-    // the list must not spawn a git process per row passed over.
+    // Defer git fetch until shown so sweeping rows does not spawn a process per row.
     onHashChanged: {
         bodyExpanded = false
         if (opened)
@@ -93,7 +86,6 @@ Tip {
     x: roomLeft ? -width - gap : (row ? row.width + gap : 0)
     y: 0
     width: Theme.dialogMd
-    // A pointer-driven card: it lives exactly as long as the hover does.
     timeout: -1
 
     background: PopupSurface {
@@ -101,8 +93,7 @@ Tip {
         radius: Theme.radiusMd
     }
 
-    // No padding: the hover probe covers the whole card, on an ancestor of
-    // the buttons, which would consume hover before a sibling sees it.
+    // Hover probe sits on an ancestor of the buttons so they cannot shadow it.
     padding: 0
     contentItem: Item {
         implicitHeight: body.implicitHeight + body.anchors.topMargin
@@ -119,7 +110,6 @@ Tip {
             anchors.rightMargin: Theme.spaceLg
             spacing: Theme.spaceMd
 
-            // Who and when.
             Column {
                 width: parent.width
                 spacing: Theme.spaceSm
@@ -174,9 +164,6 @@ Tip {
                 }
             }
 
-            // What: subject, then the body — folded to a few lines, and
-            // once expanded shown in full inside a bounded scroll viewport
-            // so a long message never pushes the card off screen.
             Column {
                 width: parent.width
                 spacing: Theme.spaceSm
@@ -201,8 +188,6 @@ Tip {
                     visible: card.body.length > 0
                     clip: true
                     padding: 0
-                    // Keeps expanded text clear of the overlay bar; it does
-                    // not depend on the height, so it cannot feed back.
                     rightPadding: card.bodyExpanded ? Theme.spaceMd : 0
                     contentWidth: availableWidth
                     wheelLineExtent: lineExtent
@@ -256,7 +241,6 @@ Tip {
                 opacity: Theme.fadeLg
             }
 
-            // How much changed.
             RowLayout {
                 width: parent.width
                 spacing: Theme.spaceMd
@@ -289,7 +273,6 @@ Tip {
                 elide: Text.ElideRight
             }
 
-            // Actions.
             RowLayout {
                 width: parent.width
                 spacing: Theme.spaceSm

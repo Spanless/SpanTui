@@ -24,15 +24,13 @@
 
 int main(int argc, char *argv[])
 {
-    // SSH_ASKPASS helper: answered before any GUI, logging or data-root setup.
+    // Answer SSH_ASKPASS before GUI, logging, or data-root setup.
     if (span::remote::isAskpassInvocation(argc)) {
         return span::remote::runAskpassClient(argc, argv);
     }
 
     span::application::GuiApplication app(argc, argv);
     QGuiApplication::setOrganizationName(QStringLiteral("Span"));
-    // The display name follows the image name, so SpanTui-test and
-    // SpanTui-pre stay distinguishable.
     QGuiApplication::setApplicationName(span::core::kProductName);
     QGuiApplication::setApplicationDisplayName(
         span::core::productImageName());
@@ -44,8 +42,6 @@ int main(int argc, char *argv[])
     const auto internalOptions =
         span::application::runtime::parseInternalLaunchOptions(
             arguments);
-    // A GUI-subsystem process has no console, so a failed start needs a
-    // dialog; automation and offscreen runs must never block on one.
     const QString platform = QGuiApplication::platformName();
     const bool failureDialogs = !internalOptions.headless
         && !internalOptions.isolatedVisualHarness()
@@ -66,7 +62,7 @@ int main(int argc, char *argv[])
         span::terminal::TerminalViewportTrace::setEnabled(*internalOptions.traceViewport);
     }
 
-    // Before the crash handler and launch log create the root.
+    // Before crash handler and launch log create the root.
     const QString legacyRootWarning = span::core::ProductPaths::moveLegacyDefaultRoot();
     crash_handler::install(span::core::ProductPaths::crashLogDirectory());
     span::platform::diagnostics::installLaunchLogging();
@@ -95,15 +91,11 @@ int main(int argc, char *argv[])
 
     span::platform::process::installApplicationContainment();
 
-    // QML types and services are registered declaratively
-    // (application/runtime/qml_types.h).
     const int exitCode = launchOptions.terminalMode
         ? span::application::runtime::runTerminalApplication(
               app, launchOptions, internalOptions.headless)
         : span::application::runtime::runWorkspaceApplication(
               app, launchOptions, internalOptions);
-    // Non-zero means the start never reached a usable window; the reason is
-    // already in the launch log.
     if (exitCode != 0) {
         span::platform::diagnostics::reportLaunchFailure(
             span::platform::diagnostics::LaunchFailure::Start);

@@ -5,10 +5,7 @@
 
 namespace span::workspace {
 
-// Sessions and tiles belong to a scope: a local project or a saved SSH host.
-// The stored key is the project's canonical path, or "remote:<host id>". The
-// prefix can never start a Windows absolute path (drive letters are one
-// character), so the two spaces cannot collide.
+// "remote:<id>" cannot collide with Windows paths (drive letters are 1 char).
 class Scope final {
 public:
     enum class Kind { None, Project, RemoteHost };
@@ -28,9 +25,7 @@ public:
     bool isEmpty() const { return m_kind == Kind::None; }
     bool isProject() const { return m_kind == Kind::Project; }
     bool isRemoteHost() const { return m_kind == Kind::RemoteHost; }
-    // "" unless the scope is a project.
     QString projectPath() const { return isProject() ? m_id : QString(); }
-    // "" unless the scope is a remote host.
     QString hostId() const { return isRemoteHost() ? m_id : QString(); }
     QString key() const { return isRemoteHost() ? kRemotePrefix + m_id : m_id; }
 
@@ -46,4 +41,4 @@ private:
     QString m_id;
 };
 
-} // namespace span::workspace
+}

@@ -2,24 +2,18 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Settings form item inside a SettingsSection. The fixed-width label cell
-// lines every row's control up on one edge. The row owns only a bottom pad;
-// `hint` renders inside it, so a note never moves the control.
 Item {
     id: root
 
     property string title: ""
     property string description: ""
-    // Under-control note line: "" hides it.
     property string hint: ""
-    // "muted" | "warning" | "danger" | "success" — UiText tone names.
     property string hintTone: "muted"
     default property alias content: slot.data
 
     Layout.fillWidth: true
 
-    // A taller hint font grows the pad, only while a hint shows: an empty
-    // Text still reports one line of height.
+    // Gate on hint.length: an empty Text still reports one line of implicitHeight.
     readonly property int hintBand:
         Math.max(Theme.spaceLg,
                  hint.length > 0 ? hintText.implicitHeight + 2 : 0) // style-ok: 1px air above/below the hint text
@@ -75,7 +69,6 @@ Item {
             id: controlCol
             hug: true
 
-            // Not a Column: a positioner measures only children it places.
             Item {
                 width: parent.width
                 implicitWidth: slot.implicitWidth
@@ -90,8 +83,7 @@ Item {
         }
     }
 
-    // Fades instead of eliding: an elided Text shrinks contentWidth, so
-    // min(contentWidth, cap) would loop.
+    // Fade instead of elide: elided Text shrinks contentWidth and loops min(contentWidth, cap).
     FadeText {
         id: hintText
         visible: root.hint.length > 0

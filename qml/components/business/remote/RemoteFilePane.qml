@@ -5,11 +5,6 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import SpanTui
 
-// Remote file browser in the right dock while a remote terminal is focused:
-// the SFTP-client layout (address bar, toolbar, detail list sorted with
-// folders first) instead of the local project tree. Every listing and
-// mutation goes through RemoteFileModel; this pane keeps only the row
-// selection.
 Item {
     id: root
 
@@ -19,8 +14,6 @@ Item {
     readonly property bool hasModel: fileModel !== null
     readonly property bool connecting: hasModel && fileModel.connectionState === "connecting"
     readonly property bool failed: hasModel && fileModel.connectionState === "failed"
-    // Detail columns appear once the dock is wide enough to keep the names
-    // readable.
     readonly property bool wide: width >= Theme.dialogSm
     readonly property int sizeColumn: Theme.sizeLg * 2
     readonly property int dateColumn: Theme.sizeLg * 3
@@ -107,7 +100,6 @@ Item {
         anchors.fill: parent
         spacing: Theme.spaceSm
 
-        // Toolbar: navigation on the left, file actions on the right.
         RowLayout {
             Layout.fillWidth: true
             Layout.preferredHeight: Theme.sizeSm
@@ -155,8 +147,6 @@ Item {
             }
         }
 
-        // Address bar: the directory being shown; Enter opens a typed path
-        // ("~" is the remote home).
         UiField {
             id: pathField
             Layout.fillWidth: true
@@ -169,8 +159,7 @@ Item {
             placeholderText: root.connecting ? qsTr("Connecting to %1…").arg(root.hostName)
                                              : qsTr("Remote path")
             text: root.hasModel ? root.fileModel.currentPath : ""
-            // Typing keeps the binding; an assignment would cut the field off
-            // from later navigation, so leaving the edit re-binds it instead.
+            // Re-bind on blur instead of assigning: assignment breaks the binding for later navigation.
             function followCurrentPath(): void {
                 text = Qt.binding(function() { return root.hasModel ? root.fileModel.currentPath : "" })
                 focus = false
@@ -194,10 +183,8 @@ Item {
             onDismissed: root.fileModel.clearError()
         }
 
-        // Column header; clicking a column sorts by it, again reverses.
         RowLayout {
             Layout.fillWidth: true
-            // Floor only: a larger aux font grows the header row.
             Layout.minimumHeight: Theme.sizeSm
             Layout.leftMargin: Theme.spaceMd
             Layout.rightMargin: Theme.spaceMd
@@ -250,15 +237,12 @@ Item {
                 onActionTriggered: root.fileModel.reconnect()
             }
 
-            // The list bleeds through the dock's right gutter so its
-            // scrollbar sits on the dock edge; rows keep the gutter.
             DesktopListView {
                 id: fileList
                 anchors.fill: parent
                 anchors.rightMargin: -Theme.spaceMd
                 model: root.fileModel
                 visible: count > 0
-                glideHover: true
 
                 MouseArea {
                     anchors.fill: parent
@@ -345,7 +329,6 @@ Item {
                 }
             }
 
-            // Local files dropped from Explorer upload into this directory.
             DropArea {
                 anchors.fill: parent
                 enabled: root.hasModel && root.fileModel.currentPath.length > 0

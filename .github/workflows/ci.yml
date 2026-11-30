@@ -9,9 +9,7 @@ name: CI
 #   one merge, and keeps dev's compiler cache warm for the pull requests that
 #   branch from it; dev -> master normally reuses that result.
 # A tree that already passed is not tested again (see the `reuse` job).
-# A push to master (the merge of the dev -> master pull request) is a
-# release: once it is tested, the `release` job packages, signs and publishes
-# it (dev release). Policy: docs/workflow/release.md.
+# Push to master packages, signs, and publishes vX.Y.Z (docs/dev.md).
 # Actions are pinned to commit SHAs (the tag in the trailing comment);
 # Dependabot proposes updates (.github/dependabot.yml). Tool versions come
 # from tools/toolchain-versions.json.
@@ -135,19 +133,11 @@ jobs:
       # The build scripts would otherwise move compiles to a server of the
       # repository's own (port, cache folder) and miss the restored cache.
       SPANTUI_SCCACHE: external
-      # CI never needs debug info; without it objects, the cache archive and
-      # links are much smaller (docs/workflow/build.md).
+      # Omit debug info on CI for smaller objects, cache archive, and faster links (docs/dev.md).
       SPANTUI_DEBUG_INFO: 'OFF'
-      # sccache caches compiles, not links: with GNU ld, linking the test
-      # executables against the static project libraries took more than half
-      # of the run. The build scripts find ld.lld in the LLVM the runner image
-      # preinstalls (configure prints "Linker: lld").
+      # sccache caches compiles, not links; ld.lld (runner LLVM) cuts link time.
       SPANTUI_LINKER: lld
-      # rcc writes each file's modification time into the generated qrc
-      # sources, and a fresh checkout has new times every run, so those
-      # objects (the font resource alone compiles 10-16 s) never hit the
-      # compiler cache. A constant time (2000-01-01) makes them reproducible.
-      # Test runs only: the release job builds without it.
+      # Pin rcc mtime (2000-01-01) so generated qrc objects hit sccache across checkouts; release omits it.
       QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
     steps:
       # Two commits deep: a core run diffs the tested merge against its first

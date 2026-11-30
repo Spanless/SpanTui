@@ -9,42 +9,26 @@
 
 #include <functional>
 
-// Read-only Git processes on independent lanes, so a long history read never
-// holds up status polling. One process per lane; a newer request of the same
-// kind (supersede key) replaces the older one, running or waiting.
 class GitLaneScheduler final : public QObject {
     Q_OBJECT
 
 public:
-    // Probe: the branch popup's per-worktree change check, so a slow
-    // worktree never holds up this repository's own reads.
     enum class Lane : int { History = 0, Status, Diff, Peek, DiffBody, Probe, Count };
     Q_ENUM(Lane)
 
     using Completion = std::function<void(bool, const QByteArray &, const QByteArray &)>;
-    // Failure detail for a visible operation whose completion left the
-    // progress open; receives the process stderr.
     using FailureDetail = std::function<QString(const QByteArray &)>;
 
     explicit GitLaneScheduler(FailureDetail failureDetail);
     ~GitLaneScheduler() override;
 
     static Lane laneForOperation(const QString &operation);
-    // Every Git process SpanTui starts: no prompts or editors, English
-    // messages, no optional locks.
     static const QProcessEnvironment &environment();
 
-    // False when nothing was started or queued: an empty directory, or a
-    // silent request that would supersede a visible one of its kind.
     bool run(const QString &directory, const QStringList &arguments,
              const QString &operation, Completion completion, bool reportBusy);
-    // Results of processes running now are reported through
-    // staleLaneFinished instead of their completions.
     void invalidateResults();
-    // True while killed processes are still unwinding.
     bool cancelAll();
-    // Forgets queues, buffered output and busy state; running processes are left
-    // to finish.
     void reset();
 
     quint64 generation() const;
@@ -53,8 +37,6 @@ public:
     QString laneOperation(Lane lane) const;
     bool laneRunning(Lane lane) const;
     bool anyLaneRunning() const;
-    // Silent follow-ons of the running status read should wait for it
-    // instead of chaining.
     bool refreshQueued() const;
     bool outputLimitExceeded(Lane lane) const;
 
@@ -67,7 +49,6 @@ signals:
     void taskStarted(const QString &operation);
     void taskFinished(const QString &operation, span::core::OperationOutcome outcome,
                       const QString &detail);
-    // Empty clears the owner's error.
     void errorReported(const QString &message);
     void requestSuperseded(GitLaneScheduler::Lane lane);
     void staleLaneFinished(GitLaneScheduler::Lane lane);
@@ -84,12 +65,9 @@ private:
     struct LaneState {
         QProcess process;
         Completion completion;
-        // Waiting requests in arrival order, at most one per supersede key.
         QList<PendingGit> queue;
         QByteArray stdoutBytes;
         QByteArray stderrBytes;
-        // The lane's busy task. A queued visible request takes it over while
-        // another process still runs; runningOperation names that process.
         QString operation;
         QString runningOperation;
         bool busy = false;
@@ -103,9 +81,7 @@ private:
 
     struct OperationTraits {
         Lane lane = Lane::Status;
-        // Supersede key; nullptr means the operation name itself.
         const char *kind = nullptr;
-        // The completion, not finishLane, settles the lane's busy flag.
         bool ownsBusy = false;
     };
     static OperationTraits operationTraits(const QString &operation);
@@ -124,7 +100,6 @@ private:
     void startNextQueued(Lane lane);
     void dropQueue(Lane lane, const QString &message);
     static void releaseBuffers(LaneState &lane);
-    // Before a supersede, so busy can never leak.
     void settleSupersededBusy(Lane lane);
     void emitLaneProgressFinished(Lane lane, const QString &operation,
                                   span::core::OperationOutcome outcome, const QString &detail);

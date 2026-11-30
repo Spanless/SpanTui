@@ -1,8 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Expand/collapse affordance for explorer trees. Uses the filled
-// tree-chevron glyph — the 24px stroke chevron vanishes at 16px.
 Item {
     id: root
 

@@ -93,7 +93,7 @@ QString compactJson(const QVariantMap &map)
     return QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(map)).toJson(QJsonDocument::Compact));
 }
 
-} // namespace
+}
 
 TerminalSettings::TerminalSettings(SettingsStore *store, const AppearanceSettings *appearance, QObject *parent)
     : QObject(parent),
@@ -330,4 +330,4 @@ void TerminalSettings::setShellProfiles(const QVariantMap &value)
     emit shellProfilesChanged();
 }
 
-} // namespace span::application
+}

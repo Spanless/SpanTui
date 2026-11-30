@@ -2,8 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Shared disclosure header for grouped tree lists (Git refs, …).
-// Toggle is owned by ListItem.expandable so rapid clicks are not dropped.
 ListItem {
     id: root
 

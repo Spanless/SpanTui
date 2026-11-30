@@ -12,7 +12,7 @@ QString knownFolder(const char *variable, const QString &homeRelative)
     return folder.isEmpty() ? QDir(QDir::homePath()).filePath(homeRelative) : folder;
 }
 
-} // namespace
+}
 
 QString userDataParentDirectory()
 {
@@ -24,4 +24,4 @@ QString legacyDefaultDataRoot()
     return QDir(knownFolder("APPDATA", QStringLiteral("AppData/Roaming"))).filePath(QStringLiteral("Span/SpanTui"));
 }
 
-} // namespace span::core
+}

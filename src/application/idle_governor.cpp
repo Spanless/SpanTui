@@ -26,8 +26,6 @@ void IdleGovernor::setInputTimeoutMs(int ms)
         return;
     }
     m_inputTimeoutMs = ms;
-    // Always store the interval: noteActivity() restarts the timer with it,
-    // even when the change arrived after the input timeout had fired.
     m_inputTimer.setInterval(ms);
     if (m_inputTimer.isActive()) {
         m_inputTimer.start();
@@ -61,8 +59,6 @@ void IdleGovernor::setApplicationActive(bool active)
     }
     m_applicationActive = active;
     if (active) {
-        // Regaining the window counts as activity: the input clock restarts
-        // instead of re-entering idle on a stale timeout.
         noteActivity();
         return;
     }
@@ -100,4 +96,4 @@ void IdleGovernor::recomputeIdle()
     emit idleChanged();
 }
 
-} // namespace span::application
+}

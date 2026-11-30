@@ -2,8 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// File/folder identity glyph for the explorer tree, Git rows and document Tabs.
-// FileIconTheme resolves a catalog stem; color follows the adjacent label.
 Item {
     id: root
 

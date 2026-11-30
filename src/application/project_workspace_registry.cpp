@@ -29,7 +29,7 @@ QString folderName(const QString &canonical)
     return name.isEmpty() ? canonical : name;
 }
 
-} // namespace
+}
 
 ProjectWorkspaceRegistry::ProjectWorkspaceRegistry(QString databasePath,
                                                    QObject *parent)
@@ -136,7 +136,6 @@ QString ProjectWorkspaceRegistry::registeredPath(const QString &path) const
     }
     const Project *found = project(locate(local));
     if (!found) {
-        // A link or differently spelled path to a folder that exists.
         const QString canonical = canonicalProjectPath(local);
         found = canonical.isEmpty() ? nullptr : project(locate(canonical));
     }
@@ -209,9 +208,6 @@ bool ProjectWorkspaceRegistry::addProject(const QString &path)
         return false;
     }
     if (const Project *existing = project(locate(canonical))) {
-        // Re-opening a registered project refreshes its recency so the next
-        // launch orders it first; without this, `order by last_opened` never
-        // changed after the initial insert.
         touchLastOpened(existing->path);
         return true;
     }
@@ -220,7 +216,6 @@ bool ProjectWorkspaceRegistry::addProject(const QString &path)
     added.name = folderName(canonical);
     added.branch = span::git::headLabelOf(canonical);
 
-    // A linked worktree of a registered top-level project goes under it.
     const QString main = span::git::mainWorktreeOf(canonical);
     const Location parent = main.isEmpty() ? Location{} : locate(main);
     if (parent.valid() && parent.worktree < 0) {
@@ -240,7 +235,6 @@ bool ProjectWorkspaceRegistry::addProject(const QString &path)
         return true;
     }
 
-    // A new main project adopts its linked worktrees registered at top level.
     QVector<int> adopted;
     for (int row = 0; row < m_projects.size(); ++row) {
         const Project &candidate = m_projects.at(row);
@@ -323,7 +317,6 @@ bool ProjectWorkspaceRegistry::setExpanded(const QString &projectPath, bool expa
 
 void ProjectWorkspaceRegistry::refreshFolders()
 {
-    // Whether reading the folder again changed `project`.
     const auto reread = [](Project &project) {
         const bool available = QFileInfo(project.path).isDir();
         const QString branch = span::git::headLabelOf(project.path);
@@ -361,10 +354,9 @@ ProjectContext *ProjectWorkspaceRegistry::contextForProject(const QString &proje
     }
     auto *context = new ProjectContext(canonical, m_databasePath, this);
     context->setIdle(m_idle);
-    // Before Git is enabled: a background context must not discover yet.
+    // Set foreground before enabling Git so background contexts do not discover.
     context->setForeground(m_foregroundProjects.contains(canonical));
     context->setGitEnabled(m_gitEnabled);
-    // A checkout in a terminal shows in the project list once Git notices.
     connect(context->gitRepository(), &GitRepositoryService::repositoryChanged, this,
             &ProjectWorkspaceRegistry::refreshFolders);
     m_contexts.insert(canonical, context);
@@ -503,8 +495,6 @@ bool ProjectWorkspaceRegistry::load()
         if (parent.valid() && parent.worktree < 0) {
             m_projects[parent.row].worktrees.append(worktree);
         } else {
-            // Its main project is gone (an older build removed it): listed
-            // at top level until the main project is added again.
             worktree.parentPath.clear();
             m_projects.append(worktree);
         }
@@ -554,7 +544,7 @@ bool ProjectWorkspaceRegistry::upsert(const Project &project)
     query.addBindValue(project.path);
     query.addBindValue(project.name);
     query.addBindValue(project.expanded ? 1 : 0);
-    // A null QString binds as SQL NULL; the column is `not null`.
+    // Empty QString binds as SQL NULL in Qt SQLite; column is NOT NULL.
     query.addBindValue(project.parentPath.isEmpty() ? QStringLiteral("") : project.parentPath);
     if (!query.exec()) {
         emit errorOccurred(query.lastError().text());
@@ -563,4 +553,4 @@ bool ProjectWorkspaceRegistry::upsert(const Project &project)
     return true;
 }
 
-} // namespace span::application
+}

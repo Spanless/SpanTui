@@ -16,7 +16,7 @@ namespace {
 constexpr int kActivePollMs = 10000;
 constexpr int kIdlePollMs = 30000;
 constexpr int kRefreshCoalesceMs = 250;
-} // namespace
+}
 
 GitItemModel::GitItemModel(QObject *parent) : QAbstractListModel(parent) {}
 
@@ -273,28 +273,20 @@ GitRepositoryService::GitRepositoryService(QObject *parent)
     connect(&m_git, &GitLaneScheduler::taskFinished, this, &GitRepositoryService::taskFinished);
     connect(&m_git, &GitLaneScheduler::errorReported, this, &GitRepositoryService::setError);
     connect(&m_git, &GitLaneScheduler::requestSuperseded, this, [this](GitLane lane) {
-        // The superseded history load carried the branch follow-on with it.
         if (lane == GitLane::History)
             m_pendingIncludeBranches = true;
     });
     connect(&m_git, &GitLaneScheduler::staleLaneFinished, this, [this](GitLane lane) {
-        // A switch that deferred discovery past running lanes owes the new
-        // path a discovery pass once the last lane is idle; a stale Status
-        // lane always re-discovers because it just vacated the lane that
-        // discovery itself uses.
         if (lane == GitLane::Status || (m_pendingDiscover && !m_git.anyLaneRunning())) {
             m_pendingDiscover = false;
             discoverProject();
         }
     });
     connect(&m_repositoryAppearWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
-        // Only a .git appearing is worth a discovery pass; ordinary files
-        // coming and going in the project root are not.
         if (m_available || m_projectPath.isEmpty()
             || !QFileInfo::exists(QDir(m_projectPath).filePath(QStringLiteral(".git"))))
             return;
         m_repositoryAppearWatcher.removePaths(m_repositoryAppearWatcher.directories());
-        // In the background, showing the project again discovers it.
         discoverProject();
     });
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &path) {
@@ -309,14 +301,11 @@ GitRepositoryService::GitRepositoryService(QObject *parent)
             &GitRepositoryService::noteWorkTreeChanges);
     m_pollTimer.setInterval(pollIntervalMs());
     connect(&m_pollTimer, &QTimer::timeout, this, [this]() {
-        // While discovery keeps failing (slow mount, dubious ownership fixed
-        // on disk, transient lock) the poll doubles as the retry loop.
         if (!m_available && !m_projectPath.isEmpty()) {
             discoverProject();
             return;
         }
-        // Index, HEAD and ref changes refresh through m_watcher; a poll only
-        // picks up working-tree edits, so a quiet watched tree starts no git.
+        // Skip git status poll when recursive watcher reports no working-tree edits.
         if (!m_workTreeDirty && m_workTreeWatcher.watching()) return;
         scheduleRefresh(false);
     });
@@ -333,7 +322,7 @@ GitRepositoryService::~GitRepositoryService() {
     disconnect(&m_watcher, nullptr, this, nullptr);
     disconnect(&m_repositoryAppearWatcher, nullptr, this, nullptr);
     disconnect(&m_workTreeWatcher, nullptr, this, nullptr);
-    // m_git kills its processes without running their completions.
+    // Disconnect before m_git teardown kills processes.
     disconnect(&m_git, nullptr, this, nullptr);
 }
 
@@ -345,8 +334,6 @@ bool GitRepositoryService::busy() const { return m_git.busy(); }
 
 bool GitRepositoryService::historyViewLoading() const
 {
-    // Overlay only while this surface has nothing to show. Remaining history
-    // chunks and follow-on commit loads must not keep the log unusable.
     return m_history.count() == 0 && m_git.laneBusy(GitLane::History);
 }
 
@@ -424,8 +411,6 @@ void GitRepositoryService::setForeground(bool foreground)
     }
     m_foreground = foreground;
     if (!foreground) {
-        // Running reads finish; nothing new starts until the project shows
-        // again, and that refresh covers whatever changed meanwhile.
         m_pollTimer.stop();
         m_refreshCoalesce.stop();
         m_workTreeWatcher.stop();
@@ -435,8 +420,6 @@ void GitRepositoryService::setForeground(bool foreground)
         return;
     }
     if (!m_available) {
-        // A pending discovery runs once the unwinding lanes are idle; an
-        // ordinary directory stays with its watcher until a .git appears.
         if (!m_pendingDiscover && m_repositoryAppearWatcher.directories().isEmpty()) discoverProject();
         return;
     }
@@ -459,8 +442,6 @@ void GitRepositoryService::setPollIntervalForTesting(int milliseconds)
 
 void GitRepositoryService::watchWorkTree()
 {
-    // The refresh that follows clears the flag; an unwatchable tree keeps
-    // the plain poll.
     m_workTreeDirty = true;
     m_workTreeWatcher.watch(m_repositoryRoot);
 }
@@ -471,7 +452,6 @@ void GitRepositoryService::noteWorkTreeChanges(const QStringList &relativePaths)
         m_workTreeDirty = true;
         return;
     }
-    // Changes inside the git directory are m_watcher's (and our own reads').
     const auto insideGitDirectory = [this](const QString &absolute) {
         for (const QString &gitDir : {m_gitDirectory, m_gitCommonDirectory}) {
             if (gitDir.isEmpty()) continue;
@@ -530,7 +510,6 @@ void GitRepositoryService::rebuildCommitChanges(const QVariantList &staged,
         previousStats.insert(path, qMakePair(map.value(QStringLiteral("additions")).toInt(),
                                              map.value(QStringLiteral("deletions")).toInt()));
     }
-    // Rows keep their last counted stats until the next numstat lands.
     const auto restoreStats = [&previousStats](QVariantMap &item, const QString &path) {
         if (!previousStats.contains(path))
             return;
@@ -581,7 +560,6 @@ void GitRepositoryService::setProjectPath(const QString &path) {
     emit projectPathChanged();
     clearRepository();
     if (m_git.cancelAll() || m_git.busy()) {
-        // Lanes are still unwinding; they owe this path a discovery pass.
         m_pendingDiscover = true;
         return;
     }
@@ -590,15 +568,12 @@ void GitRepositoryService::setProjectPath(const QString &path) {
 }
 
 void GitRepositoryService::discoverProject() {
-    // A background project discovers when it shows again (setForeground).
     if (m_projectPath.isEmpty() || !m_foreground) return;
     runGitAt(m_projectPath,
              {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel"), QStringLiteral("--absolute-git-dir"),
               QStringLiteral("--git-common-dir")},
              kGitOperationDiscover, [this](bool ok, const QByteArray &out, const QByteArray &err) {
                  if (!ok) {
-                     // Other errors (dubious ownership, corruption, a dead git) must
-                     // surface and retry on the poll; a plain directory waits for .git.
                      const QString message = cleanError(err);
                      if (message.contains(QLatin1String("not a git repository"), Qt::CaseInsensitive)) {
                          setError(QString());
@@ -634,8 +609,7 @@ void GitRepositoryService::watchForRepository()
 {
     m_pollTimer.stop();
     QStringList paths{m_projectPath};
-    // `git init` creates .git before filling it: a discovery that raced it
-    // waits for the rest to land inside.
+    // Watch .git dir too so discovery racing `git init` sees subsequent files.
     const QString dotGit = QDir(m_projectPath).filePath(QStringLiteral(".git"));
     if (QFileInfo(dotGit).isDir()) paths.append(dotGit);
     for (const QString &path : paths) {
@@ -677,7 +651,6 @@ void GitRepositoryService::requestBaseContent(const QString &absolutePath) {
 
 bool GitRepositoryService::isSafeGitObjectId(const QString &hash)
 {
-    // 40 hex digits for SHA-1 repositories, 64 for SHA-256 ones.
     static const QRegularExpression re(QStringLiteral("^[0-9a-fA-F]{7,64}$"));
     return re.match(hash).hasMatch();
 }

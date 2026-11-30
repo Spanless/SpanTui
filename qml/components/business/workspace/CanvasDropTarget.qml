@@ -1,7 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Landing-rect preview for a tile drag, drawn inside the center island.
 CrispSurface {
     required property Item canvas
     required property QtObject dragController

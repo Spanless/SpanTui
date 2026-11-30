@@ -40,8 +40,6 @@ bool nearlyEqual(qreal left, qreal right)
     return qAbs(left - right) <= 0.0001;
 }
 
-// Textures and material of one glyph atlas, shared by the unified cell mesh
-// node(s) drawn with it; on the software renderer, its CPU rasterizer instead.
 struct AtlasMaterial {
     std::unique_ptr<TerminalAtlasTexture> mask;
     std::unique_ptr<TerminalAtlasTexture> colors;
@@ -49,9 +47,6 @@ struct AtlasMaterial {
     std::unique_ptr<TerminalCellRasterizer> rasterizer;
 };
 
-// One unified viewport cell mesh node (GPU QSGGeometryNode or software
-// QSGSimpleTextureNode) bound to a single glyph atlas. In steady state there
-// is exactly one node (1 GPU draw call per terminal pane).
 struct CellMeshNode {
     std::shared_ptr<const TerminalGlyphAtlas> atlas;
     QSGGeometryNode *geometryNode = nullptr;
@@ -77,8 +72,6 @@ struct CellMeshNode {
     bool hasVisualChild() const { return geometryNode != nullptr || imageNode != nullptr; }
 };
 
-// Clips to the grid; everything drawn sits in `content`, whose translation is
-// the part of the top row scrolled out. Scrolling within a row moves only it.
 class TerminalSceneNode final : public QSGClipNode {
 public:
     explicit TerminalSceneNode(quint64 sceneGeneration) : sceneGeneration(sceneGeneration)
@@ -110,7 +103,7 @@ public:
 
     ~TerminalSceneNode() override
     {
-        // Nodes must stop referring to shared textures/materials before those die.
+        // Detach child nodes before destroying shared textures/materials.
         for (auto *node : std::as_const(graphicNodes)) {
             graphicsLayer->removeChildNode(node);
             delete node;
@@ -144,7 +137,6 @@ public:
         return found->second;
     }
 
-    // Drops the textures of atlases no cell mesh node shows any more.
     void pruneAtlasMaterials()
     {
         QSet<const TerminalGlyphAtlas *> shown;
@@ -211,7 +203,6 @@ void clearChildren(QSGNode *node)
     }
 }
 
-// One rectangle per highlight on a drawn row.
 void paintHighlights(QSGNode *layer, const QVector<TerminalHighlight> &highlights, qsizetype rowCount, qreal cellWidth,
                      qreal cellHeight, const QColor &color, const QColor &currentColor)
 {
@@ -273,7 +264,6 @@ TerminalSceneGraph::PreeditPlacement TerminalSceneGraph::placePreedit(
 QSGNode *TerminalSceneGraph::sync(QSGNode *oldNode, const PaintState &state, PaintResult &result)
 {
     if (!state.frame || !state.rows || !state.imeComposition) {
-        // Release builds must not dereference a partial paint state.
         return oldNode;
     }
     result = {};
@@ -301,10 +291,6 @@ QSGNode *TerminalSceneGraph::sync(QSGNode *oldNode, const PaintState &state, Pai
     }
     root->setContentOffset(TerminalGlyphGeometry::snap(state.rowOffset, dpr));
 
-    // Assemble all shown rows into one whole-viewport mesh per glyph atlas
-    // (1 QSGGeometryNode / 1 GPU draw call in steady state). Fractional smooth
-    // scroll updates only `content`'s matrix above; GPU blink ticks flip only
-    // the material's `blinkOpacity` uniform with zero vertex upload.
     const qsizetype rowCount = state.rows->size();
     bool rowsChanged = root->shownRows.size() != rowCount || !nearlyEqual(root->cellMeshRowHeight, rowHeight)
         || !nearlyEqual(root->cellMeshDpr, dpr);
@@ -467,7 +453,7 @@ QSGNode *TerminalSceneGraph::sync(QSGNode *oldNode, const PaintState &state, Pai
                 const bool blinkUniformChanged = atlasMat.material->setBlinkVisible(state.blinkVisible);
                 const bool materialSwapped = mesh.geometryNode->material() != atlasMat.material.get();
                 if (materialSwapped) mesh.geometryNode->setMaterial(atlasMat.material.get());
-                // A renderer reads geometry and material as soon as the node is added.
+                // Set geometry and material before inserting node into scene graph.
                 if (added) {
                     root->content->insertChildNodeBefore(mesh.geometryNode, root->cursor);
                 } else {
@@ -510,8 +496,6 @@ QSGNode *TerminalSceneGraph::sync(QSGNode *oldNode, const PaintState &state, Pai
         }
     }
 
-    // Graphics rows are relative to the viewport; the clip spans the drawn
-    // rows in content coordinates.
     const QRectF graphicViewport(0, 0, std::min(state.itemWidth, state.frame->columns * state.cellWidth),
                                  rowCount * state.cellHeight);
     if (state.window

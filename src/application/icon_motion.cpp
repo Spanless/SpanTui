@@ -54,7 +54,6 @@ double bezier(double a, double b, double t) {
     return 3 * a * u * u * t + 3 * b * u * t * t + t * t * t;
 }
 
-// CSS-style cubic-bezier(x1, y1, x2, y2); y may overshoot for Back.
 double ease(Easing easing, double x) {
     struct Curve {
         double x1, y1, x2, y2;
@@ -170,9 +169,7 @@ bool fail(QString *error, const QString &reason) {
     return false;
 }
 
-// Three decimals without trailing zeros. Arc flags are path numbers too, and
-// Qt reads a flag as one digit: "1.000" would shift every later argument and
-// the whole path would fail to parse.
+// Strip trailing zeros: Qt parses SVG arc flags as single digits ("1.000" breaks parsing).
 QString compactNumber(double value)
 {
     QString text = QString::number(value, 'f', 3);
@@ -181,7 +178,7 @@ QString compactNumber(double value)
     return text == QLatin1String("-0") ? QStringLiteral("0") : text;
 }
 
-} // namespace
+}
 
 QString IconMotionSpec::Part::morphPath(double t) const {
     QString out = morphSeparators.value(0);
@@ -570,14 +567,10 @@ bool IconMotionPlayer::atRest(double now) const {
     if (!m_spec) {
         return true;
     }
-    // A finished press no longer counts; held layers do.
     return !m_layers[IconMotionSpec::Hover].running && !m_layers[IconMotionSpec::Active].running;
 }
 
-// Ticks with the animation timer, so it samples once per frame, but reads
-// the wall clock: Qt Quick's default driver advances its time by one vsync
-// of the primary screen per frame, so a window rendering faster than that
-// (a higher-refresh monitor) would play every motion faster.
+// Read wall clock: Qt Quick's default driver steps by primary-screen vsync per frame.
 class IconMotion::Clock final : public QAbstractAnimation {
 public:
     explicit Clock(IconMotion *owner) : QAbstractAnimation(owner), m_owner(owner) {}
@@ -727,8 +720,6 @@ void IconMotion::setReduceMotion(bool reduce) {
     emit reduceMotionChanged();
     m_player.setReducedMotion(reduce);
     if (reduce) {
-        // The player dropped its hover layer; a pending dwell must not
-        // start one either.
         m_hoverDelay->stop();
         m_hoverApplied = false;
     }
@@ -766,7 +757,6 @@ void IconMotion::reload() {
     m_player = IconMotionPlayer(m_spec);
     m_hoverApplied = false;
     m_player.setReducedMotion(m_reduce);
-    // A fresh icon shows the state it was created in; only later changes move.
     m_player.setActive(m_active, m_time, true);
 
     m_parts.clear();

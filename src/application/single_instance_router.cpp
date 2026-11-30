@@ -31,14 +31,11 @@ constexpr int kProtocolVersion = 1;
 constexpr int kInitialProbeMs = 100;
 constexpr int kStartupRaceRetryMs = 3000;
 constexpr int kAcknowledgementTimeoutMs = 1500;
-// Bound on the main thread's wait for the accept thread to start listening.
 constexpr int kListenStartTimeoutMs = 2000;
 constexpr int kListenStartPollMs = 5;
 constexpr int kConnectAttemptMs = 100;
 constexpr int kConnectRetryPauseMs = 25;
-// Same-user local sockets only; still bound the request to limit memory DoS.
 constexpr qsizetype kMaximumRequestBytes = 64 * 1024;
-// Request ids the primary remembers to recognize a retried activation.
 constexpr qsizetype kRememberedRequestIds = 32;
 
 QByteArray requestPayload(const QString &projectPath, const QString &requestId)
@@ -70,7 +67,7 @@ struct ListenResult final {
     QString error;
 };
 
-} // namespace
+}
 
 class SingleInstanceAcceptWorker final : public QObject {
     Q_OBJECT
@@ -88,8 +85,6 @@ public:
 
     void startListening()
     {
-        // The caller holds the instance lock: an endpoint left here belongs
-        // to a primary that is gone.
         QLocalServer::removeServer(m_endpoint);
         if (m_server->listen(m_endpoint)) {
             m_ownsEndpoint = true;
@@ -158,8 +153,6 @@ private:
                     respond(false, QStringLiteral("Unsupported activation request."));
                     return;
                 }
-                // A secondary that saw no acknowledgement resends the same
-                // request; the first copy may already have been served.
                 const QString requestId =
                     object.value(QStringLiteral("requestId")).toString();
                 if (!requestId.isEmpty() && m_recentRequestIds.contains(requestId)) {
@@ -208,8 +201,6 @@ SingleInstanceRouter::SingleInstanceRouter(QObject *parent, QString endpointOver
     if (!endpointOverride.isEmpty()) {
         m_endpointName = std::move(endpointOverride);
     } else {
-        // Data root plus image name: a dev SpanTui-test.exe must not forward
-        // into the installed SpanTui.exe.
         const QByteArray identity =
             (span::core::ProductPaths::root().toLower()
              + QLatin1Char('|')
@@ -247,8 +238,7 @@ void SingleInstanceRouter::stopPrimary()
     connect(acceptThread, &QThread::finished, acceptThread, &QObject::deleteLater);
     if (!QMetaObject::invokeMethod(worker, &SingleInstanceAcceptWorker::stopListening,
                                    Qt::QueuedConnection)) {
-        // A thread which has already stopped cannot service the cleanup command.
-        // Do not destroy its thread-affine objects from the GUI thread.
+        // Never destroy thread-affine server objects from GUI thread after accept thread stops.
         acceptThread->quit();
     }
 }
@@ -259,11 +249,8 @@ bool SingleInstanceRouter::becomePrimary(QString *errorMessage)
         return m_primaryListening.load(std::memory_order_acquire);
     }
 
-    // On Windows QLocalServer creates its pipe instances without
-    // FILE_FLAG_FIRST_PIPE_INSTANCE, so listen() also succeeds while another
-    // process serves the endpoint; elsewhere a crashed primary leaves its
-    // socket file behind. The instance lock makes the primary role exclusive
-    // and lets the holder clear a stale endpoint.
+    // Windows QLocalServer::listen lacks FILE_FLAG_FIRST_PIPE_INSTANCE;
+    // named lock enforces primary exclusivity and guards stale-endpoint removal.
     if (!m_primaryLock.tryAcquire(m_endpointName)) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Another instance owns the single-instance endpoint.");
@@ -271,8 +258,7 @@ bool SingleInstanceRouter::becomePrimary(QString *errorMessage)
         return false;
     }
 
-    // Own the server on a dedicated thread so activations are accepted during
-    // the listen-before-exec cold-start window on the main thread.
+    // Dedicated accept thread handles activations during cold-start before exec().
     const auto result = std::make_shared<ListenResult>();
     m_acceptThread = new QThread(this);
     m_acceptWorker = new SingleInstanceAcceptWorker(span::platform::localEndpointAddress(m_endpointName), result);
@@ -333,9 +319,7 @@ SingleInstanceRouter::ForwardOutcome SingleInstanceRouter::forward(
         }
         return ForwardOutcome::Unreachable;
     }
-    // Only a refused write counts as unreachable. Not waitForBytesWritten():
-    // on Windows it returns false for a write that completed synchronously.
-    // The acknowledgement wait below drives the write.
+    // Skip waitForBytesWritten(): on Windows it returns false for synchronous writes.
     const QByteArray payload = requestPayload(projectPath, requestId);
     if (socket.write(payload) != payload.size()) {
         if (errorMessage) {
@@ -355,8 +339,7 @@ SingleInstanceRouter::ForwardOutcome SingleInstanceRouter::forward(
         }
         if (socket.state() != QLocalSocket::ConnectedState
             && socket.bytesAvailable() == 0) {
-            // The primary died or hung up. Never spin on a dead socket until
-            // the full timeout: that burned a core in the GUI thread.
+            // Break immediately on peer disconnect instead of spinning the GUI thread until timeout.
             break;
         }
         const int remaining =
@@ -371,8 +354,6 @@ SingleInstanceRouter::ForwardOutcome SingleInstanceRouter::forward(
     }
     const qsizetype terminator = response.indexOf('\n');
     if (terminator < 0) {
-        // Connected and wrote, but no acknowledgement yet. Keep this as a
-        // provisional forward so a slow primary does not surface as failure.
         if (errorMessage) {
             errorMessage->clear();
         }
@@ -406,8 +387,6 @@ SingleInstanceRouter::ForwardOutcome SingleInstanceRouter::forward(
 SingleInstanceRouter::StartResult SingleInstanceRouter::startOrForward(
     const QString &projectPath, QString *errorMessage)
 {
-    // Every send of this activation carries one id, so a primary that
-    // served an unacknowledged attempt ignores the retry.
     const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const ForwardOutcome first =
         forward(projectPath, requestId, kInitialProbeMs, errorMessage);
@@ -417,8 +396,6 @@ SingleInstanceRouter::StartResult SingleInstanceRouter::startOrForward(
     if (first == ForwardOutcome::Rejected) {
         return StartResult::Rejected;
     }
-    // The primary may be mid-startup. An unanswered write is not success: it
-    // would drop the activation.
     if (first == ForwardOutcome::Unacknowledged) {
         const ForwardOutcome ackRetry =
             forward(projectPath, requestId, kStartupRaceRetryMs, errorMessage);
@@ -460,6 +437,6 @@ SingleInstanceRouter::StartResult SingleInstanceRouter::startOrForward(
     return StartResult::Failed;
 }
 
-} // namespace span::application
+}
 
 #include "single_instance_router.moc"

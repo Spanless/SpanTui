@@ -14,15 +14,12 @@ struct InternalLaunchOptions {
     QString resourceReportPath;
     bool headless = false;
     bool isolatedWorkspace = false;
-    // Diagnostics: --conpty=system compares against the system console host;
-    // --trace-viewport[=0|1] overrides the build-type default of
-    // TerminalViewportTrace.
     bool systemConPty = false;
     std::optional<bool> traceViewport;
 
-    bool boundaryGallery = false;
-    QString boundaryGalleryShotPath;
-    QString boundaryGalleryTheme = kThemeDark;
+    QString gallery;
+    QString galleryShotPath;
+    QString galleryTheme = kThemeDark;
 
     bool workspaceShot = false;
     QString workspaceShotPath;
@@ -35,13 +32,9 @@ struct InternalLaunchOptions {
     QString workspaceShotFilePath;
     QSize workspaceShotViewport = QSize(1600, 900);
 
-    // Visual harness runs own their data root and never join (or forward to)
-    // the single workspace instance.
-    bool isolatedVisualHarness() const {
-        return boundaryGallery || workspaceShot || isolatedWorkspace;
-    }
+    bool isolatedVisualHarness() const { return !gallery.isEmpty() || workspaceShot || isolatedWorkspace; }
 };
 
 InternalLaunchOptions parseInternalLaunchOptions(const QStringList &arguments);
 
-} // namespace span::application::runtime
+}

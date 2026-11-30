@@ -28,7 +28,6 @@ Item {
 
     onSessionIdChanged: refreshNamedSession()
 
-
     Connections {
         target: TerminalManager
         enabled: root.sessionId.length > 0
@@ -36,8 +35,6 @@ Item {
     }
 
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
-    // Same sizing as the file viewer's find bar: a compact overlay that
-    // covers the right part of the grid, not the whole row.
     readonly property int findBarMaxWidth: 620
     readonly property int findBarMinWidth: 360
 
@@ -60,7 +57,6 @@ Item {
 
     property bool findOpen: false
 
-    // Seeds the query with the first selected line, as editors do.
     function openFind(): void {
         const selected = terminalView.selectedText().split("\n")[0]
         root.findOpen = true
@@ -75,12 +71,7 @@ Item {
         root.focusTerminal()
     }
 
-    // Visual plane under the grid: the opaque scheme backdrop. Default cells
-    // emit no background geometry and reveal this plane; explicit ANSI
-    // backgrounds and reverse video still become opaque cell runs.
-    // A plain non-antialiased Rectangle: edges land on the same physical
-    // pixels as CrispSurface's snap, and an opaque fill takes the renderer's
-    // opaque pass instead of running the SDF shader over the whole grid.
+    // Plain opaque Rectangle: uses the opaque pass instead of running the SDF shader over the grid.
     Rectangle {
         anchors.fill: parent
         visible: root.backgroundEnabled
@@ -88,8 +79,6 @@ Item {
         z: Theme.zBelow
     }
 
-    // Always reserved, so the column count does not change when history
-    // appears.
     Item {
         id: scrollGutter
         anchors.top: parent.top
@@ -113,11 +102,7 @@ Item {
             anchors.bottomMargin: Theme.spaceMd
             orientation: Qt.Vertical
             centered: true
-            // Its own lane covers nothing, so the bar stays shown whenever
-            // there is history to scroll.
             policy: terminalView.scrollbackLines > 0 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
-            // Scrollback is not a Flickable: reveal on the user's own
-            // scrolling, not on output that merely grows the history.
             onTerminalScrollOffsetChanged: pulse()
             readonly property real viewportRows: terminalView.cellHeight > 0
                                                   ? terminalView.height / terminalView.cellHeight : 1
@@ -134,7 +119,6 @@ Item {
                 when: !historyScrollBar.pressed
             }
 
-            // Fractional offsets keep a dragged bar moving the text smoothly.
             onPositionChanged: if (pressed) {
                 const requested = terminalView.scrollbackLines - position * totalRows
                 terminalView.setScrollOffset(Math.max(
@@ -162,9 +146,6 @@ Item {
             session: root.boundSession
             font: Appearance.terminalFont
             foregroundColor: Theme.terminalForeground
-            // This is a semantic reference, not a painted full-pane fill.
-            // Explicit ANSI backgrounds and reverse video still become opaque
-            // cell runs; ordinary default-background cells reveal the plane.
             backgroundColor: Theme.terminalBackdrop
             cursorColor: Theme.terminalCursor
             cursorStyle: TerminalSettings.cursorStyle
@@ -228,7 +209,6 @@ Item {
             height: implicitHeight
             visible: root.findOpen && root.hasActiveSession
             z: Theme.zRaised
-            // libghostty finds literal text only, ASCII letters ignoring case.
             matchOptionsVisible: false
             matchCount: terminalView.searchMatchCount
             currentIndex: terminalView.searchCurrentIndex

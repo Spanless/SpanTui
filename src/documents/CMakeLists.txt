@@ -1,6 +1,6 @@
 add_library(SpanDocuments STATIC
-    code_preview_line_model.cpp
-    code_preview_line_model.h
+    code_viewport_item.cpp
+    code_viewport_item.h
     document_manager.cpp
     document_manager.h
     document_monitoring.cpp
@@ -15,9 +15,10 @@ add_library(SpanDocuments STATIC
     markdown_network_policy.h
     markdown_remote_image_loader.cpp
     markdown_remote_image_loader.h
+    text_buffer.cpp
+    text_buffer.h
 )
 target_link_libraries(SpanDocuments
     PUBLIC SpanCore Qt6::Concurrent Qt6::Gui Qt6::Network Qt6::Quick Qt6::Sql
 )
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanDocuments)

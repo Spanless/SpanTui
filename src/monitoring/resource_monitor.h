@@ -15,14 +15,11 @@ class QTimer;
 
 class ResourceSampleProvider {
 public:
-    // State of the per-process GPU counters behind gpuPercent;
-    // ProviderFailed when the whole sample failed.
     enum class GpuCounterStatus : int {
         NotInitialized = 0,
         Ready = 1,
         QueryFailed = 2,
         ProviderFailed = 3,
-        // The platform has no per-process GPU counters; gpuPercent stays 0.
         Unavailable = 4,
     };
 
@@ -56,28 +53,14 @@ public:
         qint64 elapsedMs) = 0;
 };
 
-// Lightweight, in-process resource sampler for the product UI.  It performs
-// no allocation tracking and writes nothing to disk; the interval is user
-// configurable so it remains a diagnostic instead of a source of idle work.
-// It samples only while active: a new monitor is inactive, and visible
-// metric consumers switch it on through setConsumerVisible(). While
-// IdleGovernor reports the application idle, the effective interval is
-// multiplied by 5; waking resamples immediately.
-//
-// App-wide metrics cover SpanTui itself.  sessionMetrics() also reports the
-// session job (CPU %, GPU %, and private memory): the shell, its console host
-// and every descendant still assigned to that terminal.
 class ResourceMonitor final : public QObject {
     Q_OBJECT
     Q_PROPERTY(double cpuPercent READ cpuPercent NOTIFY metricsChanged FINAL)
     Q_PROPERTY(double gpuPercent READ gpuPercent NOTIFY metricsChanged FINAL)
     Q_PROPERTY(bool idle READ idle NOTIFY idleChanged FINAL)
-    // Installed RAM, the scale for a session's memory load level; 0 unknown.
     Q_PROPERTY(qint64 physicalMemoryBytes READ physicalMemoryBytes CONSTANT FINAL)
 
 public:
-    // The sessions to measure, asked for on the GUI thread at every sampling
-    // round; the host that owns the sessions supplies it.
     using SessionTargetSource = std::function<QVector<ResourceSampleProvider::SessionTarget>()>;
 
     explicit ResourceMonitor(SessionTargetSource targetSource, QObject *parent = nullptr,
@@ -94,11 +77,7 @@ public:
 
     void setIntervalSeconds(int seconds);
     void setIdle(bool idle);
-    // Activation samples at once and starts the timer; deactivation stops
-    // the timer (a sample already in flight still lands).
     void setActive(bool active);
-    // Each consumer showing metrics registers while visible; the monitor is
-    // active while at least one is. A destroyed consumer unregisters itself.
     Q_INVOKABLE void setConsumerVisible(QObject *consumer, bool visible);
     Q_INVOKABLE QVariantMap sessionMetrics(const QString &sessionId) const;
     qint64 physicalMemoryBytes() const { return m_physicalMemoryBytes; }

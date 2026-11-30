@@ -5,8 +5,9 @@ import SpanTui
 Item {
     id: root
 
-    // Search bar floats above the editor surface inside this preview scope.
     readonly property int searchBarZ: 40
+    readonly property int searchBarMaxWidth: 620
+    readonly property int searchBarMinWidth: 360
 
     required property DocumentManager manager
     required property GitRepository repository
@@ -15,158 +16,195 @@ Item {
     property bool searchVisible: false
     property bool gotoVisible: false
     property bool baseRequestPending: true
-    property var highlightLines: ({})
-    property int cursorOffset: -1
+    property int loadedDocumentIndex: -1
+    property string loadedFilePath: ""
+    property int loadedRevision: -1
+    property bool syncingFromManager: false
 
     readonly property string filePath: manager ? manager.pathAt(documentIndex) : ""
-    readonly property string fileName: manager && documentIndex >= 0
-                                       ? manager.activeName : ""
-    readonly property font codeFont: Appearance.editorFont(Appearance.editorFontSize, Appearance.fontRevision)
+    readonly property string displayPath: manager && documentIndex >= 0
+                                          ? manager.activeRelativePath : ""
+    readonly property string encoding: manager && documentIndex >= 0
+                                       ? manager.activeEncoding : "UTF-8"
+    readonly property string lineEnding: manager && documentIndex >= 0
+                                         ? manager.activeLineEnding : "LF"
+    readonly property int contentRevision: manager && documentIndex >= 0
+                                           ? manager.contentRevisionAt(documentIndex) : 0
 
-    function focusPreview() {
-        linesView.forceActiveFocus()
+    function focusPreview(): void {
+        codeViewport.focusViewport()
     }
 
-    function closeSearchUi() {
+    function saveDocument(): void {
+        if (manager && documentIndex >= 0)
+            manager.saveDocument(documentIndex)
+    }
+
+    function undo(): void { codeViewport.undo() }
+    function redo(): void { codeViewport.redo() }
+    function cut(): void { codeViewport.cut() }
+    function copySelection(): void { codeViewport.copySelection() }
+    function pasteClipboard(): void { codeViewport.pasteClipboard() }
+    function selectAll(): void { codeViewport.selectAll() }
+
+    function closeSearchUi(): void {
         searchVisible = false
         gotoVisible = false
+        editorController.clearSearch()
         focusPreview()
     }
 
-    function activeSearch() {
+    function activeSearch(): void {
+        const seed = editorController.selectedText().split("\n")[0]
         searchVisible = true
         gotoVisible = false
-        searchBar.focusSearch()
+        searchBar.focusSearch(seed)
+        if (seed.length > 0)
+            searchBar.emitQuery()
     }
 
-    function openGoto() {
+    function openGoto(): void {
         gotoVisible = true
         searchVisible = false
         searchBar.focusGoto()
     }
 
-    function requestBase() {
+    function requestBase(): void {
         if (baseRequestPending && repository && repository.available
                 && filePath.length > 0) {
             baseRequestPending = false
-            repository.requestBaseContent(filePath)
+            if (manager && manager.gitStatusAt(documentIndex) === "ignored")
+                editorController.clearBaseContent()
+            else
+                repository.requestBaseContent(filePath)
         }
     }
 
-    function rebuildRows() {
+    function syncFromDocument(forceReload: bool): void {
         if (!manager || documentIndex < 0) {
+            loadedDocumentIndex = -1
+            loadedFilePath = ""
+            loadedRevision = -1
             editorController.clearDocument()
             return
         }
+        const rev = manager.contentRevisionAt(documentIndex)
+        const path = manager.pathAt(documentIndex)
+        if (!forceReload && loadedDocumentIndex === documentIndex
+                && loadedFilePath === path && loadedRevision === rev) {
+            return
+        }
+        syncingFromManager = true
+        loadedDocumentIndex = documentIndex
+        loadedFilePath = path
+        loadedRevision = rev
         editorController.clearBaseContent()
         const value = manager.textAt(documentIndex)
         editorController.setText(value)
-        rebuildHighlights()
+        const initialCursor = manager.cursorAt(documentIndex)
+        editorController.setCursorOffset(initialCursor, false)
+        codeViewport.viewportItem.contentX = 0
+        syncingFromManager = false
+
+        baseRequestPending = true
         requestBase()
         Qt.callLater(function() {
-            const initialCursor = manager ? manager.cursorAt(documentIndex) : 0
-            if (initialCursor > 0) {
-                const line = editorController.lineForOffset(initialCursor)
-                const lastNl = value.slice(0, initialCursor).lastIndexOf("\n")
-                const col = lastNl >= 0 ? (initialCursor - lastNl) : (initialCursor + 1)
-                linesView.positionAtLine(line)
-                editorController.setCursorInfo(line, col, 0)
-            } else {
-                linesView.positionAtLine(1)
-                editorController.setCursorInfo(1, 1, 0)
-            }
+            codeViewport.ensureCursorVisible()
         })
     }
 
-    function rebuildHighlights() {
-        highlightLines = editorController.highlightLines()
-    }
-
-    function nextSearch(backwards) {
-        const match = editorController.nextMatch(root.cursorOffset, backwards)
-        if (!match || match.start === undefined)
-            return
-        root.cursorOffset = match.start
-        const line = editorController.lineForOffset(match.start)
-        linesView.positionAtLine(line)
-        editorController.setCursorInfo(line, 1, Number(match.end) - Number(match.start))
-        rebuildHighlights()
-    }
-
-    onFilePathChanged: {
-        baseRequestPending = true
-        Qt.callLater(rebuildRows)
-    }
-    onDocumentIndexChanged: {
-        baseRequestPending = true
-        Qt.callLater(rebuildRows)
-    }
-    Component.onCompleted: Qt.callLater(rebuildRows)
+    onFilePathChanged: Qt.callLater(function() { syncFromDocument(false) })
+    onDocumentIndexChanged: Qt.callLater(function() { syncFromDocument(false) })
+    onContentRevisionChanged: Qt.callLater(function() { syncFromDocument(false) })
+    Component.onCompleted: Qt.callLater(function() { syncFromDocument(true) })
 
     Connections {
         target: root.manager
-        function onActiveDocumentChanged() {
-            // Keep documentIndex declaratively bound to manager.activeIndex;
-            // a command assignment here would silently detach it.
-            root.baseRequestPending = true
-            Qt.callLater(root.rebuildRows)
+        function onActiveDocumentChanged(): void {
+            Qt.callLater(function() { root.syncFromDocument(false) })
+        }
+        function onActiveTextChanged(): void {
+            Qt.callLater(function() { root.syncFromDocument(false) })
         }
     }
     Connections {
         target: repository
-        function onBaseContentReady(path, text, existsInHead) {
-            if (path === root.filePath)
+        function onBaseContentReady(path, text, existsInHead): void {
+            if (path === root.filePath && !(root.manager
+                    && root.manager.gitStatusAt(root.documentIndex) === "ignored"))
                 editorController.setBaseContent(text, existsInHead)
         }
-        function onStatusMapChanged() {
+        function onStatusMapChanged(): void {
             root.baseRequestPending = true
             Qt.callLater(root.requestBase)
         }
-        function onBusyChanged() {
+        function onBusyChanged(): void {
             if (root.baseRequestPending)
                 Qt.callLater(root.requestBase)
         }
     }
 
-    EditorController { id: editorController }
-    Connections {
-        target: editorController
-        function onSearchChanged() { root.rebuildHighlights() }
+    EditorController {
+        id: editorController
+        onContentEdited: (text, cursorOffset) => {
+            if (root.syncingFromManager || !root.manager || root.documentIndex < 0)
+                return
+            root.manager.setDocumentText(root.documentIndex, text, cursorOffset)
+        }
+        onCursorInfoChanged: {
+            if (root.syncingFromManager || !root.manager || root.documentIndex < 0)
+                return
+            root.manager.setDocumentCursor(root.documentIndex, editorController.cursorOffset)
+        }
     }
 
-    TextLinesView {
-        id: linesView
+    CodeViewport {
+        id: codeViewport
         objectName: "workspaceCodePreview"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: statusBar.top
-        mode: "file"
-        model: editorController.lineModel
-        highlightLines: root.highlightLines
+        mode: "editor"
+        controller: editorController
+        tabWidth: editorController.tabWidth
+        underlayColor: Theme.surfaceBase
         emptyText: qsTr("Empty file")
-        maxImplicitHeight: height
-        focus: true
-        onCurrentLineChanged: {
-            editorController.setCursorInfo(linesView.currentLine, 1, 0)
-            if (manager && documentIndex >= 0) {
-                manager.setDocumentCursor(documentIndex,
-                    editorController.goToLine(linesView.currentLine))
-            }
+
+        onContextMenuRequested: (mx, my) => {
+            editorMenu.openAt(codeViewport, mx, my, [
+                { text: qsTr("Undo"), icon: "undo", enabled: editorController.canUndo,
+                  action: function() { codeViewport.undo() } },
+                { text: qsTr("Redo"), enabled: editorController.canRedo,
+                  action: function() { codeViewport.redo() } },
+                { separator: true },
+                { text: qsTr("Cut"), enabled: editorController.lineCount > 0,
+                  action: function() { codeViewport.cut() } },
+                { text: qsTr("Copy"), icon: "copy", enabled: editorController.lineCount > 0,
+                  action: function() { codeViewport.copySelection() } },
+                { text: qsTr("Paste"), icon: "paste",
+                  action: function() { codeViewport.pasteClipboard() } },
+                { text: qsTr("Select All"), enabled: editorController.lineCount > 0,
+                  action: function() { codeViewport.selectAll() } },
+                { separator: true },
+                { text: qsTr("Find…"), icon: "search",
+                  action: function() { root.activeSearch() } },
+                { text: qsTr("Go to Line…"),
+                  action: function() { root.openGoto() } }
+            ])
         }
-        // Claiming the bound chords keeps the menu bar's Copy (macOS) and
-        // window shortcuts from taking them first.
+
         Keys.onShortcutOverride: event => {
-            event.accepted = ["editor.copyLine", "editor.goToLine", "editor.find"]
+            event.accepted = ["editor.save", "editor.copyLine", "editor.goToLine", "editor.find"]
                 .some(id => Shortcuts.matches(id, event.key, event.modifiers))
         }
         Keys.onPressed: event => {
-            // A chord may carry several actions; each bound one runs.
             let handled = false
+            if (Shortcuts.matches("editor.save", event.key, event.modifiers)) {
+                root.saveDocument(); handled = true
+            }
             if (Shortcuts.matches("editor.copyLine", event.key, event.modifiers)) {
-                if (linesView.currentLine <= editorController.lineModel.count)
-                    Clipboard.copyText(editorController.lineModel.lineText(linesView.currentLine))
-                handled = true
+                codeViewport.copySelection(); handled = true
             }
             if (Shortcuts.matches("editor.goToLine", event.key, event.modifiers)) {
                 root.openGoto(); handled = true
@@ -175,19 +213,7 @@ Item {
                 root.activeSearch(); handled = true
             }
             if (handled) {
-                event.accepted = true; return
-            }
-            if (event.key === Qt.Key_Up) {
-                if (linesView.currentLine > 1) {
-                    linesView.setCurrentLine(linesView.currentLine - 1, false)
-                }
-                event.accepted = true; return
-            }
-            if (event.key === Qt.Key_Down) {
-                if (linesView.currentLine < editorController.lineModel.count) {
-                    linesView.setCurrentLine(linesView.currentLine + 1, false)
-                }
-                event.accepted = true; return
+                event.accepted = true
             }
         }
     }
@@ -207,22 +233,23 @@ Item {
         anchors.topMargin: Theme.spaceMd
         anchors.right: parent.right
         anchors.rightMargin: Theme.spaceMd
-        width: Math.max(0, Math.min(620, root.width - Theme.spaceMd * 2,
-                                   Math.max(360, root.width * 0.46)))
+        width: root.gotoVisible && !root.searchVisible
+               ? Math.max(0, Math.min(Theme.fieldMd, root.width - Theme.spaceMd * 2))
+               : Math.max(0, Math.min(root.searchBarMaxWidth, root.width - Theme.spaceMd * 2,
+                                      Math.max(root.searchBarMinWidth, root.width * 0.46)))
         searchVisible: root.searchVisible
         gotoVisible: root.gotoVisible
         searchValid: editorController.searchValid
         matchCount: editorController.matchCount
-        lineCount: editorController.lineCount
+        currentIndex: editorController.currentMatchIndex
+        lineCount: Math.max(1, editorController.lineCount)
         cursorLine: editorController.cursorLine
         onQueryChanged: (text, caseSensitive, wholeWord, regex) => {
-            root.cursorOffset = -1
             editorController.setSearch(text, caseSensitive, wholeWord, regex)
         }
-        onNextRequested: backwards => root.nextSearch(backwards)
+        onNextRequested: backwards => editorController.stepSearch(backwards)
         onGoToLineRequested: line => {
-            linesView.positionAtLine(line)
-            editorController.setCursorInfo(line, 1, 0)
+            codeViewport.positionAtLine(line)
             root.gotoVisible = false
             root.focusPreview()
         }
@@ -235,9 +262,18 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        fileName: root.fileName
+        displayPath: root.displayPath
         cursorLine: editorController.cursorLine
         cursorColumn: editorController.cursorColumn
         selectionLength: editorController.selectionLength
+        tabWidth: editorController.tabWidth
+        encoding: root.encoding
+        lineEnding: root.lineEnding
+        gitAdditions: editorController.gitAddedCount
+        gitDeletions: editorController.gitDeletedCount
+        onGoToLineRequested: root.openGoto()
+        onCycleTabWidthRequested: editorController.tabWidth = editorController.tabWidth === 4 ? 2 : 4
     }
+
+    AppContextMenu { id: editorMenu }
 }

@@ -20,18 +20,11 @@ namespace {
 using Page = TerminalGlyphAtlas::Page;
 
 constexpr int kSolidBlock = 3;
-// Text fields keep Qt Quick's base size whatever the density, some seventy
-// texels square: the first mask page holds several hundred glyphs, the
-// largest about ten thousand, more than a screen of distinct CJK text.
 constexpr int kFirstMask = 2048;
 constexpr int kLargestMask = 8192;
 constexpr int kFirstColor = 512;
 constexpr int kLargestColor = 2048;
-// Changes kept for incremental uploads; a texture further behind reloads
-// every row used.
 constexpr qsizetype kLogLimit = 4096;
-// New glyphs per helper thread load() asks for: below that, starting one
-// costs more than it saves.
 constexpr qsizetype kGlyphsPerHelper = 16;
 constexpr int kMostHelpers = 3;
 constexpr qreal kMetricQuantizeScale = 10000.0;
@@ -81,8 +74,7 @@ SharedCacheKey sharedCacheKey(const TerminalFontSet &fonts)
 
 using SharedCacheMap = QHash<SharedCacheKey, std::weak_ptr<TerminalGlyphCache>>;
 
-// Preparation-thread only: all acquire() calls and Worker teardowns that
-// release shared caches run on the single shared preparation thread.
+// Preparation-thread only (no locking).
 std::shared_ptr<SharedCacheMap> &sharedCacheRegistry()
 {
     static auto registry = std::make_shared<SharedCacheMap>();
@@ -134,7 +126,7 @@ std::optional<QPoint> TerminalGlyphAtlas::insert(Page page, const QImage &image)
     }
     if (target.shelfY + height + 1 > target.size) return std::nullopt;
     const QPoint position(target.shelfX, target.shelfY);
-    // One transparent texel between neighbours.
+    // 1px transparent gutter prevents bilinear bleed between neighbors.
     target.shelfX += width + 1;
     target.shelfHeight = std::max(target.shelfHeight, height + 1);
 
@@ -155,7 +147,6 @@ std::optional<QPoint> TerminalGlyphAtlas::insert(Page page, const QImage &image)
 
 QImage TerminalGlyphAtlas::copy(Page page, const QRect &rect) const
 {
-    // Only the preparation thread writes, and it is the one asking.
     return sheet(page).image.copy(rect);
 }
 
@@ -226,7 +217,6 @@ void TerminalGlyphCache::setFonts(const TerminalFontSet &fonts)
 
 int TerminalGlyphCache::fontIndex(const QFont &font)
 {
-    // Cells of one style share one QFont, so the last match almost always hits.
     if (m_lastFont >= 0 && m_fontTable.at(m_lastFont) == font) return m_lastFont;
     for (int index = 0; index < m_fontTable.size(); ++index) {
         if (m_fontTable.at(index) == font) return m_lastFont = index;
@@ -255,13 +245,10 @@ void TerminalGlyphCache::load(const QVector<TerminalGlyphCell> &cells)
         seen.insert(key);
         misses.push_back({std::move(key), &cell, {}});
     }
-    // A few are left to glyph().
     const int helpers = int(std::min<qsizetype>(kMostHelpers, qsizetype(misses.size()) / kGlyphsPerHelper - 1));
     if (helpers <= 0) return;
     QThreadPool *pool = sharedHelperPool();
 
-    // Each thread takes the next glyph nobody took yet, with a rasterizer of
-    // its own; this one joins in with the cache's.
     std::atomic<size_t> next{0};
     const auto rasterize = [&misses, &next](TerminalGlyphRasterizer &rasterizer) {
         for (size_t index; (index = next.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
@@ -319,7 +306,6 @@ TerminalGlyphCache::Entry TerminalGlyphCache::place(TerminalGlyphRaster raster)
         position = m_atlas->insert(page, raster.image);
     }
     if (!position) {
-        // Larger than a whole page: drawn as nothing.
         entry.glyph.texels = QRectF();
         return entry;
     }
@@ -337,9 +323,6 @@ void TerminalGlyphCache::replaceAtlas(Page full)
     };
     m_atlas = std::make_shared<TerminalGlyphAtlas>(grown(Page::Mask, kLargestMask), grown(Page::Color, kLargestColor));
 
-    // The most recently used glyphs move over, texel for texel, until they
-    // take half of each new page; the rest is room for the glyphs to come.
-    // A glyph left behind (lastUse 0) is rasterized again should it return.
     std::vector<Entry *> placed;
     for (Entry &entry : m_glyphs) {
         if (!entry.slot.isNull()) placed.push_back(&entry);
@@ -356,7 +339,6 @@ void TerminalGlyphCache::replaceAtlas(Page full)
         left -= qint64(entry->slot.width() + 1) * (entry->slot.height() + 1);
         if (left < 0) entry->lastUse = 0;
     }
-    // Tallest first, so shelves waste little.
     std::stable_sort(placed.begin(), placed.end(),
                      [](const Entry *left, const Entry *right) { return left->slot.height() > right->slot.height(); });
     for (Entry *entry : placed) {

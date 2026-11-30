@@ -1,15 +1,5 @@
 #pragma once
 
-// Declarative QML registration of every C++ type and process service in the
-// SpanTui module. The build's type registrar reads these declarations, so the
-// QML compiler knows each name and its properties and compiles the bindings
-// that use them to C++; the domain libraries stay free of QML macros.
-//
-// Services are singletons over objects a host owns. A host hands its objects
-// to QmlInstance<T>::set() before it creates the QML engine and keeps them
-// alive past it; QML only reaches the services of its own host (the
-// standalone terminal and the boundary gallery expose a subset).
-
 #include "application/graphics_mode_service.h"
 #include "application/icon_motion.h"
 #include "application/message_center.h"
@@ -26,6 +16,7 @@
 #include "application/ui_icon_catalog.h"
 #include "application/window_transition_coordinator.h"
 #include "application/workspace_controller.h"
+#include "documents/code_viewport_item.h"
 #include "documents/document_manager.h"
 #include "documents/editor_controller.h"
 #include "documents/markdown_document_renderer.h"
@@ -54,8 +45,6 @@ class QQmlEngine;
 
 namespace span::application::runtime {
 
-// The object behind one service singleton. The engine asks for it on first
-// use and keeps it for its lifetime; the host keeps ownership.
 template <typename T> class QmlInstance final {
 public:
     static void set(T *instance) { s_instance = instance; }
@@ -70,7 +59,6 @@ private:
     inline static QPointer<T> s_instance;
 };
 
-// Appearance, TerminalSettings, WorkspaceSettings and Clipboard.
 inline void exposePreferences(Preferences &preferences)
 {
     QmlInstance<AppearanceSettings>::set(&preferences.appearance);
@@ -78,8 +66,6 @@ inline void exposePreferences(Preferences &preferences)
     QmlInstance<WorkspaceSettings>::set(&preferences.workspace);
     QmlInstance<Clipboard>::set(&preferences.clipboard);
 }
-
-// ---- Creatable and uncreatable types ----
 
 struct TerminalViewQml {
     Q_GADGET
@@ -118,10 +104,14 @@ struct EditorControllerQml {
     QML_NAMED_ELEMENT(EditorController)
 };
 
-// Objects QML receives from services and passes between components: named
-// so QML properties can hold them by type. Qt compiles a creation path for a
-// foreign type that is default-constructible even when it is uncreatable,
-// deriving from it, so such types must not be final.
+struct CodeViewportItemQml {
+    Q_GADGET
+    QML_FOREIGN(CodeViewportItem)
+    QML_NAMED_ELEMENT(CodeViewportItem)
+};
+
+// Qt generates a derived wrapper for default-constructible foreign types
+// even when uncreatable, so types below must not be final.
 
 struct ProjectContextQml {
     Q_GADGET
@@ -179,8 +169,6 @@ struct RemoteSystemMonitorQml {
     QML_UNCREATABLE("Remote system monitors belong to a RemoteHostContext.")
 };
 
-// ---- Preferences ----
-
 struct AppearanceQml {
     Q_GADGET
     QML_FOREIGN(span::application::AppearanceSettings)
@@ -216,8 +204,6 @@ struct ClipboardQml {
 public:
     static Clipboard *create(QQmlEngine *, QJSEngine *) { return QmlInstance<Clipboard>::create(); }
 };
-
-// ---- Services shared by the workspace and the standalone terminal ----
 
 struct MessageCenterQml {
     Q_GADGET
@@ -269,8 +255,6 @@ public:
         return QmlInstance<WindowTransitionCoordinator>::create();
     }
 };
-
-// ---- Workspace services ----
 
 struct ProjectRegistryQml {
     Q_GADGET
@@ -431,4 +415,4 @@ public:
     static WindowChrome *create(QQmlEngine *, QJSEngine *) { return QmlInstance<WindowChrome>::create(); }
 };
 
-} // namespace span::application::runtime
+}

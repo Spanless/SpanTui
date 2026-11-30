@@ -23,12 +23,7 @@ public:
     FileTreeModel *fileTree() const;
     GitRepositoryService *gitRepository() const;
     void setIdle(bool idle);
-    // A project no tile or dock page shows keeps its Git state but stops
-    // polling; WorkspaceController decides which projects are foreground.
     void setForeground(bool foreground);
-    // Git runs only while enabled (the tool registry found a usable Git).
-    // Disabling clears the repository state and cancels running commands;
-    // re-enabling discovers the repository again. Starts disabled.
     void setGitEnabled(bool enabled);
 
     Q_INVOKABLE DocumentManager *editorDocuments(const QString &tileId);
@@ -39,6 +34,7 @@ signals:
     void editorDocumentsCreated(DocumentManager *documents);
 
 private:
+    void syncGitStatuses();
     QString m_projectPath;
     QString m_databasePath;
     FileTreeModel *m_fileTree = nullptr;
@@ -47,4 +43,4 @@ private:
     QHash<QString, QPointer<DocumentManager>> m_editors;
 };
 
-} // namespace span::application
+}

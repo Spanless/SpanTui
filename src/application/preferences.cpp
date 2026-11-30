@@ -13,4 +13,4 @@ bool Preferences::open(SettingsStore::Mode mode)
     return true;
 }
 
-} // namespace span::application
+}

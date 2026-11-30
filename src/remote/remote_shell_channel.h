@@ -13,8 +13,6 @@ class QProcess;
 
 namespace span::remote {
 
-// Markers carry a per-channel random nonce, so rc-file noise and payload
-// bytes cannot pass for a frame boundary.
 class RemoteShellFrameParser {
 public:
     struct Frame {
@@ -25,8 +23,6 @@ public:
 
     explicit RemoteShellFrameParser(QByteArray nonce);
 
-    // Shell text that runs `script` in a subshell with stdin closed and
-    // brackets its output with the markers feed() looks for.
     QByteArray wrap(quint64 id, const QString &script) const;
     QVector<Frame> feed(const QByteArray &bytes);
     qsizetype bufferedBytes() const { return m_buffer.size(); }
@@ -39,8 +35,6 @@ private:
     qsizetype m_scanFrom = 0;
 };
 
-// One long-lived `ssh -T host exec /bin/sh`; requests run strictly in order.
-// A dead process fails every outstanding request; the next one reconnects.
 class RemoteShellChannel final : public QObject {
     Q_OBJECT
 

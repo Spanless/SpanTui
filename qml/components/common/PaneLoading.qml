@@ -1,15 +1,12 @@
 import QtQuick
 import SpanTui
 
-// In-pane loading placeholder. Fills the pane so empty-state copy cannot
-// show through. Does not capture window input.
 Item {
     id: root
 
     property bool active: false
     property string message: ""
 
-    // Pane-scope overlay tier — above pane content, below window chrome.
     readonly property int layerOverlay: 20
 
     visible: active

@@ -8,7 +8,6 @@ namespace span::core {
 
 namespace {
 
-// %NAME% references as stored in REG_EXPAND_SZ values; unknown names stay.
 QString expandEnvironment(const QString &value)
 {
     static const QRegularExpression variable(QStringLiteral("%([^%]+)%"));
@@ -27,7 +26,7 @@ QString expandEnvironment(const QString &value)
     return result + value.mid(last);
 }
 
-} // namespace
+}
 
 QString executableFileName(const QString &baseName)
 {
@@ -36,7 +35,6 @@ QString executableFileName(const QString &baseName)
 
 QStringList persistedSearchPath()
 {
-    // Windows composes a new process PATH as machine entries, then user ones.
     const QSettings machine(
         QStringLiteral("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"),
         QSettings::NativeFormat);
@@ -56,7 +54,6 @@ QStringList knownToolDirectories(ExternalTool tool)
     QStringList directories;
     switch (tool) {
     case ExternalTool::Git:
-        // Git for Windows: machine-wide and per-user installer locations.
         directories << under("ProgramW6432", QStringLiteral("Git/cmd"))
                     << under("ProgramFiles", QStringLiteral("Git/cmd"))
                     << under("ProgramFiles(x86)", QStringLiteral("Git/cmd"))
@@ -64,11 +61,9 @@ QStringList knownToolDirectories(ExternalTool tool)
         break;
     case ExternalTool::Ssh:
     case ExternalTool::Sftp:
-        // The Windows optional feature "OpenSSH Client".
         directories << under("SystemRoot", QStringLiteral("System32/OpenSSH"));
         break;
     case ExternalTool::Tailscale:
-        // The Tailscale client installer puts its CLI next to the service.
         directories << under("ProgramW6432", QStringLiteral("Tailscale"))
                     << under("ProgramFiles", QStringLiteral("Tailscale"))
                     << under("ProgramFiles(x86)", QStringLiteral("Tailscale"));
@@ -78,4 +73,4 @@ QStringList knownToolDirectories(ExternalTool tool)
     return directories;
 }
 
-} // namespace span::core
+}

@@ -2,22 +2,14 @@ import QtQuick
 import QtQuick.Controls
 import SpanTui
 
-// Single-line input. `leading`/`trailing` host items inside the frame.
-// `fadeOverflow` (paths): unfocused, the text shows its head and the tail
-// fades out.
 TextField {
     id: root
 
-    // "sm" | "md" — control height tier.
     property string size: "md"
     property bool invalid: false
-    // "ui" (interface font chain) | "mono" (editor font chain — hex, paths).
     property string role: "ui"
-    // "sm" | "md" — text size tier; field content is primary text so md is
-    // the default, sm stays for dense tool strips.
     property string textSize: "md"
     property string leadingIcon: ""
-    // Head-anchored idle display + tail fade for over-long content (paths).
     property bool fadeOverflow: false
     property alias leading: leadingHost.data
     property alias trailing: trailingHost.data
@@ -29,12 +21,8 @@ TextField {
         contentWidth > width - leftPadding - rightPadding
 
     implicitWidth: Theme.fieldMd
-    // The tier is the floor; a larger font lane grows the field instead of
-    // clipping its line box.
     implicitHeight: Theme.fitText(size === "sm" ? Theme.sizeSm : Theme.sizeMd, lineMetrics.height)
-    // The text is centered by verticalAlignment. The Basic style's 6px
-    // top/bottom padding left a sm field 10px for a ~17px line and cut the
-    // glyphs.
+    // Zero vertical padding: Basic style's 6px padding clips glyphs in sm fields.
     topPadding: 0
     bottomPadding: 0
     renderType: Text.QtRendering
@@ -49,15 +37,12 @@ TextField {
     leftPadding: leadIcon.visible ? Theme.spaceMd + Theme.iconSm + Theme.spaceSm
                  : leadingHost.visible ? Theme.spaceMd + leadingHost.implicitWidth + Theme.spaceSm
                  : Theme.spaceMd
-    // The text clips spaceSm short of the trailing actions — the same edge
-    // the tail fade ends on, so no unfaded sliver shows between them.
     rightPadding: trailingHost.visible ? Theme.spaceMd + trailingHost.implicitWidth
                                          + Theme.spaceSm
                                        : Theme.spaceMd
     verticalAlignment: TextInput.AlignVCenter
 
-    // TextField parks the caret at the end of assigned text. Deferred: the
-    // control's own caret bookkeeping after textChanged would overwrite it.
+    // Defer cursor reset: TextField's post-textChanged bookkeeping overwrites it.
     function anchorHead() {
         if (!fadeOverflow || activeFocus)
             return
@@ -103,9 +88,6 @@ TextField {
         spacing: Theme.spaceSm
     }
 
-    // Tail fade: a horizontal gradient over the clipped end of the text,
-    // painted in the field's own fill color so the text appears to dissolve.
-    // Hidden while editing — the caret needs the real tail.
     Item {
         id: tailFade
         visible: root.fadeOverflow && root.overflowing && !root.activeFocus
@@ -118,7 +100,6 @@ TextField {
         anchors.bottomMargin: 1 // style-ok: clear the frame hairline
         width: Theme.sizeMd
 
-        // Rectangle gradients run top→bottom; rotate to get left→right.
         Rectangle {
             anchors.centerIn: parent
             width: parent.height

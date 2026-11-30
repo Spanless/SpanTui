@@ -26,8 +26,7 @@ InstanceLock::~InstanceLock()
 bool InstanceLock::tryAcquire(const QString &name)
 {
     if (m_impl->fd >= 0) return true;
-    // The file stays: removing it would let a second process lock a new one
-    // while the first still holds the old.
+    // Never unlink the lockfile: another process could lock a new inode while we hold the old.
     const QByteArray path = QFile::encodeName(localEndpointAddress(name) + QStringLiteral(".lock"));
     const int fd = ::open(path.constData(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return false;

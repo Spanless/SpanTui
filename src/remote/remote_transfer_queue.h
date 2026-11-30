@@ -11,10 +11,6 @@ class QProcess;
 
 namespace span::remote {
 
-// Upload/download jobs, one `sftp -b -` process at a time. sftp buffers its
-// output when it is not attached to a console, so it is never driven
-// interactively: each job writes its whole batch, closes stdin and waits for
-// the exit status.
 class RemoteTransferQueue final : public QObject {
     Q_OBJECT
 
@@ -28,17 +24,12 @@ public:
     explicit RemoteTransferQueue(QObject *parent = nullptr);
     ~RemoteTransferQueue() override;
 
-    // Applies to jobs enqueued from now on: queued and running jobs keep the
-    // launch, and so the host, they were enqueued with.
     void setLaunch(const QString &program, const QStringList &arguments,
                    const QHash<QString, QString> &environment);
-    // Upload: local files/folders into the remote directory `destination`.
-    // Download: remote paths into the local directory `destination`.
     void enqueue(Direction direction, const QStringList &sources,
                  const QString &destination);
     bool busy() const { return m_process != nullptr; }
 
-    // The sftp batch for one job; exposed for tests.
     static QByteArray batchScript(Direction direction, const QStringList &sources,
                                   const QString &destination);
 

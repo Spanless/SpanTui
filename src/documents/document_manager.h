@@ -11,24 +11,28 @@
 
 #include <functional>
 
-// Not final: QML type registration derives from it (application/runtime/qml_types.h).
+// Not final: qml_types.h derives from this for QML registration.
 class DocumentManager : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(int count READ rowCount NOTIFY countChanged FINAL)
     Q_PROPERTY(int activeIndex READ activeIndex NOTIFY activeDocumentChanged FINAL)
     Q_PROPERTY(QString activeName READ activeName NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activePath READ activePath NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activeRelativePath READ activeRelativePath NOTIFY activeDocumentChanged FINAL)
     Q_PROPERTY(QString activeText READ activeText NOTIFY activeTextChanged FINAL)
     Q_PROPERTY(bool activeMarkdown READ activeMarkdown NOTIFY activeDocumentChanged FINAL)
     Q_PROPERTY(QUrl activeBaseUrl READ activeBaseUrl NOTIFY activeDocumentChanged FINAL)
     Q_PROPERTY(bool activeMissing READ activeMissing NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(bool activeModified READ activeModified NOTIFY activeStateChanged FINAL)
+    Q_PROPERTY(bool activeConflict READ activeConflict NOTIFY activeStateChanged FINAL)
+    Q_PROPERTY(QString activeLineEnding READ activeLineEnding NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activeEncoding READ activeEncoding NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(int activeContentRevision READ activeContentRevision NOTIFY activeTextChanged FINAL)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged FINAL)
 
 public:
-    enum Role {
-        PathRole = Qt::UserRole + 1,
-        NameRole,
-        MissingRole
-    };
+    enum Role { PathRole = Qt::UserRole + 1, NameRole, MissingRole, ModifiedRole, ConflictRole, GitStatusRole };
+    using GitStatusResolver = std::function<QString(const QString &path)>;
 
     explicit DocumentManager(QObject *parent = nullptr);
     ~DocumentManager() override;
@@ -40,27 +44,47 @@ public:
     bool initialize(const QString &databasePath);
     int activeIndex() const;
     QString activeName() const;
+    QString activePath() const;
+    QString activeRelativePath() const;
     QString activeText() const;
     bool activeMarkdown() const;
     QUrl activeBaseUrl() const;
     bool activeMissing() const;
+    bool activeModified() const;
+    bool activeConflict() const;
+    QString activeLineEnding() const;
+    QString activeEncoding() const;
+    int activeContentRevision() const;
     bool loading() const;
     Q_INVOKABLE bool loadingAt(int index) const;
     Q_INVOKABLE QString textAt(int index) const;
     Q_INVOKABLE QString pathAt(int index) const;
     Q_INVOKABLE int cursorAt(int index) const;
+    Q_INVOKABLE bool modifiedAt(int index) const;
+    Q_INVOKABLE bool conflictAt(int index) const;
+    Q_INVOKABLE int contentRevisionAt(int index) const;
+    Q_INVOKABLE QString gitStatusAt(int index) const;
     Q_INVOKABLE int indexForCanonicalPath(const QString &path) const;
 
     Q_INVOKABLE bool openFile(const QString &path);
     Q_INVOKABLE bool openFileAt(const QString &path, int oneBasedLine, int oneBasedColumn = 1);
     Q_INVOKABLE void activate(int index);
     Q_INVOKABLE void setDocumentCursor(int index, int position);
+    Q_INVOKABLE void setDocumentText(int index, const QString &text, int cursorPosition = -1);
+    Q_INVOKABLE bool saveDocument(int index);
+    Q_INVOKABLE bool saveActiveDocument();
+    Q_INVOKABLE void keepLocalChanges(int index);
+    Q_INVOKABLE bool reloadFromDisk(int index);
     Q_INVOKABLE bool closeDocument(int index);
+    Q_INVOKABLE void closeOthers(int keepIndex);
+    Q_INVOKABLE void closeAll();
     Q_INVOKABLE void updatePath(const QString &oldPath, const QString &newPath);
     Q_INVOKABLE void markPathDeleted(const QString &path);
     Q_INVOKABLE void refreshPath(const QString &path);
     Q_INVOKABLE void flush();
     void setOwnerScope(const QString &projectPath, const QString &tileId);
+    void setGitStatusResolver(GitStatusResolver resolver);
+    void refreshGitStatuses();
     void beginLoading(const QString &title);
     void endLoading();
     void markDocumentLoading(qulonglong id, bool loading);
@@ -69,6 +93,7 @@ signals:
     void countChanged();
     void activeDocumentChanged();
     void activeTextChanged();
+    void activeStateChanged();
     void errorOccurred(const QString &message);
     void loadingChanged();
     void progressStarted(const QString &title);
@@ -83,11 +108,20 @@ private:
         QString path;
         QString name;
         QString text;
+        QString diskText;
+        QString pendingExternalText;
         int cursor = 0;
         qint64 diskMtime = 0;
+        qint64 pendingExternalMtime = 0;
+        int contentRevision = 0;
         bool markdown = false;
         bool missing = false;
+        bool modified = false;
+        bool externalConflict = false;
         bool utf8Bom = false;
+        bool crlf = false;
+        bool pendingExternalBom = false;
+        bool pendingExternalCrlf = false;
     };
 
     struct ReadResult {
@@ -96,6 +130,7 @@ private:
         QString error;
         qint64 mtime = 0;
         bool bom = false;
+        bool crlf = false;
     };
 
     static void normalizeLineEndings(QString &text);
@@ -110,11 +145,9 @@ private:
     void notifyDocument(int index, const QVector<int> &roles = {});
     void schedulePersist();
     void watchPath(const QString &path);
+    void rewatchPath(const QString &path);
     void handleExternalChange(const QString &path);
     void applyExternalRead(const QString &path, const ReadResult &read);
-    // Reads a large file off the GUI thread for document `documentId`,
-    // reporting progress meanwhile. `apply` gets the document's row, or -1
-    // when it was closed or a newer external change superseded the read.
     void readDocumentAsync(qulonglong documentId, const QString &path, const QString &title,
                            std::function<void(int row, const ReadResult &read)> apply);
     void restore();
@@ -125,13 +158,12 @@ private:
     QString m_connectionName;
     QFileSystemWatcher m_watcher;
     QTimer m_persistTimer;
-    // Per-path debounce generations so multi-file external changes are not
-    // dropped by a single global counter.
     QHash<QString, quint64> m_externalChangeGenerations;
     QHash<QString, QPair<int, int>> m_pendingOpenLocations;
     QString m_ownerProjectPath = QStringLiteral("");
     QString m_ownerTileId = QStringLiteral("");
     QSet<qulonglong> m_loadingDocumentIds;
+    GitStatusResolver m_gitStatusResolver;
     int m_progressDepth = 0;
     QString m_progressError;
 };

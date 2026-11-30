@@ -1,12 +1,5 @@
-﻿# tools/update-conpty.ps1 — refresh the bundled ConPTY (conpty.dll +
-# OpenConsole.exe) from the Microsoft.Windows.Console.ConPTY NuGet package.
-#
-# Downloads into a fresh directory under .dev\tmp\, requires a valid Microsoft
-# Authenticode signature on both files, copies the x64 runtime into
-# src/terminal/vendor/conpty/x64/ and prints the hashes to record in
-# docs/legal/conpty.md. Needs network access: run it only when updating.
-#
-# Usage:  tools\update-conpty.ps1 -Version 1.25.260930003
+﻿# Refreshes vendored x64 ConPTY (conpty.dll + OpenConsole.exe) from NuGet after verifying Microsoft signatures (record hashes in docs/legal/conpty.md).
+# Usage: tools\update-conpty.ps1 -Version 1.25.260930003
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Version

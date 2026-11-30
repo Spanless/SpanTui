@@ -7,7 +7,7 @@ SpanTui is a native Windows workspace and terminal app built with Qt 6 and QML. 
 ## Features
 
 - Manage multiple local projects and their file trees.
-- Read-only code and text viewer with find, go to line, line numbers, Git hunk markers and Markdown preview.
+- High-performance monochrome code editor and viewer with editing, undo/redo, atomic save, read-only lock, pinned line-number gutter, find, go to line, Git hunk markers and Markdown preview.
 - Git status, commit history graph and side-by-side or unified diffs. Write operations stay in the terminal.
 - Multiple ConPTY terminals in split panes, with scrollback kept for the current run, modern escape-sequence support powered by libghostty-vt (OSC 8 links, Kitty images and keyboard protocol, synchronized output) and a bundled ConPTY.
 - SSH remote hosts: browse remote files over SFTP and open remote terminals, using the system OpenSSH client.
@@ -33,7 +33,7 @@ You need:
 - MinGW 13.1 64-bit, CMake 3.22 or later, and Ninja (all available in the Qt installer's Tools section)
 - Inno Setup 6 and the Windows SDK, only if you build the installer
 
-If Qt is installed in `<drive>:\Qt` (the installer's default `C:\Qt`) or its `qmake`/`cmake` are on `PATH`, the build scripts find it on their own; `dev.bat doctor` shows what they found. Otherwise copy `.env.example` to `.env` and set `SPANTUI_QT_SDK_ROOT` to the Qt install root (or `SPANTUI_QT_ROOT`, `SPANTUI_CMAKE`, `SPANTUI_MINGW_BIN` and `SPANTUI_NINJA_DIR` one by one); environment variables of the same name still win. See [docs/workflow/build.md](docs/workflow/build.md).
+If Qt is installed in `<drive>:\Qt` (the installer's default `C:\Qt`) or its `qmake`/`cmake` are on `PATH`, the build scripts find it on their own; `dev.bat doctor` shows what they found. Otherwise copy `.env.example` to `.env` and set `SPANTUI_QT_SDK_ROOT` to the Qt install root (or `SPANTUI_QT_ROOT`, `SPANTUI_CMAKE`, `SPANTUI_MINGW_BIN` and `SPANTUI_NINJA_DIR` one by one); environment variables of the same name still win. See [docs/dev.md](docs/dev.md).
 
 Build trees and packages go to the git-ignored `target\` folder of the checkout; set `SPANTUI_BUILD_ROOT` and `SPANTUI_ARTIFACT_ROOT` in `.env` to put them somewhere else. Development runs, tests and scratch files write only into the git-ignored `.dev\` folder, never into your own `%APPDATA%` or TEMP. `dev.bat clean` deletes it.
 
@@ -49,7 +49,7 @@ The bundled ConPTY binaries in `src/terminal/vendor/conpty/x64/` can be refreshe
 
 ## Documentation
 
-Developer documentation is in [docs/](docs/index.md) (mostly in Chinese). Start with the [architecture overview](docs/architecture/overview.md). [AGENTS.md](AGENTS.md) holds the rules that AI coding assistants follow in this repository.
+Developer documentation (in Chinese) consists of four focused contract docs: [architecture](docs/architecture.md), [security](docs/security.md), [terminal](docs/terminal.md), and [dev & release](docs/dev.md). [AGENTS.md](AGENTS.md) holds the rules that AI coding assistants follow in this repository.
 
 ## Contributing
 

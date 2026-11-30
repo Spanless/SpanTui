@@ -34,8 +34,7 @@ Item {
     implicitHeight: content.implicitHeight + Theme.spaceLg * 2
     width: implicitWidth
     height: implicitHeight
-    // Cards are created already `shown` — hold the presented pose for one
-    // tick so the entrance plays instead of popping in at full opacity.
+    // Defer initial presented state by one tick so the entrance transition plays.
     property bool _entered: reduceMotion
     readonly property bool presentedPose: shown && _entered
     Component.onCompleted: {

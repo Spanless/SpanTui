@@ -4,15 +4,9 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Remote section: how ssh's questions reach SpanTui (the prompt bridge) and
-// the devices of the local Tailscale network. A tailnet device is added as
-// an ordinary saved host whose address is its Tailscale IP, so ssh reaches
-// it straight over the tailnet; nothing Tailscale-specific is stored. The
-// device list is read when the section shows and on Refresh, never polled.
 SettingsSection {
     id: root
 
-    // Starting a session from here leaves Settings for the workspace.
     signal closeRequested()
 
     function tailscaleHint() {
@@ -63,8 +57,6 @@ SettingsSection {
         hintTone: "warning"
     }
 
-    // Not a tool: the pipe through which ssh's questions reach SpanTui
-    // dialogs. Only meaningful while ssh itself is available.
     SettingRow {
         visible: Tools.sshAvailable
         title: qsTr("SSH prompt bridge")
@@ -76,7 +68,6 @@ SettingsSection {
                                                                 : qsTr("unknown error"))
         hintTone: RemoteHosts.promptBridgeAvailable ? "success" : "warning"
 
-        // The local pipe ssh's prompts travel through; read-only.
         UiField {
             Layout.preferredWidth: Theme.fieldMd
             Layout.alignment: Qt.AlignVCenter
@@ -96,8 +87,6 @@ SettingsSection {
         text: qsTr("Tailscale")
     }
 
-    // The status sentence is too long for a hint line (capped at the control
-    // width), so it reads inside a read-only field like the bridge pipe.
     SettingRow {
         title: qsTr("Tailnet")
         description: qsTr("Lists the devices of your Tailscale network. Adding one saves it as an SSH host at its Tailscale address, so connections go straight over the tailnet. Devices running Tailscale SSH need no password or key.")
@@ -130,8 +119,6 @@ SettingsSection {
         title: qsTr("Only SSH devices")
         description: qsTr("Hide devices that are offline or do not accept SSH. A device counts when it runs Tailscale SSH or its port 22 answers over the tailnet.")
 
-        // The progress / empty note rides as the switch label: a hint line
-        // would be capped at the switch track's width.
         AppSwitch {
             Layout.alignment: Qt.AlignVCenter
             checked: TailscaleDevices.sshOnly
@@ -157,19 +144,14 @@ SettingsSection {
             required property string os
             required property bool online
             required property string sshState
-            // Re-read whenever the saved hosts change (count notifies on
-            // every save and removal).
             readonly property string savedId:
                 (RemoteHosts.count, RemoteHosts.hostIdForAddress([address, dnsName]))
 
-            // Title: the tailnet's machine name. The ⓘ carries the SSH state
-            // and the other names; the control shows only the address.
             title: name
             description: [root.sshText(sshState), dnsName,
                           hostName !== name ? hostName : "", os]
                          .filter(part => part.length > 0).join(" · ")
 
-            // Display only: the address is not a field to edit or scroll.
             RowLayout {
                 Layout.preferredWidth: Theme.fieldMd
                 Layout.alignment: Qt.AlignVCenter

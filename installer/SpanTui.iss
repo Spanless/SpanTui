@@ -3,7 +3,6 @@
   #define MyAppVersion "0.1.1"
 #endif
 #define MyAppPublisher "Span"
-; Public portable and installed executable name (overridable via /D).
 #ifndef MyAppExeName
   #define MyAppExeName "SpanTui.exe"
 #endif
@@ -23,8 +22,6 @@ AppId={{F3D0F6EC-7151-4E8B-8A74-70DDEBE17B41}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-; A desktop workspace should be installable without administrator rights.  The
-; user can still select elevated installation from Inno Setup when desired.
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 DefaultDirName={localappdata}\Programs\Span\SpanTui
@@ -35,43 +32,32 @@ OutputBaseFilename=SpanTui-{#MyAppVersion}-Setup
 SetupIconFile=..\assets\brand\spantui.ico
 UninstallDisplayIcon={app}\{#MyInstalledExeName}
 ChangesAssociations=yes
-; lzma2/max+solid was ~50s for a ~250MB portable tree; lzma2/fast+solid is ~8s
-; with only ~15MB larger Setup — worth it for every local package iteration.
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
-; Windows 10 1809: the first build with ConPTY (CreatePseudoConsole), and the
-; oldest Windows the bundled Qt 6 supports. Older systems would install and
-; then fail to load the executable with a loader error.
+; Win10 1809: first build with ConPTY and minimum bundled Qt 6 target.
 MinVersion=10.0.17763
-; Close in-use product images during upgrade (Restart Manager). In-app updates
-; run Setup silently, where this closes them without asking: Explorer, when it
-; has loaded the context-menu DLL, is closed and restarted by Windows.
 CloseApplications=yes
 RestartApplications=no
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Files]
 Source: "{#MyAppSourceDir}\{#MyAppExeName}"; DestDir: "{app}"; DestName: "{#MyInstalledExeName}"; Flags: ignoreversion
-; portable.txt switches an image to portable mode; an installed copy keeps
-; its data in %LOCALAPPDATA%\SpanTui.
+; Exclude portable.txt so installed copies keep data in %LOCALAPPDATA%\SpanTui.
 Source: "{#MyAppSourceDir}\*"; DestDir: "{app}"; Excludes: "{#MyAppExeName},\portable.txt"; Flags: recursesubdirs ignoreversion
 
 [InstallDelete]
 Type: files; Name: "{app}\SpanTui-pre.exe"
 Type: files; Name: "{app}\SpanTui-termhost.exe"
-; The former in-app updater replaced the tree itself: its helper, the stage and
-; backup images it kept beside the install directory, and the package it
-; extracted and logged into the default data root.
+; Legacy in-app updater artifacts cleanup.
 Type: files; Name: "{app}\SpanTui-updater.exe"
 Type: filesandordirs; Name: "{app}\..\.spantui-stage-*"
 Type: filesandordirs; Name: "{app}\..\.spantui-backup-*"
 Type: filesandordirs; Name: "{userappdata}\Span\SpanTui\cache\updates\package"
 Type: files; Name: "{userappdata}\Span\SpanTui\logs\updater.log"
 Type: filesandordirs; Name: "{app}\tools\clangd"
-; In-place upgrades must drop QML that left the product. A leftover
-; components/CodeEditor.qml plus import "components" shadows the current editor.
+; Drop removed QML files whose paths would shadow current components on upgrade.
 Type: files; Name: "{app}\qml\SpanTui\qml\components\CodeEditor.qml"
 Type: files; Name: "{app}\qml\SpanTui\qml\components\SessionCreatePicker.qml"
 Type: files; Name: "{app}\qml\SpanTui\qml\components\TerminalSwitch.qml"
@@ -88,7 +74,6 @@ Name: "contextmenu"; Description: "Add SpanTui to the Explorer &context menu"; G
 
 [Run]
 Filename: "{app}\{#MyInstalledExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
-; In-app update (docs/services/update/updater.md): start the new version.
 Filename: "{app}\{#MyInstalledExeName}"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [Code]
@@ -111,9 +96,7 @@ function WaitForSingleObject(ObjectHandle: THandle; Milliseconds: Cardinal): Car
 function CloseHandle(ObjectHandle: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
 
-{ The in-app update starts Setup and then quits: /WAITPID=<pid> lets the host
-  release its files before Setup looks for applications that use them. A host
-  still running after the timeout is left to CloseApplications. }
+{ /WAITPID lets the quitting host release files before CloseApplications checks. }
 procedure WaitForUpdatingHost;
 var
   ProcessId: Cardinal;
@@ -137,7 +120,6 @@ begin
   Result := True;
 end;
 
-{ /RELAUNCH=1 comes only from the in-app update, which runs Setup silently. }
 function RelaunchRequested: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
@@ -173,8 +155,6 @@ begin
   Result := ExpandConstant('{app}\shell\SpanTui-shell-identity.cer');
 end;
 
-{ Reading the machine store needs no elevation: an upgrade whose publisher is
-  already trusted skips the administrator prompt. }
 function MachineCertificateTrusted: Boolean;
 var
   ResultCode: Integer;
@@ -193,8 +173,6 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-{ Classic verbs are per-user registry keys and need no elevation. Windows 10
-  lists them in the context menu; Windows 11 under "Show more options". }
 procedure WriteClassicVerb(Root, Verb, Caption, Arguments: String);
 var
   Key: String;
@@ -223,9 +201,6 @@ begin
   RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\Background\shell\SpanTui.Terminal');
 end;
 
-{ Windows 11 top-level menu: sparse package identity for the COM
-  IExplorerCommand handler. A self-signed publisher needs one elevated trust
-  step; a failed step leaves no trust or package behind. }
 function InstallModernMenu: Boolean;
 var
   ResultCode: Integer;
@@ -265,9 +240,7 @@ begin
     RunMachineCertificateTrust('Remove', ResultCode);
 end;
 
-{ 'modern', 'classic' or 'none'. Installers before the optional task left no
-  record: they registered the modern menu on Windows 11 and the classic verbs
-  elsewhere. }
+{ Pre-task installers wrote no ShellMenu value: infer 'modern' (Win11) or 'classic'. }
 function RecordedShellMenu(Installed: Boolean): String;
 begin
   if RegQueryStringValue(HKCU, ShellMenuStateKey, ShellMenuStateValue, Result) then
@@ -300,7 +273,7 @@ begin
     end;
     if Current <> 'modern' then
     begin
-      { The context menu is optional: falling back must never fail setup. }
+      { Optional context menu: fall back to classic verbs rather than failing setup. }
       if IsWindows11 then
         SuppressibleMsgBox('The Windows 11 context menu could not be registered ' +
           '(administrator approval was declined, or app package installation is blocked). ' +

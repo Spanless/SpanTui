@@ -1,11 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Shared toggle switch on Theme tokens — the app's only switch chrome.
-//
-// Contract: `checked` is owned by the caller (bind it to your model). User
-// interaction emits toggled(newChecked) as a *request* — the caller updates
-// its model and the binding flows back. Never assign to `checked` inside.
 Item {
     id: root
 
@@ -22,7 +17,6 @@ Item {
     readonly property int handleInset: Theme.thumbInset
     readonly property int handleD: trackH - handleInset * 2
 
-    // Pointer engagement only — keyboard focus shows the ring, never a fill.
     readonly property bool engaged: enabled && hoverArea.containsMouse
     readonly property string trackState: !root.enabled ? ""
                                          : hoverArea.pressed ? "pressed"
@@ -56,8 +50,6 @@ Item {
                 anchors.fill: parent
                 devicePixelRatio: root.renderDpr
                 radius: height / 2
-                // Rimless track: solid accent when on (solidFill recipe),
-                // switchTrackOff when off (scheme state layers on top).
                 fillTopColor: root.checked
                               ? Theme.solidFill(Theme.accent, root.trackState)
                               : (root.trackState.length > 0

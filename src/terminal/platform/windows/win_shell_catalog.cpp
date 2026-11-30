@@ -23,8 +23,7 @@ QString existingFile(const QString &path)
                                                        : QString();
 }
 
-// The system copy wins: a same-named program earlier on PATH is not the
-// shell the profile names.
+// Prefer system path so a same-named binary earlier on PATH cannot shadow the shell.
 QString systemOrSearched(const QString &systemPath, const QString &fileName,
                          const QStringList &searchPath)
 {
@@ -32,8 +31,6 @@ QString systemOrSearched(const QString &systemPath, const QString &fileName,
     return system.isEmpty() ? core::findExecutableIn(fileName, searchPath) : system;
 }
 
-// Git for Windows keeps git.exe in cmd/, bin/ or mingw64/bin/ and bash.exe
-// in bin/ of the same installation. Returns the installation root.
 QString gitInstallationOf(const QString &gitExecutable)
 {
     if (gitExecutable.isEmpty()) {
@@ -51,9 +48,6 @@ QString gitInstallationOf(const QString &gitExecutable)
     return {};
 }
 
-// "PowerShell 7" for an install under PowerShell/7/, as Windows Terminal
-// names it; plain "PowerShell" when the folder carries no version (the
-// Microsoft Store alias).
 QString powerShellName(const QString &pwsh)
 {
     const QString folder = QFileInfo(pwsh).absoluteDir().dirName();
@@ -74,7 +68,7 @@ QStringList wslDistributions()
     for (const QString &key : lxss.childGroups()) {
         const QString name =
             lxss.value(key + QStringLiteral("/DistributionName")).toString().trimmed();
-        // Docker Desktop's internal distributions are not interactive shells.
+        // Skip Docker Desktop internal WSL distros.
         if (!name.isEmpty() && !name.startsWith(QStringLiteral("docker-desktop"))) {
             names << name;
         }
@@ -120,7 +114,6 @@ QVector<ShellCandidate> detectShells(const QString &gitExecutable)
     const QString git = gitInstallationOf(gitExecutable);
     if (!git.isEmpty()) {
         const QDir root(git);
-        // bash.exe carries no icon of its own; git-bash.exe has Git's.
         add(QStringLiteral("git-bash"), QStringLiteral("Git Bash"),
             existingFile(root.filePath(QStringLiteral("bin/bash.exe"))), QStringLiteral("--login -i"),
             existingFile(root.filePath(QStringLiteral("git-bash.exe"))));

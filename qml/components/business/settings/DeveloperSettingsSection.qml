@@ -3,9 +3,6 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import SpanTui
 
-// Developer section: local updates from the folder that holds the version
-// folders `dev package` writes. While they are on, the update check only
-// looks at the newest package there and never at GitHub releases.
 SettingsSection {
     id: root
 

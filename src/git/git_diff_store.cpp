@@ -7,8 +7,6 @@
 #include <utility>
 
 namespace {
-// Per-row bookkeeping on top of the text payload: the record itself plus the
-// QString header.
 constexpr qsizetype kLineOverhead = qsizetype(sizeof(GitDiffLine)) + 24;
 
 QString kindName(GitDiffLine::Kind kind)
@@ -23,7 +21,7 @@ QString kindName(GitDiffLine::Kind kind)
     }
     return QStringLiteral("context");
 }
-} // namespace
+}
 
 void GitDiffBody::append(GitDiffLine::Kind kind, int oldLine, int newLine, QString text)
 {
@@ -136,7 +134,6 @@ void GitDiffStore::touch(const QString &path)
 
 void GitDiffStore::evictOverBudget()
 {
-    // The most recent body always stays, even when it alone is over budget.
     while (m_bytes > m_budget && m_order.size() > 1)
         remove(m_order.constFirst());
 }

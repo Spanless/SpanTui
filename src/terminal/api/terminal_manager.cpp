@@ -5,10 +5,14 @@
 
 #include <QSet>
 #include <algorithm>
+#include <utility>
 
 namespace span::terminal {
 
-TerminalManager::TerminalManager(QObject *parent) : QObject(parent) {}
+TerminalManager::TerminalManager(QObject *parent, TerminalSession::ProcessFactory processFactory)
+    : QObject(parent),
+      m_processFactory(std::move(processFactory))
+{}
 
 TerminalManager::~TerminalManager() {
     qDeleteAll(m_sessions);
@@ -57,7 +61,7 @@ TerminalSession *TerminalManager::createSession(const QString &id,
     if (auto *existing = session(id)) {
         return existing;
     }
-    auto *created = new TerminalSession(id, cwd, options, this);
+    auto *created = new TerminalSession(id, cwd, options, this, m_processFactory);
     applySurfaceColors(created);
     m_sessions.insert(id, created);
     connectSession(created);
@@ -78,7 +82,6 @@ void TerminalManager::closeSession(const QString &id) {
     if (wasActive) {
         m_activeId.clear();
     }
-    // Explicit close kills this terminal's ConPTY process tree.
     removed->stop();
     const bool hadProgress = removed->progressState() != 0;
     delete removed;
@@ -94,13 +97,9 @@ void TerminalManager::closeSession(const QString &id) {
 void TerminalManager::setActiveSession(const QString &id) {
     const QString next = m_sessions.contains(id) ? id : QString();
     if (m_activeId == next) {
-        // Routing is idempotent. Restarting an exited process is an explicit
-        // lifecycle action and must never happen because catalog metadata was
-        // synchronized or translated.
         return;
     }
-    // Keep the previous PTY alive. Switching tabs only changes which session
-    // is focused for display/input — background terminals continue running.
+    // Keep background sessions running; only auto-start sessions never launched yet.
     m_activeId = next;
     if (TerminalSession *target = session(m_activeId)) {
         if (!target->launchAttempted()) {
@@ -142,9 +141,6 @@ void TerminalManager::synchronize(const QVector<TerminalSessionSpec> &sessions)
             options.insert(kSessionEnvironmentKey, spec.environment);
         }
         if (auto *existing = session(spec.id)) {
-            // A one-shot initial command is only listed once; a command the
-            // catalog keeps listing (a remote host whose endpoint can be
-            // edited) applies to the next start.
             if (!spec.commandLine.isEmpty()) {
                 existing->setLaunchOptions(options);
             }
@@ -159,15 +155,12 @@ void TerminalManager::synchronize(const QVector<TerminalSessionSpec> &sessions)
             closeSession(id);
         }
     }
-    // Catalog synchronization never chooses focus or restarts a process.
-    // SessionModel::activeSessionIdChanged is the sole routing trigger.
 }
 
 QString TerminalManager::sessionTitle(const QString &id) const {
     const auto *terminal = session(id);
     return terminal ? terminal->title() : QString();
 }
-
 
 void TerminalManager::setSurfaceColors(const QColor &foreground,
                                        const QColor &background,
@@ -195,7 +188,6 @@ void TerminalManager::applySurfaceColors(TerminalSession *session) const {
 void TerminalManager::connectSession(TerminalSession *terminal) {
     connect(terminal, &TerminalSession::stateChanged, this,
             &TerminalManager::sessionStatesChanged);
-    // Session tree labels follow the live title and activity.
     connect(terminal, &TerminalSession::titleChanged, this,
             &TerminalManager::sessionStatesChanged);
     connect(terminal, &TerminalSession::activityChanged, this,

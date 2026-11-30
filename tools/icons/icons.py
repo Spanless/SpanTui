@@ -1,4 +1,4 @@
-"""Static geometry of every SpanTui icon (docs/ui/icons.md). Emitted by generate.py."""
+"""Static geometry of every SpanTui icon. Emitted by generate.py."""
 import math
 
 from geo import Path, cat, circle_intersections, angle, norm

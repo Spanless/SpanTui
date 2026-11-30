@@ -12,8 +12,6 @@ namespace {
 constexpr int kDefaultIntervalMs = 3000;
 constexpr int kUnsupportedExitCode = 3;
 
-// Virtual links that only mirror traffic already counted on the real
-// interface (loopback, container bridges and their veth pairs).
 bool countedInterface(const QByteArray &name)
 {
     static const QList<QByteArray> skipped{"lo", "veth", "docker", "br-", "virbr"};
@@ -33,8 +31,6 @@ qint64 kibibytes(const QByteArray &field)
 
 QString remoteSystemSampleScript()
 {
-    // Only /proc/stat is required; every other section may be missing (no
-    // MemAvailable before Linux 3.14, no /proc/net/dev in some containers).
     return QStringLiteral("[ -r /proc/stat ] || exit 3\n"
                           "head -n 1 /proc/stat\n"
                           "grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached):' /proc/meminfo 2>/dev/null\n"
@@ -57,8 +53,7 @@ std::optional<RemoteSystemSample> parseRemoteSystemSample(const QByteArray &payl
         const QList<QByteArray> fields = line.split(' ');
         const QByteArray &tag = fields.first();
         if (tag == "cpu" && fields.size() >= 5) {
-            // user nice system idle [iowait irq softirq steal]; guest time is
-            // already part of user.
+            // Guest time is already included in user.
             quint64 total = 0;
             for (qsizetype i = 1; i < std::min<qsizetype>(fields.size(), 9); ++i) {
                 total += fields.at(i).toULongLong();
@@ -81,8 +76,7 @@ std::optional<RemoteSystemSample> parseRemoteSystemSample(const QByteArray &payl
             tx += counters.at(8).toLongLong();
             networkSeen = true;
         } else if (tag == "df" && fields.size() >= 7) {
-            // POSIX df: filesystem total used available capacity mount; read
-            // from the end, the filesystem name may contain spaces.
+            // Read df columns from the end because filesystem names may contain spaces.
             const qsizetype n = fields.size();
             sample.diskTotalBytes = kibibytes(fields.at(n - 5));
             sample.diskUsedBytes = kibibytes(fields.at(n - 4));
@@ -155,11 +149,9 @@ void RemoteSystemMonitor::setActive(bool active)
     }
     if (!active) {
         m_timer.stop();
-        // A reading still in flight lands after the view hid: drop it.
         m_pending = 0;
         return;
     }
-    // Rates across the hidden period would average over it; start over.
     m_previous.reset();
     m_sampleClock.invalidate();
     m_timer.start();
@@ -168,8 +160,7 @@ void RemoteSystemMonitor::setActive(bool active)
 
 void RemoteSystemMonitor::poll()
 {
-    // A failed channel stays down until the user reconnects it; polling it
-    // would relaunch ssh (and its password prompt) every interval.
+    // Don't poll a failed channel or it will re-trigger ssh password prompts every tick.
     if (!m_channel || m_pending != 0 || m_unsupported || m_channel->state() == RemoteShellChannel::State::Failed) {
         return;
     }
@@ -184,7 +175,6 @@ void RemoteSystemMonitor::handleReply(quint64 id, int exitCode, const QByteArray
     m_pending = 0;
     const std::optional<RemoteSystemSample> sample = exitCode == 0 ? parseRemoteSystemSample(payload) : std::nullopt;
     if (!sample) {
-        // Not Linux (or no usable /proc): stop asking this connection.
         m_unsupported = true;
         clear();
         return;
@@ -227,8 +217,6 @@ void RemoteSystemMonitor::handleChannelState()
     }
     switch (m_channel->state()) {
     case RemoteShellChannel::State::Idle:
-        // Stopped by an endpoint change: the next connection may reach
-        // another server.
         m_unsupported = false;
         m_pending = 0;
         clear();

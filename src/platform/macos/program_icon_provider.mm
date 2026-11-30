@@ -5,7 +5,6 @@
 #import <AppKit/AppKit.h>
 
 namespace {
-// Icons come in sizes up to 1024 px; the menus ask for far less.
 constexpr int kMinEdge = 16;
 constexpr int kMaxEdge = 256;
 } // namespace
@@ -20,8 +19,6 @@ QImage ProgramIconProvider::requestImage(const QString &id, QSize *size, const Q
     @autoreleasepool {
         NSImage *icon = path.isEmpty() ? nil : [[NSWorkspace sharedWorkspace] iconForFile:path.toNSString()];
         NSRect rect = NSMakeRect(0, 0, edge, edge);
-        // Picks the representation closest to the requested size instead of
-        // scaling the default one.
         CGImageRef cgImage = icon ? [icon CGImageForProposedRect:&rect context:nil hints:nil] : nullptr;
         if (cgImage) {
             image = QImage(edge, edge, QImage::Format_ARGB32_Premultiplied);

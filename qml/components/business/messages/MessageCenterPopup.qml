@@ -8,7 +8,6 @@ import SpanTui
 AnchorPopup {
     id: root
 
-    // Ticks every 30s while the popup is open so "x min ago" stays current.
     property int ageRevision: 0
 
     function formatAge(timestampMs) {
@@ -26,8 +25,8 @@ AnchorPopup {
     heading: qsTr("Messages")
     emptyText: qsTr("No messages")
     model: MessageCenter
-    glideHover: true
-    glideFillColor: Theme.hoverOnOverlay
+    readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
+    readonly property real hairline: PixelGrid.hairline(renderDpr)
 
     onOpening: {
         MessageCenter.inboxOpen = true
@@ -43,8 +42,7 @@ AnchorPopup {
         id: ageTicker
         interval: 30000
         repeat: true
-        // forceLayout() only repositions delegates; the age labels need an
-        // observable dependency to re-evaluate.
+        // forceLayout() only repositions; age labels need an observable tick dependency.
         onTriggered: root.ageRevision += 1
     }
 
@@ -63,13 +61,11 @@ AnchorPopup {
         required property string title
         required property string body
         required property var timestamp
-        readonly property bool glideRow: true
         property bool expanded: false
         readonly property int collapsedBodyLines: 3
         readonly property int unboundedBodyLines: 2147483647
         readonly property string detailsText:
             body.length > 0 ? title + "\n" + body : title
-
 
         width: ListView.view ? ListView.view.width : 0
         implicitHeight: rowContent.implicitHeight + Theme.spaceMd * 2
@@ -81,6 +77,28 @@ AnchorPopup {
                 duration: Theme.durMid
                 easing.type: Easing.OutCubic
             }
+        }
+
+        HoverHandler {
+            id: rowHover
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        }
+
+        CrispSurface {
+            anchors.fill: parent
+            anchors.leftMargin: Theme.spaceSm
+            anchors.rightMargin: Theme.spaceSm
+            anchors.topMargin: root.hairline
+            anchors.bottomMargin: root.hairline
+            devicePixelRatio: root.renderDpr
+            radius: Theme.radiusSm
+            fillEnabled: rowHover.hovered
+            fillTopColor: Theme.hoverOnOverlay
+            fillMiddleColor: fillTopColor
+            fillBottomColor: fillTopColor
+            strokeEnabled: false
+            shadowEnabled: false
+            opacity: rowHover.hovered ? 1 : 0
         }
 
         RowLayout {

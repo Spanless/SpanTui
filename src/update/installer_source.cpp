@@ -24,7 +24,6 @@ struct Package {
     QJsonObject manifest;
 };
 
-// Empty version when the manifest is missing or unreadable.
 Package readPackage(const QString &directory)
 {
     Package package;
@@ -40,7 +39,7 @@ Package readPackage(const QString &directory)
     return package;
 }
 
-} // namespace
+}
 
 QString InstallerSource::stampFileName()
 {
@@ -95,7 +94,6 @@ bool InstallerSource::isNewer(const QString &version, const QString &builtAtUtc,
     if (current.isNull() || candidate != current) {
         return current.isNull() || candidate > current;
     }
-    // Same version: a later local package build. ISO 8601 UTC sorts as text.
     return !builtAtUtc.isEmpty() && !currentBuiltAtUtc.isEmpty() && builtAtUtc > currentBuiltAtUtc;
 }
 
@@ -108,8 +106,6 @@ InstallerSource::Result InstallerSource::probe(const QString &folder, const QStr
         result.reason = tr("No update source path configured.");
         return result;
     }
-    // A new version gets a new folder, so the source stays the same folder
-    // from one release to the next.
     const QDir root(folder);
     Package newest;
     QString unreadable;
@@ -136,8 +132,7 @@ InstallerSource::Result InstallerSource::probe(const QString &folder, const QStr
         return result;
     }
 
-    // The newest package is the one on offer: an older one never stands in
-    // for it, so a broken newest package is reported rather than skipped.
+    // Never fall back to older packages when the newest is broken.
     result.availableVersion = newest.version;
     for (const QJsonValue &value : newest.manifest.value(QStringLiteral("artifacts")).toArray()) {
         const QJsonObject artifact = value.toObject();

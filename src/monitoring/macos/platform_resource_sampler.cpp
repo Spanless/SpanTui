@@ -13,7 +13,6 @@
 
 namespace {
 
-// Children listed per process; a shell's foreground job rarely has more.
 constexpr int kMaxChildrenPerProcess = 256;
 
 struct ProcessUsage {
@@ -21,8 +20,7 @@ struct ProcessUsage {
     qint64 residentBytes = 0;
 };
 
-// proc_taskinfo reports CPU time in Mach absolute-time units: nanoseconds on
-// Intel, 1/24 µs ticks on Apple silicon.
+// proc_taskinfo CPU times are Mach ticks (ns on Intel, 1/24 us on Apple silicon).
 qint64 machTicksToMilliseconds(quint64 ticks)
 {
     static const mach_timebase_info_data_t timebase = [] {
@@ -54,7 +52,6 @@ QSet<quint32> collectProcessTree(pid_t root)
         const pid_t pid = pending.takeLast();
         if (tree.contains(quint32(pid))) continue;
         tree.insert(quint32(pid));
-        // A pid count (-1 on failure), at most what the buffer holds.
         const int count = qMin(proc_listchildpids(pid, children, int(sizeof(children))), kMaxChildrenPerProcess);
         for (int i = 0; i < count; ++i) {
             if (children[i] > 0) pending.append(children[i]);
@@ -112,8 +109,7 @@ public:
                     cpuDeltaMs += one.cpuMs - previous.value();
                 }
             }
-            // macOS has no private-bytes counter per process; resident memory
-            // is the closest figure for both values.
+            // macOS lacks per-process private bytes; report resident memory for both.
             session.privateBytes = totalResident;
             session.workingSetBytes = totalResident;
             session.lastCpuByPid = nextCpuByPid;
@@ -131,7 +127,7 @@ private:
     qint64 m_lastProcessCpuMs = 0;
 };
 
-} // namespace
+}
 
 std::shared_ptr<ResourceSampleProvider> createPlatformResourceSampleProvider()
 {

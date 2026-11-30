@@ -1,10 +1,6 @@
 import QtQuick
 import SpanTui
 
-// The icon embedded in a program or .ico file, read through the
-// "programicon" image provider (ProgramIconProvider). Full color, never
-// tinted: it is the program's own mark, like the shells in Windows Terminal.
-// An empty `path`, or a file without an icon, leaves the box blank.
 Image {
     id: root
 

@@ -29,7 +29,7 @@ void postSuccess(const QString &message)
     post(MessageKind::Success, message);
 }
 
-} // namespace
+}
 
 void connectFileTreeMessages(FileTreeModel *files, QObject *lifetime)
 {
@@ -57,4 +57,4 @@ void connectRemoteFileMessages(span::remote::RemoteFileModel *files, QObject *li
                      lifetime, postSuccess);
 }
 
-} // namespace span::application
+}

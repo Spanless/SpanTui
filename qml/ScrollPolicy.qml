@@ -2,9 +2,6 @@ pragma Singleton
 
 import QtQuick
 
-// For every Flickable. A mouse drag-flick would fight text selection and the
-// scrollbar, so only touch flicks. Nested viewports scroll the one under the
-// pointer; a gesture it cannot use goes to the next ancestor.
 QtObject {
     readonly property int acceptedButtons: Qt.NoButton
     readonly property int boundsBehavior: Flickable.StopAtBounds
@@ -110,8 +107,6 @@ QtObject {
                       ? -pixelY
                       : angleDistance(angleY, lineExtent, wheelScrollLines, verticalBounds.extent)
 
-        // Each axis takes only its own input, even when the other cannot
-        // scroll. Shift+wheel asks for horizontal.
         if ((event.modifiers & Qt.ShiftModifier) && distanceX === 0) {
             distanceX = distanceY
             distanceY = 0
@@ -137,8 +132,6 @@ QtObject {
             localY = mapped.y
         }
 
-        // The nested viewport under the pointer owns the gesture. Its handler
-        // applies movement and, at a bound, chains to ancestors.
         if (deepestViewportAt(viewport, localX, localY))
             return false
 

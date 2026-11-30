@@ -1,12 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Shared pane empty state: centered muted icon, lg title, sm subtitle and an
-// optional action. `active` owns both visibility and the entrance; the block
-// itself rides at fadeLg so it never competes with real content. Entrance is
-// staggered top-down: each block rises a small step and fades in on its own
-// eased slice of one clock, and the icon settles from a slight shrink.
-// Reduced motion snaps.
 Item {
     id: root
 
@@ -20,8 +14,6 @@ Item {
 
     signal actionTriggered()
 
-    // Entrance clock (0 → 1 over durSlow). Block i starts at i * staggerShift
-    // and takes staggerSpan of the clock, eased out-cubic.
     property real entrance: 1
     readonly property real staggerShift: 0.15
     readonly property real staggerSpan: 0.55
@@ -60,8 +52,6 @@ Item {
         NumberAnimation { duration: Theme.durMid; easing.type: Easing.OutCubic }
     }
 
-    // Hosts that size it to its content (instead of filling a pane) get the
-    // block plus spaceLg above and below.
     implicitHeight: content.implicitHeight + Theme.spaceLg * 2
 
     Column {
@@ -104,8 +94,6 @@ Item {
             transform: Translate { y: (1 - root.blockEnter(2)) * Theme.spaceSm }
         }
 
-        // The wrapper carries the entrance fade — ChromeButton's own opacity
-        // is its disabled tier.
         Item {
             anchors.horizontalCenter: parent.horizontalCenter
             visible: root.actionText.length > 0

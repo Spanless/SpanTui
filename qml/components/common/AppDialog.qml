@@ -3,22 +3,15 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Shared modal dialog shell: centered PopupSurface card over the theme scrim,
-// lg heading + muted message, caller body, right-aligned confirm row. All
-// dialogs share the slide+pop enter/exit recipe and the dialog size ladder.
 AppPopup {
     id: root
 
     property string heading: ""
     property string message: ""
-    // "sm" | "md" | "lg" — width tier; md is the default prompt.
     property string size: "md"
-    // Two-physical-pixel accent signature along the top edge (name/identity
-    // prompts); plain confirms leave it off.
     property bool accentRim: false
     property string cancelText: qsTr("Cancel")
     property string confirmText: ""
-    // "primary" | "danger" — the confirm button's kind.
     property string confirmKind: "primary"
     property bool confirmEnabled: true
     default property alias body: bodySlot.data

@@ -1,15 +1,10 @@
 import QtQuick
 import SpanTui
 
-// Pure grid geometry for WorkspaceCanvas: column/row placement of center
-// tiles and drop hit-testing. Every function reads WorkspaceLayout directly,
-// so a binding that calls it re-evaluates when the layout changes.
 QtObject {
     id: geometry
 
-    // Owning WorkspaceCanvas (islandX/islandY/islandW/islandH).
     required property Item canvas
-    // Center slot size (tiles fill it; the last column stretches to its edge).
     property real slotWidth: 0
     property real slotHeight: 0
 
@@ -43,7 +38,6 @@ QtObject {
         return Number(widths[column])
     }
 
-    // The last column absorbs whatever slot width the stored widths leave.
     function filledColumnWidth(column) {
         const last = WorkspaceLayout.centerColumnWidths.length - 1
         if (column === last)

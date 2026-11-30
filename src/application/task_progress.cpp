@@ -15,7 +15,7 @@ QString normalizedSource(const QString &source)
     return source.trimmed();
 }
 
-} // namespace
+}
 
 TaskProgressService::TaskProgressService(QObject *parent)
     : QAbstractListModel(parent)
@@ -270,7 +270,6 @@ void TaskProgressService::rebuildAggregates()
 {
     const int active = int(std::count_if(m_entries.cbegin(), m_entries.cend(),
                                          [](const Entry &entry) { return entry.running; }));
-    // Rows stay sorted running-first, newest-first, so row 0 is the primary.
     const Entry *primary = m_entries.isEmpty() ? nullptr : &m_entries.constFirst();
     const QString title = primary ? primary->title : QString();
     const int outcome = primary ? int(primary->outcome) : Running;
@@ -341,4 +340,4 @@ void TaskProgressService::maintainEntries()
     scheduleMaintenance();
 }
 
-} // namespace span::application
+}

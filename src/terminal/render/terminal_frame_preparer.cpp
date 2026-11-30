@@ -19,9 +19,6 @@ bool nearlyEqual(qreal left, qreal right) {
     return std::abs(left - right) <= 0.0001;
 }
 
-// Collects non-chrome text glyph cells across multiple dirty rows so
-// TerminalGlyphCache::load() can rasterize large cold batches in parallel on
-// the shared helper pool before single-pass row geometry emission.
 QVector<TerminalGlyphCell> collectGlyphCells(const QVector<Line> &lines, const QVector<qsizetype> &batchRows,
                                              const TerminalFontSet &fonts)
 {
@@ -74,7 +71,6 @@ size_t qHash(const RowKey &key, size_t seed = 0) noexcept
     return qHashMulti(seed, key.id, key.revision);
 }
 
-// Shared by every preparer; stopped when the process exits.
 struct PreparationThread {
     QThread thread;
 
@@ -98,15 +94,12 @@ QThread *preparationThread()
 
 } // namespace
 
-// Lives on the preparation thread and is deleted there: the shared glyph cache
-// keeps that thread's fonts and weak-ptr registry updates must happen only on
-// the preparation thread. Outlives its preparer, so queued runs check `owner`.
+// Lives and dies on preparation thread (QRawFont affinity); outlives preparer so checks owner.
 class TerminalFramePreparer::Worker final : public QObject {
 public:
     ~Worker() override { glyphs.reset(); }
 
     std::shared_ptr<TerminalGlyphCache> glyphs;
-    // Held for a whole run; the preparer's destructor clears it.
     std::mutex ownerMutex;
     TerminalFramePreparer *owner = nullptr;
 };
@@ -121,7 +114,6 @@ TerminalFramePreparer::TerminalFramePreparer(QObject *parent) : QObject(parent)
 TerminalFramePreparer::~TerminalFramePreparer() {
     if (!m_worker) return;
     {
-        // Waits only for this preparer's frame in flight.
         std::lock_guard lock(m_worker->ownerMutex);
         m_worker->owner = nullptr;
     }
@@ -148,9 +140,6 @@ TerminalFramePreparer::prepare(const TerminalPreparedFrame *previous,
     const TerminalFrameSnapshot &current = *frame->snapshot;
     const QVector<Line> &lines = current.frame.lines;
     const TerminalFrameSnapshot *before = previous && previous->snapshot ? previous->snapshot.get() : nullptr;
-    // Row ids and revisions belong to one engine, which a new transport
-    // replaces; prepared rows are row-relative, so a row that only moved
-    // keeps its prepared geometry.
     QHash<RowKey, std::shared_ptr<const TerminalPreparedRow>> reusable;
     if (before && previous->styleGeneration == style.generation && nearlyEqual(previous->baseline, frame->baseline)
         && before->transportEpoch == current.transportEpoch && before->frame.columns == current.frame.columns) {
@@ -159,8 +148,7 @@ TerminalFramePreparer::prepare(const TerminalPreparedFrame *previous,
         for (qsizetype index = 0; index < count; ++index) {
             const Line &line = before->frame.lines.at(index);
             const auto &row = previous->rows.at(index);
-            // Rows of a replaced atlas still draw correctly, but must not
-            // keep that atlas alive; they are rebuilt into the current one.
+            // Rebuild rows from a replaced atlas so they don't keep the old atlas alive.
             if (line.id.isNull() || !row || row->geometry.atlas != glyphs->atlas()) continue;
             reusable.insert({line.id, line.revision}, row);
         }
@@ -260,7 +248,6 @@ void TerminalFramePreparer::run() {
             epoch = m_resetEpoch;
         }
         if (style.generation != 0) {
-            // The GUI keeps using its own copies of these fonts.
             style.fonts.isolate();
             m_workerStyle = std::move(style);
             m_worker->glyphs = TerminalGlyphCache::acquire(m_workerStyle.fonts);

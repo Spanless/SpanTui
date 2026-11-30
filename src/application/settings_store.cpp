@@ -22,9 +22,6 @@ namespace {
 
 constexpr int kSaveDelayMs = 250;
 
-// Persists the per-project focused session independently of the single
-// `sessions.active` column, so restarting restores each project's last
-// terminal instead of collapsing every project to one global selection.
 QString activeByProjectJson(const QVector<SessionRecord> &sessions)
 {
     QJsonObject activeByProject;
@@ -36,9 +33,8 @@ QString activeByProjectJson(const QVector<SessionRecord> &sessions)
     return QString::fromUtf8(QJsonDocument(activeByProject).toJson(QJsonDocument::Compact));
 }
 
-} // namespace
+}
 
-// Rolls back unless commit() succeeds.
 class SettingsStore::Transaction {
 public:
     explicit Transaction(SettingsStore &store) : m_store(store)
@@ -191,7 +187,7 @@ void SettingsStore::setValue(const QString &key, const QString &value)
 bool SettingsStore::writeValue(const QString &key, const QString &value)
 {
     QSqlQuery query(QSqlDatabase::database(m_connectionName));
-    // Qt SQLite binds empty QString as NULL; settings.value is NOT NULL.
+    // Qt SQLite binds empty QString as NULL; column is NOT NULL.
     query.prepare(QStringLiteral("insert into settings(key, value) values(?, ifnull(?, '')) "
                                  "on conflict(key) do update set value = excluded.value"));
     query.addBindValue(key);
@@ -280,7 +276,6 @@ void SettingsStore::setSessionModel(SessionModel *model)
     m_sessionModel = model;
     if (m_sessionModel) {
         connect(m_sessionModel, &SessionModel::sessionsChanged, this, &SettingsStore::saveSessions);
-        // Selection-only: update active flags, not a full catalog rewrite.
         connect(m_sessionModel, &SessionModel::activeSessionIdChanged, this, &SettingsStore::saveActiveSessionFlags);
     }
 }
@@ -360,7 +355,7 @@ bool SettingsStore::saveSessions()
         insert.addBindValue(session.cwd);
         insert.addBindValue(session.active ? 1 : 0);
         insert.addBindValue(i);
-        // A null QString binds as SQL NULL; the column is "not null".
+        // Null QString binds as SQL NULL; column is NOT NULL.
         insert.addBindValue(session.shellProfile.isNull() ? QStringLiteral("") : session.shellProfile);
         if (!insert.exec()) {
             emit errorOccurred(insert.lastError().text());
@@ -407,4 +402,4 @@ bool SettingsStore::saveActiveSessionFlags()
     return writeValue(kSettingActiveSessionByProject, activeByProjectJson(sessions)) && transaction.commit();
 }
 
-} // namespace span::application
+}

@@ -3,7 +3,6 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// File viewer overlay: the shared FindBar, or a go-to-line field.
 Item {
     id: root
 
@@ -11,6 +10,7 @@ Item {
     property bool gotoVisible: false
     property bool searchValid: true
     property int matchCount: 0
+    property int currentIndex: 0
     property int lineCount: 1
     property int cursorLine: 1
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
@@ -21,14 +21,25 @@ Item {
     signal goToLineRequested(int line)
     signal closeRequested()
 
-    function focusSearch() {
-        findBar.focusSearch()
+    function focusSearch(seed: string): void {
+        findBar.focusSearch(seed)
     }
 
-    function focusGoto() {
+    function emitQuery(): void {
+        findBar.emitQuery()
+    }
+
+    function focusGoto(): void {
         gotoField.text = String(root.cursorLine)
         gotoField.forceActiveFocus()
         gotoField.selectAll()
+    }
+
+    function submitGoto(): void {
+        const line = parseInt(gotoField.text, 10)
+        if (!Number.isFinite(line) || line < 1)
+            return
+        root.goToLineRequested(Math.min(line, Math.max(1, root.lineCount)))
     }
 
     height: barOpen ? findBar.implicitHeight : 0
@@ -40,6 +51,7 @@ Item {
         visible: root.searchVisible
         valid: root.searchValid
         matchCount: root.matchCount
+        currentIndex: root.currentIndex
         onQueryChanged: (text, caseSensitive, wholeWord, regex) =>
                         root.queryChanged(text, caseSensitive, wholeWord, regex)
         onNextRequested: backwards => root.nextRequested(backwards)
@@ -63,9 +75,10 @@ Item {
             UiField {
                 id: gotoField
                 Layout.fillWidth: true
-                placeholderText: qsTr("Go to line")
+                placeholderText: qsTr("Line (1–%1)").arg(Math.max(1, root.lineCount))
                 validator: IntValidator { bottom: 1; top: Math.max(1, root.lineCount) }
-                Keys.onReturnPressed: root.goToLineRequested(parseInt(text))
+                Keys.onReturnPressed: root.submitGoto()
+                Keys.onEnterPressed: root.submitGoto()
                 Keys.onEscapePressed: root.closeRequested()
             }
             ChromeButton {

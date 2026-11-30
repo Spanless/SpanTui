@@ -25,24 +25,16 @@ constexpr qsizetype kWorkerOutputBudgetBytes = 64 * 1024;
 constexpr qint64 kWorkerOutputBudgetMs = 2;
 constexpr qint64 kActivitySignalIntervalMs = 250;
 constexpr qsizetype kMaximumObservedCsiBytes = 256;
-// Selection drag past the viewport edge: one row per tick.
 constexpr int kAutoscrollIntervalMs = 50;
-// History pages are compressed once output has been quiet this long.
 constexpr int kCompressIdleMs = 10'000;
-// Scroll jumps this long apart count as one drag; the overscan stays narrow.
 constexpr int kOverscanSettleMs = 150;
 constexpr int kPasteUtf16UnitsPerSlice = 4096;
 constexpr qsizetype kPasteQueueResumeBytes = 768 * 1024;
 constexpr int kMaximumPendingPasteUtf16Units = 16 * 1024 * 1024;
-// The answer to a paste event's read carries the whole pasted image, base64
-// encoded (4/3) and framed in OSC 5522 chunks, in one engine turn, far past
-// what the process backend takes at once. The backlog holds the largest image
-// the session offers, with room for the framing.
+// Holds largest base64 OSC 5522 pasted image plus framing.
 constexpr qsizetype kMaximumPendingEngineWriteBytes = kPasteImageMaxBytes * 3 / 2;
-// Queued engine output goes to the backend in slices it can take whole; it
-// refuses any single write past its own 1 MiB budget.
+// Slice engine writes below backend's 1 MiB per-write cap.
 constexpr qsizetype kEngineWriteSliceBytes = 64 * 1024;
-// Retry delays while the process is starting or backed up.
 constexpr int kEngineWriteRetryMs = 16;
 constexpr int kPasteRetryMs = 5;
 Q_LOGGING_CATEGORY(terminalProtocolLog, "span.terminal.protocol", QtWarningMsg)
@@ -77,7 +69,6 @@ bool hasObservedEvent(const SynchronizedUpdateSpan &span) noexcept
         || span.modifyOtherKeysAfter >= 0;
 }
 
-// What the worker needs to know about one complete CSI.
 void observeCsi(QByteArrayView csi, SynchronizedUpdateSpan *span)
 {
     if (csi == QByteArrayView("\x1b[3J")) {
@@ -106,8 +97,6 @@ void observeCsi(QByteArrayView csi, SynchronizedUpdateSpan *span)
         }
         return;
     }
-    // XTMODKEYS: CSI > 4 ; n m sets modifyOtherKeys, CSI > 4 m and
-    // CSI > 4 n reset it.
     if (csi[2] == '>' && (final == 'm' || final == 'n')) {
         const qsizetype firstSep = params.indexOf(';');
         const QByteArrayView firstToken = firstSep < 0 ? params : params.sliced(0, firstSep);
@@ -158,8 +147,7 @@ void SynchronizedUpdateParser::scan(QByteArrayView bytes, const SpanCallback &ca
             m_candidate.append(byte);
             ++pos;
         } else {
-            // Malformed or pathologically long CSI: preserve it verbatim,
-            // then reconsider this byte as a possible new ESC sequence.
+            // Malformed/oversized CSI: emit verbatim and re-scan terminating byte as potential ESC.
             const QByteArray aborted = std::exchange(m_candidate, {});
             callback(SynchronizedUpdateSpan{aborted});
         }
@@ -203,8 +191,6 @@ void SynchronizedUpdateParser::scan(QByteArrayView bytes, const SpanCallback &ca
             }
             pos = csiEnd;
         } else {
-            // Malformed or pathologically long CSI: keep in current span and
-            // reconsider the terminating byte as a possible new ESC sequence.
             pos = scanPos;
         }
     }
@@ -268,15 +254,12 @@ void TerminalCoreWorker::initialize() {
     m_compressTimer->setSingleShot(true);
     m_compressTimer->setInterval(kCompressIdleMs);
     connect(m_compressTimer, &QTimer::timeout, this, [this]() {
-        // A session nobody watches will not scroll back soon: compress all.
         if (m_engine) m_engine->compressHistory(!m_rendererActive);
     });
     m_overscanTimer = new QTimer(this);
     m_overscanTimer->setSingleShot(true);
     m_overscanTimer->setInterval(kOverscanSettleMs);
     connect(m_overscanTimer, &QTimer::timeout, this, [this]() {
-        // The drag stopped: the next frame brings the overscan smooth
-        // scrolling draws from.
         if (!m_engine) return;
         m_engine->setWideOverscan(true);
         requestPresentation(false);
@@ -374,7 +357,6 @@ void TerminalCoreWorker::attachProcess(std::shared_ptr<TerminalProcess> process,
 {
     m_process = std::move(process);
     if (m_process && (columns != m_columns || rows != m_rows)) {
-        // The view moved on while the child started.
         m_scheduler.repaintExpected(nowMs());
         m_process->requestResize(m_columns, m_rows);
     }
@@ -389,8 +371,7 @@ void TerminalCoreWorker::finishTransport() {
         return;
     }
 
-    // The producer has already stopped, so this reaches a stable queue tail
-    // and also releases a wake reservation left by the final PTY callback.
+    // Producer already stopped; drains remaining tail and releases final wake reservation.
     QByteArray bytes;
     while (m_outputQueue && m_outputQueue->take(&bytes, kWorkerOutputSliceBytes)) {
         processOutput(bytes);
@@ -401,16 +382,14 @@ void TerminalCoreWorker::finishTransport() {
 
     const QByteArray incompleteControl = m_protocolParser.flushPending();
     if (!incompleteControl.isEmpty()) {
-        // Show the received bytes, then cancel the incomplete escape.
+        // Flush incomplete control bytes and cancel with CAN (0x18).
         m_engine->feed(incompleteControl);
-        m_engine->feed(QByteArrayView("\x18", 1)); // CAN
+        m_engine->feed(QByteArrayView("\x18", 1));
         if (m_selectionCacheActive) {
             m_selectionTextDirty = true;
         }
     }
 
-    // A dead transport can never complete a 2026 transaction or a reprint;
-    // present its final state.
     m_scheduler.resetProtocol();
     requestPresentation(true);
 }
@@ -430,7 +409,7 @@ void TerminalCoreWorker::beginTransportEpoch() {
     try {
         createEngine();
     } catch (...) {
-        // A missing engine would look live and drop every keystroke.
+        // Restore previous engine on failure so session doesn't silently drop input.
         m_engine = std::move(previous);
         emit transportEpochFailed();
         return;
@@ -448,8 +427,7 @@ void TerminalCoreWorker::beginTransportEpoch() {
         m_frameStore->discardNotification();
     clearSelectedTextCache();
     emit titleChanged(QString(), m_inputToken);
-    // Before returning: the old child's snapshot would pass for a ready
-    // prompt, and early input would land at its cursor.
+    // Publish blank frame immediately so stale snapshot doesn't accept early input.
     publishSnapshot();
     scheduleSearchStep();
 }
@@ -473,8 +451,7 @@ void TerminalCoreWorker::drainOutput() {
 void TerminalCoreWorker::settleOutput()
 {
     if (!ensureInitialized()) return;
-    // Unbudgeted: everything queued now is parsed before this returns. A wake
-    // reservation stays with the drainOutput() already posted for it.
+    // Unbudgeted drain so queued host events emit before later posts.
     qsizetype processed = 0;
     while (const qsizetype slice = consumeOutputSlice()) processed += slice;
     finishConsumingOutput(processed);
@@ -486,8 +463,6 @@ qsizetype TerminalCoreWorker::consumeOutputSlice()
     bool endsWrite = false;
     if (!m_outputQueue || !m_outputQueue->take(&bytes, kWorkerOutputSliceBytes, &endsWrite)) return 0;
     processOutput(bytes);
-    // Only the end of a producer write is a cut point; evaluating per chunk
-    // publishes there instead of wherever a slice or timer lands.
     m_scheduler.outputConsumed(nowMs(), endsWrite);
     schedulePresentation();
     return bytes.size();
@@ -509,8 +484,6 @@ void TerminalCoreWorker::processOutput(const QByteArray &bytes) {
             if (m_selectionCacheActive) {
                 m_selectionTextDirty = true;
             }
-            // Only records the change; presentation is decided at the next
-            // cut point. Rows that did not change are reused by the frame.
             markDirty();
         }
         if (span.win32InputAfter) m_engine->setWin32InputMode(*span.win32InputAfter);
@@ -528,16 +501,14 @@ void TerminalCoreWorker::handleBoundary(SynchronizedUpdateBoundary boundary) {
     case SynchronizedUpdateBoundary::None:
         return;
     case SynchronizedUpdateBoundary::RedrawBegin:
-        // ED3 starts a whole-transcript reprint (omp/pi-tui, without 2026).
+        // ED3 starts a whole-transcript reprint (e.g. omp/pi-tui without DEC 2026).
         m_scheduler.redrawBegin(nowMs());
         break;
     case SynchronizedUpdateBoundary::Begin:
         m_scheduler.synchronizedBegin(nowMs());
         break;
     case SynchronizedUpdateBoundary::End:
-        // The application's frame is complete exactly here, even when the
-        // producer's write continues with the next transaction; publish it
-        // before those bytes are parsed.
+        // Publish inline at 2026 end before parsing subsequent bytes in the same write.
         m_scheduler.synchronizedEnd(nowMs());
         schedulePresentation(true);
         return;
@@ -561,21 +532,18 @@ void TerminalCoreWorker::requestPresentation(bool immediate) {
 }
 
 void TerminalCoreWorker::schedulePresentation(bool publishInline) {
-    // Publishes without a consumer too (at a lower rate): a reattaching view
-    // must find background output in latest().
+    // Still publish at low rate without a consumer so reattaching views see background output.
     if (!m_initialized || m_shuttingDown || !m_presentTimer) return;
     const qint64 now = nowMs();
     const bool outputPending = m_outputQueue && m_outputQueue->size() > 0;
     const TerminalPresentationScheduler::Decision decision = m_scheduler.evaluate(now, outputPending);
     if (decision.released == TerminalPresentationScheduler::Release::SynchronizedStall) {
-        // ratatui apps wrap every frame in 2026; a lost end must not freeze
-        // all later redraws.
+        // Unclosed DEC 2026 must not stall later frames.
         qCWarning(terminalProtocolLog) << "PTY synchronized update received no bytes for" << kSynchronizedStallMs
                                        << "ms before its reset; releasing presentation";
     }
     if (decision.publish && !publishInline && outputPending) {
-        // Writes already queued behind this one coalesce into the frame; the
-        // timer re-evaluates, so a cut point lost meanwhile is waited for.
+        // Defer via zero-timer to coalesce queued writes into one frame.
         m_presentTimer->start(0);
         return;
     }
@@ -598,9 +566,6 @@ void TerminalCoreWorker::publishSnapshot() {
         return;
     }
 
-    // The engine pairs the cursor, selection and search highlights with the
-    // exact rows of one terminal state; only a protocol-declared CSI ?2026
-    // transaction may defer that state.
     TerminalFrameSnapshot snapshot;
     snapshot.frame = m_engine->frame();
     if (!snapshot.frame.hasSelection) {
@@ -655,7 +620,6 @@ void TerminalCoreWorker::publishSnapshot() {
             emit frameAvailable();
         }
     } else {
-        // Release the reservation so the next attach gets notified.
         if (m_frameStore) {
             m_frameStore->discardNotification();
         }
@@ -680,7 +644,6 @@ void TerminalCoreWorker::setRenderConsumer(bool active, int maximumFramesPerSeco
         return;
     }
     if (!wasActive) {
-        // A new consumer has no prepared rows to reuse.
         ++m_liveFullRefreshRevision;
         requestPresentation(true);
         return;
@@ -715,7 +678,7 @@ void TerminalCoreWorker::resize(int columns, int rows, quint64 viewportEpoch) {
         details.insert(QStringLiteral("historyLines"), m_engine->scrollbackRows());
         TerminalViewportTrace::record(m_sessionId, QStringLiteral("core-before-resize"), details);
     }
-    // Reflow moves the viewport; the view takes the new position.
+    // Resize core engine BEFORE requestResize(process) so child repaints parse on the new grid.
     m_engine->resize(columns, rows);
     if (m_selectionCacheActive) {
         syncSelectedText();
@@ -899,8 +862,6 @@ void TerminalCoreWorker::drainPaste()
         sendPasteBody(chunk);
         m_pasteOffset += count;
     }
-    // The last slice closes the bracket in the same turn, so a paste that
-    // fits one slice is complete before the next key arrives.
     if (m_pasteOffset >= paste.text.size()) {
         m_inputToken = paste.token;
         m_inputToken.kind = TerminalInputKind::PasteEnd;
@@ -958,8 +919,7 @@ void TerminalCoreWorker::cancelQueuedInput(bool includeProtocol)
     m_pendingEngineWriteBytes = 0;
     for (const auto &write : m_pendingEngineWrites) m_pendingEngineWriteBytes += write.bytes.size();
     if (wasPasteOpen) {
-        // Close the engine-side bracketed-paste context using the live user
-        // serial so the closing sequence is not dropped after interrupt().
+        // Close bracketed paste with live userSerial so interrupt() doesn't drop the closing marker.
         const TerminalInputToken closeToken{
             m_inputToken.epoch, m_inputToken.epoch ? m_inputToken.epoch->userSerial.load(std::memory_order_acquire) : 0,
             TerminalInputKind::PasteEnd};
@@ -976,8 +936,7 @@ void TerminalCoreWorker::beginPaste(const TerminalPasteOffer &offer, bool hasTex
     m_pasteBracketed = false;
     followInput();
     if (!offer.representations.isEmpty()) {
-        // The event is a request the child answers, not the opening of a
-        // bracket the transport must close on interrupt.
+        // Mode 5522 paste event is a request, not a bracket to close on interrupt.
         const TerminalInputKind kind = std::exchange(m_inputToken.kind, TerminalInputKind::User);
         const bool taken = m_engine->pasteEvent(offer.representations);
         m_inputToken.kind = kind;
@@ -1114,7 +1073,6 @@ void TerminalCoreWorker::clearSelectedTextCache()
 void TerminalCoreWorker::setSearchNeedle(const QString &needle)
 {
     m_searchNeedle = needle;
-    // A new needle scrolls to its newest match once the first one is found.
     m_searchRevealPending = !needle.isEmpty();
     if (!ensureInitialized()) return;
     m_engine->setSearchNeedle(needle);
@@ -1125,7 +1083,6 @@ void TerminalCoreWorker::setSearchNeedle(const QString &needle)
 void TerminalCoreWorker::selectSearchMatch(bool newer)
 {
     if (!ensureInitialized() || m_searchNeedle.isEmpty()) return;
-    // Matches beyond what has been counted so far are not selectable yet.
     m_searchRevealPending = false;
     m_engine->advanceSearch();
     m_engine->selectSearchMatch(newer);
@@ -1138,7 +1095,6 @@ void TerminalCoreWorker::selectSearchMatch(bool newer)
 void TerminalCoreWorker::scheduleSearchStep()
 {
     if (m_searchNeedle.isEmpty() || !m_searchTimer || m_searchTimer->isActive()) return;
-    // A zero timer lets queued output and input run between steps.
     m_searchTimer->start(0);
 }
 
@@ -1149,7 +1105,6 @@ void TerminalCoreWorker::searchStep()
     if (m_searchRevealPending) {
         const TerminalSearchStatus status = m_engine->searchStatus();
         if (status.total > 0) {
-            // With nothing selected, the older-ward step selects the newest match.
             m_searchRevealPending = false;
             m_engine->selectSearchMatch(false);
             syncSelectedText();

@@ -24,10 +24,8 @@ constexpr auto kLocalEnabledKey = "localSourceEnabled";
 constexpr auto kLocalPathKey = "localSourcePath";
 constexpr auto kAutoApplyKey = "autoApply";
 constexpr int kApiTimeoutMs = 15000;
-// Inactivity limit: a stalled download fails, a slow one does not.
 constexpr int kDownloadTimeoutMs = 60000;
 constexpr qint64 kChunkBytes = 1024 * 1024;
-// QFuture progress is an int, so worker steps count KiB.
 constexpr qint64 kProgressUnitBytes = 1024;
 
 int progressUnits(qint64 bytes)
@@ -51,20 +49,17 @@ QByteArray userAgent() {
     return QStringLiteral("SpanTui/%1").arg(QCoreApplication::applicationVersion()).toUtf8();
 }
 
-// Staged installers: <data root>\cache\updates. The one that ran stays until
-// the next update stages its successor.
 QString updatesDirectory() {
     return QDir(span::core::ProductPaths::cacheDirectory()).filePath(QStringLiteral("updates"));
 }
 
-} // namespace
+}
 
 UpdateService::UpdateService(QObject *parent) : QObject(parent) {
     QSettings settings(span::core::ProductPaths::settingsPath(), QSettings::IniFormat);
     settings.beginGroup(QString::fromLatin1(kSettingsGroup));
     m_localSourceEnabled = settings.value(QString::fromLatin1(kLocalEnabledKey), false).toBool();
     m_localSourcePath = settings.value(QString::fromLatin1(kLocalPathKey)).toString();
-    // Default off: manual check + confirm dialog is safer for day-to-day use.
     m_autoApply = settings.value(QString::fromLatin1(kAutoApplyKey), false).toBool();
     settings.endGroup();
     m_releaseFeedUrl = GitHubRelease::latestReleaseUrl();
@@ -76,7 +71,7 @@ UpdateService::UpdateService(QObject *parent) : QObject(parent) {
 
 UpdateService::~UpdateService()
 {
-    // A step still running must not start Setup after the window is gone.
+    // Cancel in-flight apply so Setup cannot launch after window teardown.
     m_applyJob.cancel();
 }
 
@@ -172,7 +167,6 @@ QString UpdateService::sourceLocation() const { return m_sourceLocation; }
 QUrl UpdateService::downloadPageUrl() const
 {
     if (m_localSourceEnabled) {
-        // The newest package's folder, which also holds its portable zip.
         return QUrl::fromLocalFile(m_localProbe.installer.isEmpty() ? m_localSourcePath
                                                                     : QFileInfo(m_localProbe.installer).absolutePath());
     }
@@ -250,7 +244,6 @@ void UpdateService::setStatus(const QString &message, bool available) {
 }
 
 void UpdateService::resetSource(const QString &cancelReason) {
-    // An apply the user confirmed runs to completion against its own source.
     if (m_applying) {
         return;
     }
@@ -349,7 +342,7 @@ void UpdateService::checkRemote(quint64 generation, bool applyIfAvailable, bool 
         const int httpStatus =
             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (reply->error() != QNetworkReply::NoError) {
-            // /releases/latest answers 404 until a stable release exists.
+            // GitHub /releases/latest returns 404 before any stable release is published.
             if (httpStatus == 404) {
                 result.reason = tr("No stable release has been published yet.");
             } else {
@@ -406,8 +399,6 @@ void UpdateService::finishCheck(const CheckResult &result, bool applyIfAvailable
         emit visibleCheckFinished(true, message);
     }
 
-    // Startup/path-change callers explicitly opt into apply; an image that
-    // cannot install only reports the update.
     if (applyIfAvailable && canInstall()) applyAndRestart();
 }
 
@@ -430,12 +421,10 @@ bool UpdateService::applyAndRestart() {
     const quint64 generation = ++m_generation;
     const QString directory = updatesDirectory();
     const bool remote = m_pendingSource == Source::Remote;
-    // The staged copy is what runs; a remote download is written there directly.
     m_stagedInstaller =
         QDir(directory).filePath(remote ? m_release.assetName : QFileInfo(m_localProbe.installer).fileName());
     m_stagedSha256 = remote ? m_release.assetSha256 : m_localProbe.sha256;
     m_applySteps = {remote ? ApplyStep::Download : ApplyStep::Copy};
-    // GitHub lists no digest for assets uploaded before it computed them.
     if (!m_stagedSha256.isEmpty()) {
         m_applySteps.append(ApplyStep::Verify);
     }
@@ -461,8 +450,7 @@ void UpdateService::beginStep(quint64 generation, int index)
     const ApplyStep step = m_applySteps.at(index);
     m_applyStep = index;
     m_applyStepProgress = -1;
-    // Windows scans a freshly written executable before it runs; for an
-    // unsigned Setup that holds up its start for seconds.
+    // Windows Defender scan delays launching a freshly written unsigned Setup.
     m_applyDetail = step == ApplyStep::Launch
         ? tr("Windows checks a new program before it first runs; this can take a few seconds.")
         : QFileInfo(m_stagedInstaller).fileName();
@@ -490,7 +478,6 @@ void UpdateService::finishStep(quint64 generation)
         beginStep(generation, m_applyStep + 1);
         return;
     }
-    // Setup is running and waits for this process to exit (/WAITPID).
     emit progressFinished(span::core::OperationOutcome::Succeeded, {});
     QCoreApplication::quit();
 }
@@ -518,7 +505,6 @@ void UpdateService::watchStep(quint64 generation, const QFuture<QString> &job)
 
 void UpdateService::reportStepBytes(qint64 done, qint64 total)
 {
-    // Reports at 0.1 % or 0.1 MB steps, which also paces a fast download.
     const QString detail = total > 0 ? tr("%1 of %2 MB").arg(megabytes(done), megabytes(total))
                                      : tr("%1 MB received").arg(megabytes(done));
     const qreal progress = total > 0 ? qBound<qreal>(0, qreal(done) / qreal(total), 1) : -1;
@@ -537,7 +523,6 @@ void UpdateService::publishApplyProgress()
 
 qreal UpdateService::applyFraction() const
 {
-    // A remote update is mostly its download; starting Setup is a short tail.
     const auto weight = [](ApplyStep step) {
         switch (step) {
         case ApplyStep::Download: return 8;
@@ -611,14 +596,10 @@ void UpdateService::downloadRelease(quint64 generation)
 QStringList UpdateService::installerArguments() const
 {
     return {
-        // Setup shows only its progress window; message boxes take their
-        // default answer.
         QStringLiteral("/SILENT"),
         QStringLiteral("/SUPPRESSMSGBOXES"),
         QStringLiteral("/NORESTART"),
         QStringLiteral("/CLOSEAPPLICATIONS"),
-        // installer/SpanTui.iss waits for this process before it looks for
-        // files in use, and starts the new version afterwards.
         QStringLiteral("/WAITPID=%1").arg(QCoreApplication::applicationPid()),
         QStringLiteral("/RELAUNCH=1"),
         QStringLiteral("/LOG=%1").arg(QDir::toNativeSeparators(
@@ -631,7 +612,6 @@ void UpdateService::copyInstaller(QPromise<QString> &promise, const QString &sou
     const QString failure =
         tr("Could not copy the installer %1 into the update folder.").arg(QDir::toNativeSeparators(source));
     QFile input(source);
-    // An unfinished copy never replaces the target.
     QSaveFile output(target);
     if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) {
         promise.addResult(failure);
@@ -680,8 +660,6 @@ void UpdateService::verifyInstaller(QPromise<QString> &promise, const QString &i
         promise.setProgressValue(progressUnits(hashed));
     }
     file.close();
-    // The staged copy is what runs, so it is the one verified. The digest
-    // shares a source with the installer: it catches damage, not tampering.
     if (QString::fromLatin1(hash.result().toHex()).compare(sha256, Qt::CaseInsensitive) != 0) {
         QFile::remove(installer);
         promise.addResult(tr("The installer does not match the digest its source lists."));
@@ -693,8 +671,6 @@ void UpdateService::verifyInstaller(QPromise<QString> &promise, const QString &i
 void UpdateService::startInstaller(QPromise<QString> &promise, const QString &installer, const QStringList &arguments,
                                    const QString &logDirectory)
 {
-    // Earlier installers, and the package tree the former updater extracted
-    // into a data root other than the default one Setup cleans.
     const QFileInfo staged(installer);
     for (const QFileInfo &entry :
          staged.absoluteDir().entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
@@ -704,11 +680,10 @@ void UpdateService::startInstaller(QPromise<QString> &promise, const QString &in
         else
             QFile::remove(entry.absoluteFilePath());
     }
-    // Inno Setup aborts when it cannot create its log file.
+    // Inno Setup aborts if its log directory does not exist.
     QDir().mkpath(logDirectory);
     if (promise.isCanceled()) return;
-    // Setup must outlive this process and its kill-on-close job. Its working
-    // directory is never the install directory, which Setup replaces.
+    // Break away from kill-on-close job (CREATE_BREAKAWAY_FROM_JOB) outside the install dir Setup replaces.
     QString error;
     const quint32 pid =
         span::platform::process::startUnaffiliatedProcess(installer, arguments, QDir::tempPath(), &error);
@@ -726,7 +701,6 @@ void UpdateService::failApply(const QString &message) {
     m_reportsProgress = false;
     m_applyError = message;
     m_applyJob = {};
-    // The update stays on offer: the user may retry after fixing the cause.
     setStatus(message, true);
     emit applyProgressChanged();
     emit updateFailed(message);

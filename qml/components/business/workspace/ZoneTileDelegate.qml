@@ -1,9 +1,6 @@
 import QtQuick
 import SpanTui
 
-// One WorkspaceLayout row rendered as a tile of a canvas zone. Each zone
-// repeater walks the whole model and keeps only the rows of its `hostZone`;
-// geometry and stacking are assigned by the canvas per zone.
 ContentContainer {
     required property string id
     required property string kind
@@ -13,7 +10,6 @@ ContentContainer {
     required property int column
     required property string sessionId
     required property string projectPath
-    // "left" or "center": the zone this repeater renders.
     required property string hostZone
     required property QtObject dragController
 

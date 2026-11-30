@@ -11,10 +11,7 @@ QString remoteHomeScript()
 
 QString remoteListScript(const QString &directory)
 {
-    // A find without -printf (not GNU) fails the probe on "." alone, which
-    // needs no read permission; the listing itself can then still fail, for
-    // a directory that may be entered but not read (mode 711), with find's
-    // own error after the directory record.
+    // Probe "." first so non-GNU find fails cleanly without needing dir read permission.
     return QStringLiteral(
                "cd %1 2>&1 || exit %2\n"
                "printf '%s\\0' \"$PWD\"\n"
@@ -32,7 +29,7 @@ QString remoteMakeDirectoryScript(const QString &path)
 
 QString remoteCreateFileScript(const QString &path)
 {
-    // Multi-argument arg(): a name containing "%2" is never substituted again.
+    // Multi-arg arg() avoids re-substituting "%2" if path contains it.
     return QStringLiteral("if [ -e %1 ] || [ -L %1 ]; then exit %2; fi\n: > %1 2>&1")
         .arg(shellQuote(path), QString::number(kRemoteExistsExitCode));
 }
@@ -54,8 +51,7 @@ QString remoteRemoveScript(const QStringList &paths)
 
 bool parseRemoteListing(const QByteArray &payload, RemoteListing *listing)
 {
-    // The directory record is NUL-terminated: shell error text such as dash's
-    // "/bin/sh: 1: cd: can't cd to …" also starts with '/', but has no NUL.
+    // Directory record is NUL-terminated so shell errors starting with '/' won't parse as listings.
     const QList<QByteArray> records = payload.split('\0');
     if (records.size() < 2 || records.constFirst().isEmpty()
         || !records.constFirst().startsWith('/')) {
@@ -68,8 +64,6 @@ bool parseRemoteListing(const QByteArray &payload, RemoteListing *listing)
         if (record.isEmpty()) {
             continue;
         }
-        // Seven tab-separated fields, then the name (which may itself hold
-        // a tab, so it is everything after the seventh separator).
         qsizetype from = 0;
         QList<QByteArray> fields;
         for (int field = 0; field < 7; ++field) {

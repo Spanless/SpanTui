@@ -22,7 +22,7 @@ QString terminalLabel(const TerminalManager *terminals, const QString &sessionId
     return title.isEmpty() ? QCoreApplication::translate("TerminalHostEvents", "Terminal") : title;
 }
 
-} // namespace
+}
 
 void connectTerminalHostEvents(TerminalManager *terminals, TaskProgressService *progress)
 {
@@ -37,8 +37,6 @@ void connectTerminalHostEvents(TerminalManager *terminals, TaskProgressService *
         else center->post(MessageKind::Info, body, heading);
     });
     if (!progress) return;
-    // Last reported state per session: start() only on the way in, and an
-    // error state still showing when progress ends finishes as failed.
     auto states = std::make_shared<QHash<QString, int>>();
     QObject::connect(terminals, &TerminalManager::progressChanged, progress,
                      [terminals, progress, states](const QString &sessionId) {
@@ -70,4 +68,4 @@ void connectTerminalHostEvents(TerminalManager *terminals, TaskProgressService *
     });
 }
 
-} // namespace span::application
+}

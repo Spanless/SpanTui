@@ -24,13 +24,8 @@ namespace span::application::runtime {
 
 struct InternalLaunchOptions;
 
-int runBoundaryGalleryApplication(
-    QGuiApplication &app, const InternalLaunchOptions &options);
+int runGalleryApplication(QGuiApplication &app, const InternalLaunchOptions &options);
 
-// Scratch data of one isolated run: run-<uuid> under
-// ProductPaths::isolatedRunsDirectory(), owned through run-<uuid>.lock and
-// removed on destruction. A run killed before that leaves both behind; the
-// next isolated run removes every directory whose owner is gone.
 class IsolatedRunData final {
 public:
     static std::unique_ptr<IsolatedRunData> create(QString *errorMessage);
@@ -48,8 +43,6 @@ private:
     std::unique_ptr<QLockFile> m_owner;
 };
 
-// Null without `errorMessage`: isolation does not apply. With it: refuse to
-// start, or the real database would be touched.
 std::unique_ptr<IsolatedRunData> isolateVisualHarnessPersistence(const InternalLaunchOptions &options,
                                                                  SettingsStore &store, QString *errorMessage = nullptr);
 
@@ -62,11 +55,9 @@ void createVisualHarnessTerminals(
     const SessionModel &sessionModel,
     span::terminal::TerminalManager &terminalManager);
 
-void configureBoundaryGalleryWindow(
-    const InternalLaunchOptions &options, QQuickWindow *window);
+void configureGalleryWindow(const InternalLaunchOptions &options, QQuickWindow *window);
 
-// Deterministic geometry, then one screenshot and exit.
 void configureWorkspaceShotWindow(
     const InternalLaunchOptions &options, QQuickWindow *window);
 
-} // namespace span::application::runtime
+}

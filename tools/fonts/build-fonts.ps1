@@ -1,19 +1,5 @@
-﻿# tools/fonts/build-fonts.ps1 — rebuild the bundled Span Mono / Span Sans /
-# Span Symbols fonts.
-#
-# Pipeline (docs/services/application/settings-appearance.md, 内置字体):
-#   1. download the pinned Geist, Figtree and Nerd Fonts symbols-only
-#      releases (all SHA-256 checked);
-#   2. tools/fonts/make_span_fonts.py renames every Geist Mono / Figtree
-#      weight, freezes the chosen stylistic sets, draws Span's Powerline
-#      separators and replacement character (U+FFFD) into Span Mono and
-#      builds Span Symbols from the Nerd icons;
-#   3. copy the faces and licenses into assets/fonts/.
-#
-# Needs Python 3 with fontTools. Work files live in .dev/tmp/fontbuild/ (ignored).
-# The faces in assets/fonts/ are committed, so a normal build never runs this.
-#
-# Usage:  tools\fonts\build-fonts.ps1
+﻿# Rebuilds bundled Span Mono / Span Sans / Span Symbols fonts into assets/fonts/ (requires Python 3 + fontTools).
+# Usage: tools\fonts\build-fonts.ps1
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

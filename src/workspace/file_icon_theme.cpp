@@ -15,7 +15,7 @@ void loadStringMap(const QJsonObject &object, QHash<QString, QString> *out) {
     }
 }
 
-} // namespace
+}
 
 FileIconTheme::FileIconTheme(QObject *parent) : QObject(parent) {
     m_ready = load();
@@ -64,7 +64,6 @@ bool FileIconTheme::load() {
 }
 
 QStringList FileIconTheme::extensionCandidates(const QString &lowerFileName) {
-    // For "foo.bar.baz" → "bar.baz", "baz" (longest compound first).
     QStringList candidates;
     int from = 0;
     while (true) {

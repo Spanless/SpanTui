@@ -11,7 +11,6 @@
 namespace span::platform::credentials {
 namespace {
 
-// Separates SpanTui blobs from other DPAPI users of the same account.
 constexpr char kEntropy[] = "SpanTui.remote-host-secret.v1";
 
 DATA_BLOB entropyBlob()
@@ -27,8 +26,7 @@ QString systemMessage(DWORD code)
     return qt_error_string(int(code));
 }
 
-// Security attributes granting full access to the current user only, with a
-// protected DACL so inheritable ACEs of the parent folder are not merged in.
+// Protected DACL granting access only to current user SID (blocks inherited ACEs).
 class OwnerOnlySecurity final {
 public:
     OwnerOnlySecurity()
@@ -95,8 +93,7 @@ bool writeOwnerOnlyFile(const QString &path, const QByteArray &data, QString *er
     const QString stagingPath = native + QStringLiteral(".new");
     const std::wstring staging = stagingPath.toStdWString();
     DeleteFileW(staging.c_str());
-    // CREATE_NEW: the security descriptor only applies to a file this call
-    // creates, never to one it would reuse.
+    // CREATE_NEW ensures the security descriptor applies to a freshly created file.
     HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, security.attributes(),
                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -113,7 +110,7 @@ bool writeOwnerOnlyFile(const QString &path, const QByteArray &data, QString *er
         DeleteFileW(staging.c_str());
         return false;
     }
-    // A rename within the folder keeps the staged file's own DACL.
+    // Same-folder rename preserves the staged file's DACL.
     if (!replaceFile(stagingPath, native, error)) {
         DeleteFileW(staging.c_str());
         return false;

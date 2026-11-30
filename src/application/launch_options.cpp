@@ -28,7 +28,7 @@ QString canonicalDirectory(const QString &path, const QString &option, QString *
     return QDir::cleanPath(info.canonicalFilePath());
 }
 
-} // namespace
+}
 
 LaunchOptions parseLaunchOptions(const QStringList &arguments)
 {
@@ -37,18 +37,12 @@ LaunchOptions parseLaunchOptions(const QStringList &arguments)
     QString cwd;
     for (int index = 1; index < arguments.size(); ++index) {
         const QString argument = arguments.at(index);
-        // Internal/development flags are consumed separately; ignore them here
-        // so public CLI validation still accepts harness invocations.
-        if (argument.startsWith(QLatin1String("--workspace-shot"))
-            || argument.startsWith(QLatin1String("--boundary-gallery"))
-            || argument.startsWith(QLatin1String("--resource-report="))
-            || argument == QLatin1String("--headless")
-            || argument == QLatin1String("--no-window")
-            || argument == QLatin1String("--isolated-workspace")
-            || argument == QLatin1String("--conpty=system")
-            || argument == QLatin1String("--trace-viewport")
-            || argument == QLatin1String("--trace-viewport=0")
-            || argument == QLatin1String("--trace-viewport=1")) {
+        // Internal flags are parsed separately; skip here so public CLI accepts them.
+        if (argument.startsWith(QLatin1String("--workspace-shot")) || argument.startsWith(QLatin1String("--gallery"))
+            || argument.startsWith(QLatin1String("--resource-report=")) || argument == QLatin1String("--headless")
+            || argument == QLatin1String("--no-window") || argument == QLatin1String("--isolated-workspace")
+            || argument == QLatin1String("--conpty=system") || argument == QLatin1String("--trace-viewport")
+            || argument == QLatin1String("--trace-viewport=0") || argument == QLatin1String("--trace-viewport=1")) {
             continue;
         }
         if (argument == QLatin1String("--terminal")) {
@@ -115,4 +109,4 @@ LaunchOptions parseLaunchOptions(const QStringList &arguments)
     return result;
 }
 
-} // namespace span::application
+}

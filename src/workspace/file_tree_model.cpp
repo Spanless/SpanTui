@@ -56,10 +56,7 @@ bool isLink(const QFileInfo &info)
     return info.isSymbolicLink() || info.isJunction();
 }
 
-// Containment compares resolved paths, so symlinks and junctions that leave
-// the project count as outside; paths that do not resolve compare cleaned.
-// Resolving costs a handle open per call, so only links are resolved: any
-// other path stays where its lexical location says.
+// Resolve only symlinks/junctions to enforce root containment without extra handle opens.
 QString containmentKey(const QString &path) {
     const QString canonical = QFileInfo(path).canonicalFilePath();
     return canonical.isEmpty() ? QDir::cleanPath(path) : canonical;
@@ -128,10 +125,8 @@ QVariant FileTreeModel::data(const QModelIndex &index, int role) const {
         return node.expanded;
     case RootRole:
         return node.isRoot;
-    case GitStatusRole:
-        return directGitStatus(node.path);
-    case AggregateGitStatusRole:
-        return node.isDir ? aggregateGitStatus(node.path) : directGitStatus(node.path);
+    case GitStatusRole: return gitStatusForPath(node.path);
+    case AggregateGitStatusRole: return node.isDir ? aggregateGitStatus(node.path) : gitStatusForPath(node.path);
     case CategoryRole: return node.category;
     case LoadingRole: return node.loading;
     case RevealedRole:
@@ -227,7 +222,6 @@ QString FileTreeModel::projectTerminalCommand(int row) const
     if (path.isEmpty()) {
         path = info.absoluteFilePath();
     }
-    // Which files run, and how, is the platform's (platform/script_launch.h).
     return span::platform::scriptCommandLine(QDir::toNativeSeparators(path));
 }
 
@@ -243,7 +237,6 @@ QStringList FileTreeModel::independentTerminalArguments(int row) const {
         QStringLiteral("--command"),
         commandLine,
     };
-    // A window opened from a --data-dir run keeps its logs in the same root.
     const QString dataDir = span::core::ProductPaths::rootOverride();
     if (!dataDir.isEmpty()) {
         arguments << QStringLiteral("--data-dir") << QDir::toNativeSeparators(dataDir);
@@ -288,7 +281,8 @@ QString FileTreeModel::relativeRepositoryPath(const QString &path) const {
     return QDir::fromNativeSeparators(QDir(m_repositoryRoot).relativeFilePath(path));
 }
 
-QString FileTreeModel::directGitStatus(const QString &path) const {
+QString FileTreeModel::gitStatusForPath(const QString &path) const
+{
     QString relative = relativeRepositoryPath(path);
     if (relative == QLatin1String("."))
         relative.clear();
@@ -349,7 +343,7 @@ QString FileTreeModel::aggregateGitStatus(const QString &path) const {
     const QString aggregate = m_aggregateStatuses.value(relative);
     if (!aggregate.isEmpty())
         return aggregate;
-    return directGitStatus(path);
+    return gitStatusForPath(path);
 }
 
 QString FileTreeModel::categoryForPath(const QString &path, bool directory) {
@@ -503,8 +497,6 @@ void FileTreeModel::toggleExpanded(int row) {
     }
 
     if (m_nodes.at(row).expanded) {
-        // Flip the chevron immediately. Small loaded directories keep their
-        // children mounted so QML can animate height; large ones drop rows.
         m_nodes[row].expanded = false;
         m_nodes[row].loading = false;
         emit dataChanged(index(row), index(row), {ExpandedRole, LoadingRole});
@@ -516,7 +508,6 @@ void FileTreeModel::toggleExpanded(int row) {
         return;
     }
 
-    // Expand flag first so the UI responds even if directory IO is slow.
     m_nodes[row].expanded = true;
     emit dataChanged(index(row), index(row), {ExpandedRole});
     if (m_nodes.at(row).keepMounted && m_nodes.at(row).loaded) {
@@ -534,7 +525,6 @@ QString FileTreeModel::newChildPath(const QString &parentPath, const QString &na
     if (!validateName(name)) {
         return {};
     }
-    // An empty parent means the project root; a file parent creates a sibling.
     QString parent = parentPath.isEmpty() ? m_rootPath : parentPath;
     if (QFileInfo(parent).isFile()) {
         parent = QFileInfo(parent).dir().absolutePath();
@@ -637,9 +627,7 @@ void FileTreeModel::deletePath(const QString &path) {
     }
     const QString stamp = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMddhhmmsszzz"));
     const QString baseName = QFileInfo(path).fileName();
-    // The timestamp alone collides for two same-named items deleted in the
-    // same millisecond; a unique suffix keeps every undo entry pointing at its
-    // own copy.
+    // Unique suffix avoids collisions for same-millisecond deletes in undo stack.
     QString target;
     for (int attempt = 0; attempt < 1000; ++attempt) {
         const QString unique = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
@@ -708,15 +696,12 @@ QVector<FileTreeModel::Node> FileTreeModel::readChildrenForRoot(
     const QDir rootDir(rootPath);
     const QString rootKey = containmentKey(rootPath);
     for (const auto &entry : entries) {
-        // Skip symlink / junction targets that leave the project root.
         if (entry.fileName() == QStringLiteral(".git") || !isSameOrInside(rootKey, containmentKey(entry))) {
             continue;
         }
         Node child;
         child.name = entry.fileName();
         child.path = entry.absoluteFilePath();
-        // Relative to the root: folders above the project (D:\tests\app) say
-        // nothing about the files in it.
         child.category = categoryForPath(rootDir.relativeFilePath(child.path), entry.isDir());
         child.isDir = entry.isDir();
         child.depth = depth;
@@ -741,9 +726,7 @@ bool FileTreeModel::pathIsInsideRoot(const QString &path) const {
     if (m_rootPath.isEmpty() || path.trimmed().isEmpty()) {
         return false;
     }
-    // m_rootPath is canonical. A path lexically under it can only leave the
-    // project through a link on the way down, so only then is it resolved; a
-    // path spelled outside it (another alias of the root) is resolved too.
+    // Resolve only links under canonical m_rootPath (or lexically outside paths).
     const QString clean = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
     if (!isSameOrInside(m_rootPath, clean)) return isSameOrInside(m_rootPath, containmentKey(clean));
     for (QString current = clean; current.size() > m_rootPath.size() && isSameOrInside(m_rootPath, current);
@@ -877,8 +860,6 @@ void FileTreeModel::updateDescendantReveal(int parentRow) {
 }
 
 void FileTreeModel::computeReveal(QVector<Node> &nodes, int parentRow, int end) {
-    // A row is revealed when its parent is expanded and revealed. Rows are in
-    // pre-order, so a stack of open ancestors finds each parent in one pass.
     QVector<int> ancestors{parentRow};
     for (int i = parentRow + 1; i <= end; ++i) {
         while (nodes.at(ancestors.constLast()).depth >= nodes.at(i).depth)
@@ -906,8 +887,6 @@ QVector<FileTreeModel::Node> FileTreeModel::buildMountedTree(
     root.depth = 0;
     nodes.push_back(std::move(root));
 
-    // Pre-order append: each child goes to the end, followed by its own
-    // subtree, so no row is ever inserted in the middle.
     const auto appendChildren = [&](auto &&self, int parentRow) -> void {
         const QString path = nodes.at(parentRow).path;
         const int depth = nodes.at(parentRow).depth + 1;
@@ -954,7 +933,6 @@ bool FileTreeModel::sameTreeStructure(const QVector<Node> &left,
 
 void FileTreeModel::insertNodes(int row, QVector<Node>::const_iterator first, QVector<Node>::const_iterator last)
 {
-    // One shift of the tail for the whole run instead of one per node.
     const qsizetype count = last - first;
     m_nodes.insert(row, count, Node());
     std::copy(first, last, m_nodes.begin() + row);
@@ -966,9 +944,7 @@ void FileTreeModel::applyRebuiltTree(QVector<Node> nodes) {
             m_nodes[i].keepMounted = nodes.at(i).keepMounted;
         return;
     }
-    // Both lists are pre-order with unique paths. Walk them together: keep
-    // rows present in both, remove old runs the rebuild dropped, insert new
-    // runs, so views keep their delegates and scroll position.
+    // Diff old/new pre-order lists in place so QML views keep delegates and scroll.
     QSet<QString> pendingOld;
     for (const Node &node : std::as_const(m_nodes)) pendingOld.insert(node.path);
     QSet<QString> rebuilt;
@@ -990,7 +966,6 @@ void FileTreeModel::applyRebuiltTree(QVector<Node> nodes) {
             const bool visibleChange = node.name != target.name || node.category != target.category
                 || node.isDir != target.isDir || node.depth != target.depth || node.expanded != target.expanded
                 || node.revealed != target.revealed || node.loading != target.loading;
-            // A load still in flight was planned against the old tree.
             const quint64 token = node.loadToken + 1;
             node = target;
             node.loadToken = token;
@@ -1017,8 +992,6 @@ void FileTreeModel::applyRebuiltTree(QVector<Node> nodes) {
             next = last + 1;
             continue;
         }
-        // Both rows survive but their order changed: drop the old row; the
-        // rebuilt one is inserted where the new order puts it.
         removeRows(row, row);
     }
     if (row < m_nodes.size()) removeRows(row, m_nodes.size() - 1);

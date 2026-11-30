@@ -10,10 +10,7 @@ WheelHandler {
     target: null
     acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
     acceptedModifiers: Qt.KeyboardModifierMask
-    // Exclusive grab only after this handler accepts. Nested viewports under
-    // the pointer consume first; a bound chains to an ancestor inside
-    // ScrollPolicy.handleWheel. blocking:false would scroll parent and child
-    // together.
+    // blocking: true prevents ancestor and child viewports from scrolling together.
     blocking: true
     onWheel: event => {
         event.accepted = ScrollPolicy.handleWheel(

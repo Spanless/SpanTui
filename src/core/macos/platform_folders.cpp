@@ -14,4 +14,4 @@ QString legacyDefaultDataRoot()
     return QString();
 }
 
-} // namespace span::core
+}

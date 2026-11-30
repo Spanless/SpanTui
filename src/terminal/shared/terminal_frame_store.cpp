@@ -5,10 +5,6 @@
 
 namespace span::terminal {
 bool TerminalFrameStore::publish(TerminalFrameSnapshot snapshot) {
-    // Always keep the freshest immutable frame. Grok's welcome logo shimmer
-    // (and other ~12fps truecolor redraws) only change cell colors; dropping
-    // intermediate snapshots while the GUI is busy freezes the animation on
-    // the first painted frame.
     std::shared_ptr<const TerminalFrameSnapshot> previous;
     {
         QMutexLocker locker(&m_mutex);
@@ -16,9 +12,7 @@ bool TerminalFrameStore::publish(TerminalFrameSnapshot snapshot) {
             previous = m_latest;
         }
     }
-    // The GUI has not acknowledged m_latest, so this snapshot may be consumed
-    // directly after an older frame: a full refresh it skips carries forward.
-    // Rows need nothing; the view matches them by id and revision.
+    // Carry fullRefresh forward when coalescing over an unacknowledged snapshot.
     if (previous && previous->fullRefresh) {
         snapshot.fullRefresh = true;
     }
@@ -74,8 +68,7 @@ FrameNotificationDisposition TerminalFrameStore::acknowledgeNotification(
     if (!m_notificationPending || consumedSequence == 0) {
         return FrameNotificationDisposition::Rejected;
     }
-    // The GUI may ACK either the sequence that opened the notification or a
-    // later coalesced sequence it re-read from latest() before painting.
+    // GUI may ACK either the notified sequence or a newer coalesced latest().
     if (consumedSequence < m_notifiedSequence || consumedSequence > m_latest->sequence) {
         return FrameNotificationDisposition::Rejected;
     }

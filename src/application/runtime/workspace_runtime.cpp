@@ -60,15 +60,13 @@ void postToMessageCenter(MessageKind kind, const QString &message)
     }
 }
 
-// One path for service errors: the logging handler files a critical as one
-// Error message.
 template <typename Source> void reportErrors(Source *source)
 {
     QObject::connect(source, &Source::errorOccurred, source,
                      [](const QString &message) { qCritical().noquote() << "Application error:" << message; });
 }
 
-} // namespace
+}
 
 WorkspaceRuntime::WorkspaceRuntime(QGuiApplication &app, const LaunchOptions &launchOptions,
                                    const InternalLaunchOptions &internal)
@@ -82,8 +80,7 @@ WorkspaceRuntime::WorkspaceRuntime(QGuiApplication &app, const LaunchOptions &la
 
 WorkspaceRuntime::~WorkspaceRuntime()
 {
-    // QML first: its bindings and handlers may still read context objects
-    // (windowChrome, windowTransition, translator, ...) while being destroyed.
+    // Destroy QML engine before context objects because bindings read them during teardown.
     m_uiHealthMonitor.reset();
     m_engine.reset();
     m_translator.reset();
@@ -98,7 +95,7 @@ int WorkspaceRuntime::initialize()
     prepareGraphics();
     wireLayout();
     wireContexts();
-    // After wireContexts(): the project context the harness opens gets wired.
+    // Must follow wireContexts() so harness-opened contexts get wired.
     applyVisualHarnessState(m_internal, m_preferences.appearance, *m_projectRegistry, *m_workspaceController);
     wireAppearance();
     wireSessions();
@@ -128,12 +125,9 @@ int WorkspaceRuntime::initializePersistence()
     }
     const QString databasePath = m_preferences.store.databasePath();
     if (auto *messages = MessageCenter::instance()) messages->initializePersistence(databasePath);
-    // File-tree undo lives only within one process: leftover trash is
-    // unrestorable.
     FileTreeModel::purgeTrash(FileTreeModel::defaultTrashRoot());
 
-    // Tools resolve before any project context exists, so no Git command
-    // starts against an executable the user has overridden or that is missing.
+    // Resolve tools before creating project contexts so Git never runs with wrong/missing binary.
     m_tools = std::make_unique<ToolRegistry>(&m_preferences.workspace);
     m_tools->refresh();
     m_shells = std::make_unique<ShellProfileRegistry>(&m_preferences.terminal);
@@ -144,23 +138,16 @@ int WorkspaceRuntime::initializePersistence()
         if (tool != span::core::ExternalTool::Git) {
             return;
         }
-        // Git Bash is found next to the Git executable.
         m_shells->refresh();
-        // A different Git (or none) invalidates every repository read:
-        // drop them and discover again with the new executable.
         m_projectRegistry->setGitEnabled(false);
         m_projectRegistry->setGitEnabled(m_tools->gitAvailable());
     });
-    // A device list read with another (or no) tailscale CLI is stale; one
-    // nobody asked for yet stays unread.
     QObject::connect(
         m_tools.get(), &ToolRegistry::executableChanged, &m_tailscaleDevices, [this](span::core::ExternalTool tool) {
             if (tool == span::core::ExternalTool::Tailscale && m_tailscaleDevices.state() != QLatin1String("idle")) {
                 m_tailscaleDevices.refresh();
             }
         });
-    // IdleGovernor owns the "user idle" fact (window inactive or 30 s
-    // without keyboard/mouse input); pollers back off while it holds.
     m_idleGovernor.attach(&m_app);
     const auto applyIdle = [this]() {
         m_resourceMonitor.setIdle(m_idleGovernor.idle());
@@ -169,8 +156,6 @@ int WorkspaceRuntime::initializePersistence()
     QObject::connect(&m_idleGovernor, &IdleGovernor::idleChanged,
                      m_projectRegistry.get(), applyIdle);
     applyIdle();
-    // Without the askpass pipe ssh keeps its own console prompts: remote
-    // terminals still work, the remote file browser then needs key login.
     QString askpassError;
     if (!m_askpassBroker.listen(&askpassError)) {
         qWarning().noquote() << "SSH prompt bridge unavailable:" << askpassError;
@@ -180,8 +165,6 @@ int WorkspaceRuntime::initializePersistence()
         m_projectRegistry.get(), &m_workspaceLayout, &m_sessionModel,
         &m_terminalManager, m_remoteHosts.get());
     m_workspaceController->setWorktreeCommands(&m_worktreeCommands);
-    // A project folder deleted or restored outside SpanTui shows as such
-    // once the window is back in front.
     QObject::connect(&m_app, &QGuiApplication::applicationStateChanged, m_projectRegistry.get(),
                      [this](Qt::ApplicationState state) {
                          if (state == Qt::ApplicationActive) {
@@ -213,9 +196,7 @@ void WorkspaceRuntime::wireErrors()
 void WorkspaceRuntime::wireLayout()
 {
     m_workspaceLayout.restoreFromJson(m_preferences.store.workspaceLayoutJson());
-    // A session whose saved host is gone cannot reconnect; drop it before
-    // the layout and the terminal manager see the catalog. When the host
-    // list could not be read, every remote session and its tiles stay.
+    // Keep remote sessions if host list failed to load; otherwise prune missing hosts.
     const bool hostsKnown = m_remoteHosts->loaded();
     if (hostsKnown) {
         for (const SessionRecord &session : m_sessionModel.records()) {
@@ -248,8 +229,6 @@ void WorkspaceRuntime::wireLayout()
     }
 }
 
-// Progress and messages of the models a context owns; see
-// docs/services/application/messages-task-progress.md.
 void WorkspaceRuntime::wireProjectContext(ProjectContext *context)
 {
     bindProgress(&m_taskProgress, context->fileTree(), ProgressOwner::Files);
@@ -317,8 +296,7 @@ void WorkspaceRuntime::wireAppearance()
 
 void WorkspaceRuntime::wireSessions()
 {
-    // Harness terminals exist before the first synchronization, so it keeps
-    // them instead of launching the sessions' own shells.
+    // Seed harness terminals before first sync so they are not replaced by default shells.
     createVisualHarnessTerminals(m_internal, m_sessionModel, m_terminalManager);
     connectSessionTerminals(&m_sessionModel, &m_terminalManager, m_remoteHosts.get(),
                             m_shells.get());
@@ -326,8 +304,6 @@ void WorkspaceRuntime::wireSessions()
 
 void WorkspaceRuntime::prepareGraphics()
 {
-    // Automation runs never show a window, so they neither leave nor read
-    // the marker of a real launch.
     const bool automation = m_internal.headless || m_internal.isolatedVisualHarness();
     m_graphicsWatch = std::make_unique<span::platform::diagnostics::GraphicsStartupWatch>(
         automation ? QString() : span::core::ProductPaths::graphicsStartMarkerPath());
@@ -352,10 +328,8 @@ bool WorkspaceRuntime::loadQml()
     m_engine = std::make_unique<QQmlApplicationEngine>();
     m_translator = std::make_unique<Translator>(&m_preferences.appearance, m_engine.get());
     reportErrors(m_translator.get());
-    // Shell icons come from the programs themselves.
     m_engine->addImageProvider(QString::fromLatin1(platform::kProgramIconProviderId), new ProgramIconProvider);
 
-    // Every service QML reaches (qml_types.h), before the first component.
     exposePreferences(m_preferences);
     QmlInstance<ProjectWorkspaceRegistry>::set(m_projectRegistry.get());
     QmlInstance<span::remote::RemoteHostRegistry>::set(m_remoteHosts.get());
@@ -417,8 +391,6 @@ bool WorkspaceRuntime::loadQml()
     }
 
     m_window = qobject_cast<QQuickWindow *>(m_engine->rootObjects().value(0));
-    // The single workspace window owns the cache file; Main.qml starts hidden,
-    // so this lands before the first expose.
     span::platform::diagnostics::configurePipelineCache(
         m_window, span::core::ProductPaths::pipelineCachePath(), true);
     return m_window != nullptr;
@@ -479,8 +451,6 @@ void WorkspaceRuntime::present(bool raiseForActivation)
             window->show();
         }
 
-        // Reuse the live raise/activate path for activations that arrived
-        // before the window existed (including empty-path "focus primary").
         if (raiseForActivation) {
             window->raise();
             window->requestActivate();
@@ -491,8 +461,6 @@ void WorkspaceRuntime::present(bool raiseForActivation)
             m_preferences.store.saveWindowGeometry(geometry.x(), geometry.y(), geometry.width(), geometry.height(),
                                                    m_windowChrome.effectivelyMaximized());
         });
-        // Re-sample OS animation preference when the user returns to the app
-        // (e.g. after toggling Accessibility → Animation effects).
         QObject::connect(window, &QWindow::activeChanged, &m_preferences.appearance, [this, window]() {
             if (window->isActive()) {
                 m_preferences.appearance.refreshSystemReduceMotion();
@@ -526,4 +494,4 @@ void WorkspaceRuntime::startResourceReport()
     }
 }
 
-} // namespace span::application::runtime
+}

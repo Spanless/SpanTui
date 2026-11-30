@@ -16,8 +16,7 @@ SessionModel::SessionModel(QObject *parent) : QAbstractListModel(parent) {}
 
 QString SessionModel::displayName(const QString &storedName)
 {
-    // Default names are persisted as literal text; re-localize so language
-    // switches (and mixed en/zh history) stay consistent in the UI.
+    // Re-localize persisted default names so language switches stay consistent.
     static const QRegularExpression defaultNameRe(QStringLiteral(R"(^(?:Terminal|终端)\s*(\d+)$)"));
     const auto match = defaultNameRe.match(storedName.trimmed());
     if (match.hasMatch()) {
@@ -31,7 +30,6 @@ QString SessionModel::normalizePath(const QString &path)
     if (path.isEmpty()) {
         return {};
     }
-    // Remote host scopes are opaque keys, not filesystem paths.
     if (Scope::fromKey(path).isRemoteHost()) {
         return path;
     }
@@ -199,9 +197,6 @@ int SessionModel::activeIndexForProject(const QString &projectPath) const
     if (path.isEmpty()) {
         return -1;
     }
-    // Prefer the last session the user focused inside this project — including
-    // after visiting another project. Falling back to "first catalog row" made
-    // every project switch jump to Terminal 1 and look broken.
     const QString rememberedId = m_lastActiveIdByProject.value(path);
     const int remembered = indexForId(rememberedId);
     if (remembered >= 0 && m_sessions.at(remembered).projectPath == path) {
@@ -254,8 +249,6 @@ QVector<SessionRecord> SessionModel::records() const
         record.projectPath = session.projectPath;
         record.shellProfile = session.shellProfile;
         record.active = i == m_activeIndex;
-        // Persist one "last active" flag per project so reload restores each
-        // project's focused terminal next to the single global active flag.
         const QString remembered = m_lastActiveIdByProject.value(session.projectPath);
         record.projectActive = remembered.isEmpty() ? record.active : remembered == session.id;
         result.push_back(record);
@@ -329,7 +322,6 @@ QString SessionModel::insertSession(const QString &name, const QString &cwd, con
     beginInsertRows({}, row, row);
     Session session;
     session.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    // Persist the English default; displayName() localizes for the UI.
     session.name = name.isEmpty() ? QStringLiteral("Terminal %1").arg(row + 1) : name;
     session.cwd = cwd.isEmpty() ? QDir::homePath() : cwd;
     session.projectPath = normalizePath(projectPath.isEmpty() ? session.cwd : projectPath);
@@ -380,9 +372,6 @@ void SessionModel::removeSession(int row)
     }
 
     if (removedActive) {
-        // Stay inside the same project when possible. If its final session was
-        // closed, show the explicit no-terminal state; never route another
-        // project's PTY through the still-selected project.
         m_activeIndex = firstIndexForProject(projectPath);
         if (m_activeIndex >= 0) {
             rememberActiveForProject(m_activeIndex);
@@ -413,8 +402,7 @@ void SessionModel::activate(int row)
     if (row < 0 || row >= m_sessions.size()) {
         return;
     }
-    // Selection-only: do not emit sessionsChanged (avoids full DB rewrite +
-    // TerminalManager::synchronize on every tab switch).
+    // Selection-only: omit sessionsChanged to avoid full DB rewrite and PTY sync.
     setActiveIndex(row);
 }
 
