@@ -7,11 +7,8 @@ import SpanTui
 
 Item {
     id: root
-    // Tile-internal sibling stack: seams → content.
     readonly property int layerSeam: 30
     readonly property int layerBody: 12
-    // Tile elevation inside the workspace delegate stack (above siblings'
-    // default 0 so seams and the focus rim compose correctly per tile).
     readonly property int layerTile: 11
     z: root.layerTile
     implicitWidth: 0
@@ -33,6 +30,8 @@ Item {
     property bool closing: false
     property bool geometryReady: false
     property int sessionRevision: 0
+    property bool editingMarkdown: false
+    signal editorFindRequested()
     readonly property int lifecycleNormal: 0
     readonly property int lifecycleMoving: 1
     readonly property int lifecycleHidden: 2
@@ -56,8 +55,7 @@ Item {
                                             || (root.canvas ? root.canvas.resizeActive : false)
     readonly property bool effectiveResizeDeferred: (root.hostWindow ? root.hostWindow.panelResizeActive : false)
                                                     || root.containerMoving
-    // Terminal presentation receives only this lifecycle state.  X/Y changes
-    // are intentionally absent: moving a container is not a terminal resize.
+    // Exclude x/y changes: moving a container is not a terminal resize.
     readonly property int contentLifecycle: root.closing ? root.lifecycleClosing
                                         : !root.visible ? root.lifecycleHidden
                                         : root.effectiveResizeDeferred ? root.lifecycleMoving
@@ -81,13 +79,9 @@ Item {
     readonly property bool isFocused: WorkspaceLayout.focusedTileId === tileId
     readonly property Window hostWindow: Window.window
     readonly property Item windowFocusItem: hostWindow ? hostWindow.activeFocusItem : null
-    // The projects rail owns its in-list header row inside Sidebar; other
-    // kinds keep the standard PaneHeader strip.
     readonly property bool hasPaneHeader: tileKind !== "projects"
     readonly property bool isRightmostCenterColumn: tileZone === "center"
         && (tileColumn === Math.max(0, WorkspaceLayout.centerColumnWidths.length - 1))
-    // A remote tile's header shows the server's figures, not the local
-    // ssh.exe process.
     readonly property RemoteSystemMonitor remoteMonitor: {
         const context = projectPath.length > 0 ? WorkspaceController.remoteContextForScope(projectPath) : null
         return context ? context.systemMonitor : null
@@ -123,9 +117,6 @@ Item {
     }
 
     Component.onCompleted: {
-        // Only center tile headers claim interactive hit-testing in the top
-        // band (excluding leading/trailing window-chrome insets), so empty
-        // space in the sidebar and right-dock headers still drags the window.
         if (root.tileZone === "center" && WindowChrome && WindowChrome.addInteractiveItem)
             WindowChrome.addInteractiveItem(header.interactiveContent)
         root.geometryReady = true
@@ -139,18 +130,18 @@ Item {
         target: SessionModel
         function onSessionsChanged() { root.sessionRevision += 1 }
     }
-    // Flat pane chrome: one solid raised fill under header and body. The
-    // content plane (terminal scheme backdrop, document paper) is painted by
-    // the body component itself.
+    Connections {
+        target: root.editorDocuments
+        function onActiveDocumentChanged(): void {
+            if (root.editorDocuments && !root.editorDocuments.activeMarkdown)
+                root.editingMarkdown = false
+        }
+    }
     Rectangle {
         anchors.fill: parent
         color: Theme.surfaceRaised
     }
 
-    // Tile-owned seams: right + bottom hairlines drawn inside this tile's
-    // bounds, so two panes never paint the same seam twice. The last center
-    // column skips its right edge when the dock is open — RightDock draws
-    // that zone seam from its own side.
     PixelLine {
         z: root.layerSeam
         vertical: true
@@ -215,6 +206,7 @@ Item {
         }
 
         PixelLine {
+            id: headerSeam
             Layout.fillWidth: true
             Layout.preferredHeight: implicitHeight
             visible: root.hasPaneHeader
@@ -225,9 +217,8 @@ Item {
             id: bodyLoader
             Layout.fillWidth: true
             Layout.fillHeight: true
-            // WorkspaceCanvas has one delegate set per zone.  A tile therefore
-            // has hidden mirror delegates which must not create a second view
-            // bound to the same terminal session.
+            // WorkspaceCanvas creates one delegate set per zone; inactive mirror delegates must
+            // not instantiate a second TerminalView for the same session.
             active: root.visible && !root.closing
             sourceComponent: {
                 switch (root.tileKind) {
@@ -242,174 +233,79 @@ Item {
 
     Component {
         id: terminalHeader
-        RowLayout {
+        TerminalHeaderRow {
             id: terminalHeaderRow
             readonly property TerminalSession termSession: {
                 const _ = root.sessionRevision
                 return TerminalManager.session(root.sessionId)
             }
-            readonly property bool isBusy: termSession ? (termSession.running && termSession.active) : false
-            readonly property color statusColor: {
-                if (!termSession || !termSession.running)
-                    return Theme.muted
-                return terminalHeaderRow.isBusy ? Theme.success : Theme.text
+            title: {
+                const _ = root.sessionRevision
+                return TerminalManager.sessionTitle(root.sessionId)
+                      || SessionModel.nameForSessionId(root.sessionId)
+                      || qsTr("Terminal")
             }
-            readonly property bool sessionRunning: termSession !== null && termSession.running
-            spacing: Theme.spaceSm
-
-            // Right of the title sit two status groups, branch (name and
-            // diff stat) and resource readout, then the pane's close button;
-            // hairlines split the groups. A narrow header gives way in a
-            // fixed order: the readout first, then the diff stat, then the
-            // branch name (elided, then icon only, then gone). The budget
-            // reads natural widths only, never allocated ones, so it cannot
-            // feed back into itself; the readout counts at its width as last
-            // shown (ResourceStrip.fitWidth), since collapsing changes it.
-            readonly property real titleFloor: Math.min(titleText.implicitWidth, Theme.dialogSm / 4)
-            readonly property real dividerSpan: spacing + Theme.spaceSm * 2 + statusDivider.implicitWidth
-            readonly property real baseNeed: statusIcon.implicitWidth + spacing + titleFloor
-            readonly property bool branchOn: Boolean(root.projectGit && root.projectGit.available)
-            readonly property string branchName: branchOn && root.projectGit.currentBranch.length > 0
-                                                 ? root.projectGit.currentBranch : qsTr("HEAD")
-            // The chip and the hairline after it.
-            readonly property real branchNeed: branchOn ? spacing + terminalBranchButton.naturalWidth + dividerSpan : 0
-            readonly property bool diffOn: branchOn && (root.projectGit.diffAdditions > 0
-                                                        || root.projectGit.diffDeletions > 0)
-            readonly property real diffNeed: diffOn ? spacing + terminalDiffStat.implicitWidth : 0
-            // The readout and the hairline after it.
-            readonly property real resourceNeed: resourceStrip.active
-                                                 ? spacing + resourceStrip.fitWidth + dividerSpan : 0
-            readonly property bool resourcesFit: baseNeed + branchNeed + diffNeed + resourceNeed <= width
-            readonly property bool diffShown: diffOn && baseNeed + branchNeed + diffNeed <= width
-            // What is left for the chip once everything ahead of it in the
-            // order is placed.
-            readonly property real branchRoom: width - baseNeed - dividerSpan - spacing
-                                               - (diffShown ? diffNeed : 0)
-                                               - (resourceStrip.shown ? resourceNeed : 0)
-            // The chip elides its name and then keeps only its icon (see
-            // ChromeButton.maxWidth); below an icon's room it goes.
-            readonly property bool branchShown: branchOn && branchRoom >= terminalBranchButton.controlSize
-            readonly property bool branchTruncated: branchRoom < terminalBranchButton.naturalWidth
-
-            Icon {
-                id: statusIcon
-                name: "terminal"
-                size: Theme.iconSm
-                color: terminalHeaderRow.statusColor
+            running: termSession !== null && termSession.running
+            busy: termSession !== null && termSession.running && termSession.active
+            focused: root.isFocused
+            branchAvailable: Boolean(root.projectGit && root.projectGit.available)
+            branchName: root.projectGit ? root.projectGit.currentBranch : ""
+            diffAdditions: root.projectGit ? root.projectGit.diffAdditions : 0
+            diffDeletions: root.projectGit ? root.projectGit.diffDeletions : 0
+            branchMenuOpen: terminalBranchPopup.opened
+            sessionId: root.sessionId
+            remoteMonitor: root.remoteMonitor
+            onBranchClicked: anchor => {
+                root.activateThis()
+                if (!terminalBranchPopup.opened)
+                    terminalHeaderRow.dismissResources()
+                terminalBranchPopup.openBelow(anchor)
             }
-            UiText {
-                id: titleText
-                Layout.fillWidth: true
-                size: "md"
-                color: terminalHeaderRow.statusColor
-                shimmer: terminalHeaderRow.isBusy
-                text: {
-                    const _ = root.sessionRevision
-                    return TerminalManager.sessionTitle(root.sessionId)
-                          || SessionModel.nameForSessionId(root.sessionId)
-                          || qsTr("Terminal")
-                }
-                elide: Text.ElideRight
-                verticalAlignment: Text.AlignVCenter
-            }
-            // Branch group. Icon and name are one control: a single click
-            // target whose hover and pressed fill covers both.
-            ChromeButton {
-                id: terminalBranchButton
-                size: "sm"
-                kind: terminalBranchPopup.opened ? "selected" : "ghost"
-                iconName: "git-branch"
-                visible: terminalHeaderRow.branchShown
-                text: terminalHeaderRow.branchName
-                maxWidth: Math.max(controlSize, terminalHeaderRow.branchRoom)
-                tip: terminalHeaderRow.branchTruncated ? terminalHeaderRow.branchName : ""
-                // The header's two popups never stand together: each closes
-                // the other (a pinned resource panel included) as it opens.
-                // The button takes the press from the header, so it focuses
-                // the tile itself, as a press anywhere else on the header does.
-                onClicked: {
-                    root.activateThis()
-                    if (!terminalBranchPopup.opened)
-                        resourceStrip.dismiss()
-                    terminalBranchPopup.openBelow(this)
-                }
-            }
-            DiffStat {
-                id: terminalDiffStat
-                Layout.alignment: Qt.AlignVCenter
-                visible: terminalHeaderRow.diffShown
-                additions: root.projectGit ? root.projectGit.diffAdditions : 0
-                deletions: root.projectGit ? root.projectGit.diffDeletions : 0
-            }
-            PixelLine {
-                vertical: true
-                Layout.alignment: Qt.AlignVCenter
-                Layout.leftMargin: Theme.spaceSm
-                Layout.rightMargin: Theme.spaceSm
-                Layout.preferredWidth: implicitWidth
-                Layout.preferredHeight: Theme.iconSm
-                visible: terminalHeaderRow.branchShown && resourceStrip.shown
-            }
-            // Resource group: slides in and out with tile focus. Once slid
-            // out it leaves the layout, so its spacing goes with it.
-            Item {
-                id: metricsSlot
-                clip: true
-                visible: Layout.preferredWidth > 0
-                Layout.fillHeight: true
-                Layout.preferredWidth: resourceStrip.shown ? resourceStrip.implicitWidth : 0
-                Behavior on Layout.preferredWidth {
-                    NumberAnimation {
-                        duration: Theme.durFast
-                        easing.type: Easing.OutCubic
-                    }
-                }
-                ResourceStrip {
-                    id: resourceStrip
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    server: root.remoteMonitor
-                    sessionId: root.sessionId
-                    running: terminalHeaderRow.sessionRunning
-                    focused: root.isFocused
-                    collapsed: active && !terminalHeaderRow.resourcesFit
-                    onDetailOpening: terminalBranchPopup.close()
-                    opacity: shown ? 1 : 0
-                    visible: opacity > 0.01
-                    Behavior on opacity {
-                        NumberAnimation { duration: Theme.durFast }
-                    }
-                }
-            }
-            // Splits the status groups from the close button.
-            PixelLine {
-                id: statusDivider
-                vertical: true
-                Layout.alignment: Qt.AlignVCenter
-                Layout.leftMargin: Theme.spaceSm
-                Layout.rightMargin: Theme.spaceSm
-                Layout.preferredWidth: implicitWidth
-                Layout.preferredHeight: Theme.iconSm
-                visible: terminalHeaderRow.branchShown || resourceStrip.shown
-            }
+            onResourceDetailOpening: terminalBranchPopup.close()
         }
     }
+
     Component {
         id: editorHeader
-        RowLayout {
-            spacing: Theme.spaceSm
-            Icon {
-                name: "file"
-                size: Theme.iconSm
-                color: root.isFocused ? Theme.accent : Theme.muted
+        EditorHeaderRow {
+            documents: root.editorDocuments
+            count: root.editorDocuments ? root.editorDocuments.count : 0
+            activeIndex: root.editorDocuments ? root.editorDocuments.activeIndex : -1
+            activeMarkdown: root.editorDocuments ? root.editorDocuments.activeMarkdown : false
+            activeModified: root.editorDocuments ? root.editorDocuments.activeModified : false
+            focused: root.isFocused
+            editingMarkdown: root.editingMarkdown
+            findShortcut: Shortcuts.nativeText("editor.find")
+            saveShortcut: Shortcuts.nativeText("editor.save")
+            onDocumentActivated: index => {
+                root.activateThis()
+                if (root.editorDocuments)
+                    root.editorDocuments.activate(index)
             }
-            UiText {
-                Layout.fillWidth: true
-                size: "md"
-                tone: root.isFocused ? "default" : "muted"
-                text: qsTr("Editor")
-                elide: Text.ElideRight
-                verticalAlignment: Text.AlignVCenter
+            onDocumentCloseRequested: index => {
+                if (root.editorDocuments)
+                    root.editorDocuments.closeDocument(index)
+            }
+            onCloseOthersRequested: index => {
+                if (root.editorDocuments)
+                    root.editorDocuments.closeOthers(index)
+            }
+            onCloseAllRequested: {
+                if (root.editorDocuments)
+                    root.editorDocuments.closeAll()
+            }
+            onEditingMarkdownToggled: {
+                root.activateThis()
+                root.editingMarkdown = !root.editingMarkdown
+            }
+            onFindRequested: {
+                root.activateThis()
+                root.editorFindRequested()
+            }
+            onSaveRequested: {
+                root.activateThis()
+                if (root.editorDocuments)
+                    root.editorDocuments.saveActiveDocument()
             }
         }
     }
@@ -434,13 +330,21 @@ Item {
     Component {
         id: editorBody
         PreviewPane {
+            id: editorPreviewPane
             anchors.fill: parent
             documentManager: root.editorDocuments
             gitRepository: root.projectGit
+            editingMarkdown: root.editingMarkdown
             backgroundEnabled: true
             resizeDeferred: root.effectiveResizeDeferred
             onFileLinkActivated: function(target) {
                 WorkspaceController.openFileUrl(root.projectPath, target)
+            }
+            Connections {
+                target: root
+                function onEditorFindRequested(): void {
+                    editorPreviewPane.openFind()
+                }
             }
         }
     }

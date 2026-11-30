@@ -19,8 +19,8 @@ int runWorkspaceApplication(QGuiApplication &app,
                             const LaunchOptions &launchOptions,
                             const InternalLaunchOptions &internal)
 {
-    if (internal.boundaryGallery) {
-        return runBoundaryGalleryApplication(app, internal);
+    if (!internal.gallery.isEmpty()) {
+        return runGalleryApplication(app, internal);
     }
 
     std::unique_ptr<SingleInstanceRouter> instanceRouter;
@@ -38,8 +38,6 @@ int runWorkspaceApplication(QGuiApplication &app,
             if (!projectPath.isEmpty()) {
                 routingProjects->addProject(projectPath);
             }
-            // Headless / automation keeps the window hidden but still applies
-            // the activation to the project registry.
             if (headlessActivation) {
                 return;
             }
@@ -57,9 +55,6 @@ int runWorkspaceApplication(QGuiApplication &app,
         const auto route = instanceRouter->startOrForward(
             launchOptions.projectPath, &routeError);
         if (route == SingleInstanceRouter::StartResult::Forwarded) {
-            // Same image channel already owns the workspace; this process exits
-            // after activating it. A different PE name (SpanTui-test vs SpanTui)
-            // uses a separate endpoint and never takes this path.
             qInfo().noquote()
                 << "Activation forwarded to the existing"
                 << instanceRouter->endpointName()
@@ -78,8 +73,7 @@ int runWorkspaceApplication(QGuiApplication &app,
         }
     }
 
-    // Declared after the router: its activation handler holds pointers into
-    // the runtime, which is torn down first.
+    // Declared after router so runtime tears down before activation handler drops.
     WorkspaceRuntime runtime(app, launchOptions, internal);
     const int initialized = runtime.initialize();
     if (initialized != 0) {
@@ -88,8 +82,6 @@ int runWorkspaceApplication(QGuiApplication &app,
 
     bool raiseForActivation = false;
     if (instanceRouter) {
-        // Arm routing before visibility policy so live activations use the
-        // same path as the deferred queue flush below.
         routingProjects = runtime.projectRegistry();
         routingWindow = runtime.window();
         const QStringList queuedActivations = std::exchange(pendingActivations, {});
@@ -105,4 +97,4 @@ int runWorkspaceApplication(QGuiApplication &app,
     return app.exec();
 }
 
-} // namespace span::application::runtime
+}

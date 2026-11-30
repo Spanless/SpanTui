@@ -2,25 +2,22 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Inline status strip for pane bodies: tinted surface + optional leading
-// StatusIcon (kind from `tone`) + text + optional action and dismiss buttons. `active` owns an animated sizeMd collapse;
-// `inset` floats the strip one gutter step deeper as a card, otherwise it runs
-// flush to the pane edge.
 CrispSurface {
     id: root
 
     property bool active: false
-    property string tone: "danger"      // danger | warning | info
+    property string tone: "danger"
     property string text: ""
     property bool showIcon: true
     property string textSize: "md"
     property bool inset: false
     property bool dismissible: false
-    // Non-empty shows a trailing push button that emits actionTriggered().
     property string actionText: ""
+    property string secondaryActionText: ""
 
     signal dismissed()
     signal actionTriggered()
+    signal secondaryActionTriggered()
 
     readonly property color fillColor: tone === "warning"
         ? Theme.warningSoft
@@ -67,6 +64,13 @@ CrispSurface {
             size: root.textSize
             tone: root.textTone
             elide: Text.ElideRight
+        }
+        ChromeButton {
+            visible: root.secondaryActionText.length > 0
+            text: root.secondaryActionText
+            kind: "ghost"
+            size: "sm"
+            onClicked: root.secondaryActionTriggered()
         }
         ChromeButton {
             visible: root.actionText.length > 0

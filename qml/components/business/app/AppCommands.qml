@@ -1,14 +1,9 @@
 import QtQuick
 import SpanTui
 
-// The window's own commands, behind one entry: the system menu bar
-// (MacMenuBar, macOS) and the window shortcuts (AppShortcuts, elsewhere)
-// both call run() with a ShortcutRegistry "app.*" id, and the Edit menu
-// reaches the focused item through edit().
 QtObject {
     id: root
 
-    // The ApplicationWindow (Main.qml): its page, folder dialog and focus.
     required property var window
 
     readonly property var ids: ["app.newTerminal", "app.openFolder", "app.closeTile", "app.settings",
@@ -44,11 +39,9 @@ QtObject {
         }
     }
 
-    // Clipboard and selection commands for whatever holds focus, or the
-    // nearest ancestor that has them: the terminal's own methods first,
-    // else a text control's. False when nothing takes the command.
     function edit(command: string): bool {
         const methods = {
+            "save": ["saveDocument"],
             "copy": ["copySelection", "copy"],
             "cut": ["cut"],
             "paste": ["pasteClipboard", "paste"],

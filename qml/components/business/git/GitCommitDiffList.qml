@@ -3,13 +3,10 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Worktree changes or a selected commit. A diff body is fetched only while
-// its row is expanded and alive.
 Item {
     id: root
     required property GitRepository repository
     readonly property GitRepository gitRepository: repository
-    // "changes" (worktree) or "commit".
     property string scope: "changes"
 
     property GitItemModel model: null
@@ -19,21 +16,16 @@ Item {
     property string mode: "unified"
     property bool grouped: false
     property int modelRevision: 0
-    // Keyed by path here, not in delegates, which are recycled.
     property var expandedPaths: ({})
     property var collapsedDirs: ({})
-    // Scrollbar drag in progress; see fileList.
     property bool fastScroll: false
 
-    // Row order, per-directory totals and the widest stat, once per revision.
     readonly property var summary: {
         const revision = root.modelRevision
         const entries = []
         const groups = ({})
         let additions = 0
         let deletions = 0
-        // Widest stat as mono glyph counts: one side alone, or both sides
-        // (which also pay DiffStat's inner spacing).
         let single = 0
         let pair = 0
         const measure = (adds, dels) => {
@@ -62,8 +54,6 @@ Item {
             additions += adds
             deletions += dels
         }
-        // Grouped: root files first, then directories by path; files by name
-        // inside; header sums join the stat measure. Flat keeps model order.
         if (root.grouped) {
             entries.sort((a, b) => {
                 const left = a.dir === b.dir ? a.path : a.dir
@@ -82,8 +72,6 @@ Item {
             statPairChars: pair
         }
     }
-    // Fixed stat column: as wide as the widest stat in the list, so names end
-    // at one x while each stat right-aligns and shows only its non-zero sides.
     readonly property real statWidth: Math.ceil(Math.max(
         root.summary.statSingleChars * statGlyph.advanceWidth,
         root.summary.statPairChars > 0
@@ -100,9 +88,6 @@ Item {
     readonly property int fileCount: summary.entries.length
     readonly property bool anyExpanded: Object.keys(root.expandedPaths).length > 0
 
-    // Flattened rows. Grouped mode adds a header wherever the directory
-    // changes; folding a directory hides its file rows without changing the
-    // row count, so delegates and scroll stay put.
     readonly property var rows: {
         const entries = root.summary.entries
         const out = []
@@ -118,9 +103,6 @@ Item {
         return out
     }
 
-    // Rows ask for their body while they are expanded and alive; requests
-    // made in one frame (a scroll, "expand all") go out as one call. The
-    // service answers through diffLinesChanged, relayed as bodiesChanged.
     property var pendingBodies: ({})
     signal bodiesChanged(var paths)
 
@@ -145,7 +127,6 @@ Item {
         }
     }
 
-    // Expanding only marks rows; nothing is fetched until a row is alive.
     function setAllExpanded(expanded) {
         const next = ({})
         if (expanded) {
@@ -183,8 +164,6 @@ Item {
         root.collapsedDirs = ({})
         root.pendingBodies = ({})
     }
-    // Row updates arrive in bursts (a refresh, a batch of bodies syncing
-    // their counts); the pass over the model runs once per burst.
     function bumpRevision() { ++root.modelRevision }
 
     onModelChanged: resetModelState()
@@ -211,9 +190,7 @@ Item {
                 anchors.rightMargin: Theme.spaceMd
                 spacing: Theme.spaceSm
 
-                // The count takes the leftover width and drops its noun when
-                // narrow. The slot owns the layout size, so swapping the text
-                // cannot feed back into the width it was chosen from.
+                // Slot owns width so swapping short/long count text cannot feed back into layout.
                 Item {
                     id: countSlot
                     Layout.fillWidth: true
@@ -274,8 +251,6 @@ Item {
             Layout.fillHeight: true
             visible: root.fileCount > 0
 
-            // Bleeds into the dock gutter so the scrollbar sits on the dock
-            // edge, in a lane clear of the expanded bodies' own bars.
             DesktopListView {
                 id: fileList
                 anchors.fill: parent
@@ -283,11 +258,8 @@ Item {
                 model: root.rows.length
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
-                glideHover: true
                 reuseItems: true
 
-                // Rows that only fly past during a scrollbar drag stay without
-                // a diff body until the view settles.
                 property real lastContentY: 0
                 onContentYChanged: {
                     if (Math.abs(contentY - lastContentY) > height * 0.5) {
@@ -315,15 +287,12 @@ Item {
                                                              && root.expandedPaths[fileItem.path])
                     readonly property string filePath: fileItem ? fileItem.path || "" : ""
                     readonly property bool binary: Boolean(fileItem && fileItem.binary)
-                    // Latched on once the view is calm: a row created mid-drag
-                    // neither converts nor fetches its body until then.
                     property bool live: false
                     readonly property bool wantsBody: expanded && !binary && live
 
                     readonly property bool shown: isHeader || dirOpen
 
-                    // A copy: the service cache may evict its entry at any time,
-                    // and a refetch keeps showing the old body until it lands.
+                    // Copy lines: the service cache may evict entries at any time.
                     property var body: null
                     readonly property bool bodyShown: wantsBody && body !== null
                         && !body.tooLarge && body.error.length === 0
@@ -408,8 +377,6 @@ Item {
                         }
                     }
 
-                    // Inset like ListItem's surface: flush with the view edge,
-                    // the body's scrollbars would stack on the list's.
                     Loader {
                         id: detail
                         anchors.top: rowLoader.bottom
@@ -417,7 +384,6 @@ Item {
                         width: parent.width - Theme.spaceSm * 2
                         active: section.expanded && !section.isHeader
                         sourceComponent: Column {
-                            // Not TextLinesView, which would say "no changes".
                             Item {
                                 id: diffLoading
                                 width: parent.width
@@ -443,18 +409,27 @@ Item {
                             Loader {
                                 width: parent.width
                                 active: section.bodyShown
-                                sourceComponent: TextLinesView {
+                                sourceComponent: CodeViewport {
+                                    id: diffViewport
                                     underlayColor: Theme.surfaceRaised
                                     height: implicitHeight
-                                    model: section.body ? section.body.lines : []
+                                    diffLines: section.body ? section.body.lines : []
                                     mode: root.mode
                                     openPath: section.filePath
                                     interactiveLines: root.allowWorkspaceOpen && Boolean(root.gitRepository && root.gitRepository.projectPath.length > 0)
-                                    maxImplicitHeight: Math.min(360, Math.max(140, fileList.height * 0.55))
+                                    maxImplicitHeight: Math.min(360, Math.max(140, fileList.height * 0.55)) // style-ok: inline diff height clamp
                                     onLineActivated: (path, line, col) => {
                                         if (root.allowWorkspaceOpen && root.gitRepository && root.gitRepository.projectPath.length > 0) {
                                             WorkspaceController.openFile(root.gitRepository.projectPath, path, line, col)
                                         }
+                                    }
+                                    onContextMenuRequested: (mx, my) => {
+                                        diffContextMenu.openAt(diffViewport, mx, my, [
+                                            { text: qsTr("Copy"), icon: "copy", enabled: diffViewport.hasSelection,
+                                              action: function() { diffViewport.copySelection() } },
+                                            { text: qsTr("Select All"),
+                                              action: function() { diffViewport.selectAll() } }
+                                        ])
                                     }
                                 }
                             }
@@ -525,4 +500,6 @@ Item {
         active: root.loading && root.fileCount === 0
         message: qsTr("Loading changes…")
     }
+
+    AppContextMenu { id: diffContextMenu }
 }

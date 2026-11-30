@@ -18,15 +18,15 @@ QSize parseSize(const QString &value)
                : QSize();
 }
 
-} // namespace
+}
 
 InternalLaunchOptions parseInternalLaunchOptions(const QStringList &arguments)
 {
     InternalLaunchOptions options;
+#ifndef NDEBUG
+    bool galleryFlagSeen = false;
+#endif
     for (const QString &argument : arguments) {
-        // Automation flags stay available in Release images: packaging and
-        // worker smoke runs must never show UI or touch the live product
-        // database. The visual harness and --resource-report are Debug-only.
         if (argument == QLatin1String("--headless")
             || argument == QLatin1String("--no-window")) {
             options.headless = true;
@@ -49,21 +49,16 @@ InternalLaunchOptions parseInternalLaunchOptions(const QStringList &arguments)
             return true;
         };
         QString text;
-        if (value(QLatin1String("--boundary-gallery-shot="), &options.boundaryGalleryShotPath)
-            || value(QLatin1String("--boundary-gallery-theme="),
-                     &options.boundaryGalleryTheme)) {
-            options.boundaryGallery = true;
+        if (value(QLatin1String("--gallery="), &options.gallery)
+            || value(QLatin1String("--gallery-shot="), &options.galleryShotPath)
+            || value(QLatin1String("--gallery-theme="), &options.galleryTheme)) {
+            galleryFlagSeen = true;
         } else if (value(QLatin1String("--workspace-shot="), &options.workspaceShotPath)
-                   || value(QLatin1String("--workspace-shot-theme="),
-                            &options.workspaceShotTheme)
-                   || value(QLatin1String("--workspace-shot-page="),
-                            &options.workspaceShotPage)
-                   || value(QLatin1String("--workspace-shot-right-tool="),
-                            &options.workspaceShotRightTool)
-                   || value(QLatin1String("--workspace-shot-project="),
-                            &options.workspaceShotProjectPath)
-                   || value(QLatin1String("--workspace-shot-file="),
-                            &options.workspaceShotFilePath)) {
+                   || value(QLatin1String("--workspace-shot-theme="), &options.workspaceShotTheme)
+                   || value(QLatin1String("--workspace-shot-page="), &options.workspaceShotPage)
+                   || value(QLatin1String("--workspace-shot-right-tool="), &options.workspaceShotRightTool)
+                   || value(QLatin1String("--workspace-shot-project="), &options.workspaceShotProjectPath)
+                   || value(QLatin1String("--workspace-shot-file="), &options.workspaceShotFilePath)) {
             options.workspaceShot = true;
         } else if (value(QLatin1String("--workspace-shot-delay-ms="), &text)) {
             options.workspaceShot = true;
@@ -82,7 +77,12 @@ InternalLaunchOptions parseInternalLaunchOptions(const QStringList &arguments)
         }
 #endif
     }
+#ifndef NDEBUG
+    if (galleryFlagSeen && options.gallery.isEmpty()) {
+        options.gallery = kGalleryBoundary;
+    }
+#endif
     return options;
 }
 
-} // namespace span::application::runtime
+}

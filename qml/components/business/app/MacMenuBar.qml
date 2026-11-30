@@ -2,11 +2,6 @@ import QtQuick
 import Qt.labs.platform as Platform
 import SpanTui
 
-// The system menu bar (macOS). The application menu keeps the system's
-// Hide, Show All and Quit; Settings joins it through its role. Key
-// equivalents follow the shortcut registry, so a rebinding moves the menu's
-// key too. A focused terminal or file viewer claims the chords bound to
-// its own actions before the menu sees them.
 Platform.MenuBar {
     id: root
 
@@ -29,6 +24,11 @@ Platform.MenuBar {
             text: qsTr("Open Folder…")
             shortcut: root.bound("app.openFolder")
             onTriggered: root.commands.run("app.openFolder")
+        }
+        Platform.MenuItem {
+            text: qsTr("Save")
+            shortcut: root.bound("editor.save")
+            onTriggered: root.commands.edit("save")
         }
         Platform.MenuSeparator {}
         Platform.MenuItem {
@@ -84,8 +84,7 @@ Platform.MenuBar {
     Platform.Menu {
         title: qsTr("View")
 
-        // Named for what they do now, as macOS menus are; a checkable item
-        // would toggle its own state and drop the binding.
+        // Non-checkable: a checkable MenuItem toggles itself and breaks the property binding.
         Platform.MenuItem {
             text: WorkspaceLayout.leftShown ? qsTr("Hide Project Sidebar") : qsTr("Show Project Sidebar")
             shortcut: root.bound("app.toggleSidebar")

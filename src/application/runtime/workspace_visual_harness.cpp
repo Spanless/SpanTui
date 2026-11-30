@@ -6,9 +6,12 @@
 #include "application/workspace_controller.h"
 #include "application/runtime/internal_launch_options.h"
 #include "application/runtime/qml_types.h"
+#include "application/translator.h"
 #include "application/ui_icon_catalog.h"
+#include "workspace/file_icon_theme.h"
 #include "workspace/session_model.h"
 #include "core/product_paths.h"
+#include "monitoring/resource_monitor.h"
 #include "platform/diagnostics/graphics_startup.h"
 #include "terminal/api/terminal_manager.h"
 
@@ -26,28 +29,52 @@
 
 namespace span::application::runtime {
 
-int runBoundaryGalleryApplication(
-    QGuiApplication &app, const InternalLaunchOptions &options)
+namespace {
+
+QString galleryRoot(const QString &gallery)
 {
-    // Never opened: the gallery reads the default preferences. Its QML
-    // reaches no service but the icon catalog (qml_types.h).
+    if (gallery == kGalleryBoundary) {
+        return QStringLiteral("BoundaryGallery");
+    }
+    if (gallery == kGalleryPaneHeader) {
+        return QStringLiteral("PaneHeaderGallery");
+    }
+    return {};
+}
+
+}
+
+int runGalleryApplication(QGuiApplication &app, const InternalLaunchOptions &options)
+{
+    const QString root = galleryRoot(options.gallery);
+    if (root.isEmpty()) {
+        qWarning().noquote() << "Unknown gallery" << options.gallery << "- expected" << kGalleryBoundary << "or"
+                             << kGalleryPaneHeader;
+        return -1;
+    }
     Preferences preferences;
     UiIconCatalog uiIcons;
+    FileIconTheme fileIcons;
+    fileIcons.setKnownNames(uiIcons.names());
+    ResourceMonitor resources([] { return QVector<ResourceSampleProvider::SessionTarget>(); });
     exposePreferences(preferences);
     QmlInstance<UiIconCatalog>::set(&uiIcons);
+    QmlInstance<FileIconTheme>::set(&fileIcons);
+    QmlInstance<ResourceMonitor>::set(&resources);
     QQmlApplicationEngine engine;
+    Translator translator(&preferences.appearance, &engine);
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreationFailed,
         &app, []() { QCoreApplication::exit(-1); },
         Qt::QueuedConnection);
-    engine.loadFromModule(kQmlModuleUri, QStringLiteral("BoundaryGallery"));
+    engine.loadFromModule(kQmlModuleUri, root);
     auto *window = qobject_cast<QQuickWindow *>(
         engine.rootObjects().value(0));
     if (!window) {
         return -1;
     }
     span::platform::diagnostics::configurePipelineCache(window, QString(), false);
-    configureBoundaryGalleryWindow(options, window);
+    configureGalleryWindow(options, window);
     return app.exec();
 }
 
@@ -58,7 +85,6 @@ QString ownerLockPath(const QString &runPath)
     return runPath + QStringLiteral(".lock");
 }
 
-// Owner detection by process id only: a live run may hold its lock for hours.
 std::unique_ptr<QLockFile> tryOwn(const QString &runPath)
 {
     auto owner = std::make_unique<QLockFile>(ownerLockPath(runPath));
@@ -81,7 +107,6 @@ void purgeAbandonedRuns(const QDir &runs)
             }
         }
     }
-    // Locks whose run directory is already gone: owning one removes it.
     const QFileInfoList locks = runs.entryInfoList(
         {QStringLiteral("run-*.lock")}, QDir::Files | QDir::Hidden);
     for (const QFileInfo &lock : locks) {
@@ -92,7 +117,7 @@ void purgeAbandonedRuns(const QDir &runs)
     }
 }
 
-} // namespace
+}
 
 IsolatedRunData::IsolatedRunData(QString path, std::unique_ptr<QLockFile> owner)
     : m_path(std::move(path))
@@ -117,7 +142,7 @@ std::unique_ptr<IsolatedRunData> IsolatedRunData::create(QString *errorMessage)
         return nullptr;
     }
     purgeAbandonedRuns(runs);
-    // Lock first, then create: a directory without a held lock is abandoned.
+    // Lock before creating dir; an unlocked dir is treated as abandoned.
     const QString path = runs.filePath(
         QStringLiteral("run-") + QUuid::createUuid().toString(QUuid::WithoutBraces));
     auto owner = tryOwn(path);
@@ -143,8 +168,7 @@ std::unique_ptr<IsolatedRunData> isolateVisualHarnessPersistence(const InternalL
     QString reason;
     auto data = IsolatedRunData::create(&reason);
     if (!data) {
-        // Fail closed: continuing would initialize the real product database
-        // while the caller explicitly asked for an isolated run.
+        // Fail closed so an isolated run never touches the real database.
         if (errorMessage) {
             *errorMessage = QStringLiteral(
                 "Could not create an isolated workspace data directory (%1); "
@@ -175,8 +199,6 @@ void applyVisualHarnessState(const InternalLaunchOptions &options, AppearanceSet
     if (!options.workspaceShotFilePath.isEmpty()) {
         workspaceController.openFile(projectPath, options.workspaceShotFilePath);
     }
-    // A real ConPTY session lands in the catalog; the terminal tile is
-    // created by showSession and painted by the shared harness spawner.
     if (options.workspaceShotTerminal) {
         workspaceController.createSession(
             projectPath, QStringLiteral("Terminal"), projectPath);
@@ -192,31 +214,25 @@ void createVisualHarnessTerminals(
         return;
     }
 
-    // No command line: each platform's terminal starts its default shell.
     for (const SessionRecord &session : sessionModel.records()) {
         terminalManager.createSession(session.id, session.cwd, {});
     }
 }
 
-void configureBoundaryGalleryWindow(
-    const InternalLaunchOptions &options, QQuickWindow *window)
+void configureGalleryWindow(const InternalLaunchOptions &options, QQuickWindow *window)
 {
-    window->setProperty("darkMode", options.boundaryGalleryTheme != kThemeLight);
+    window->setProperty("darkMode", options.galleryTheme != kThemeLight);
     window->setVisibility(QWindow::Windowed);
-    if (options.boundaryGalleryShotPath.isEmpty()) {
+    if (options.galleryShotPath.isEmpty()) {
         return;
     }
-    QTimer::singleShot(
-        800, window,
-        [window, path = options.boundaryGalleryShotPath]() {
-            const QImage shot = window->grabWindow();
-            if (shot.isNull() || !shot.save(path)) {
-                qWarning().noquote()
-                    << "Cannot save boundary gallery screenshot:"
-                    << path;
-            }
-            QCoreApplication::quit();
-        });
+    QTimer::singleShot(800, window, [window, path = options.galleryShotPath]() {
+        const QImage shot = window->grabWindow();
+        if (shot.isNull() || !shot.save(path)) {
+            qWarning().noquote() << "Cannot save gallery screenshot:" << path;
+        }
+        QCoreApplication::quit();
+    });
 }
 
 void configureWorkspaceShotWindow(
@@ -241,4 +257,4 @@ void configureWorkspaceShotWindow(
         });
 }
 
-} // namespace span::application::runtime
+}

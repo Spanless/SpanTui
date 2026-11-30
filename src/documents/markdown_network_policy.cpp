@@ -7,8 +7,8 @@
 #include <algorithm>
 
 bool MarkdownNetworkPolicy::isPublicAddress(const QHostAddress &address) {
-    // IPv4-mapped IPv6 (::ffff:10.0.0.1) must become IPv4 first: Qt's
-    // isGlobal() calls it global and the IPv4 subnet table never matches it.
+    // Convert IPv4-mapped IPv6 (::ffff:10.0.0.1) to IPv4 first:
+    // Qt's isGlobal() treats it as global and bypasses the IPv4 blocklist.
     QHostAddress normalized = address;
     if (address.protocol() == QAbstractSocket::IPv6Protocol) {
         bool mapped = false;
@@ -33,7 +33,6 @@ bool MarkdownNetworkPolicy::isPublicAddress(const QHostAddress &address) {
                                 return normalized.isInSubnet(subnet.first, subnet.second);
                             });
     }
-    // IPv6 unique-local addresses are not covered by the IPv4 table.
     static const QList<QPair<QHostAddress, int>> blockedV6Subnets{
         {QHostAddress(QStringLiteral("fc00::")), 7},
         {QHostAddress(QStringLiteral("fe80::")), 10}

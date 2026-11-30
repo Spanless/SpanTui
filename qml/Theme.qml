@@ -26,8 +26,7 @@ QtObject {
                        a.a + (b.a - a.a) * t)
     }
 
-    // Palettes may hold hex strings. Never coerce through a mutable property:
-    // a write+read inside a binding makes every caller depend on it and loop.
+    // Never coerce hex strings via a mutable property: write+read inside a binding loops.
     function slotColor(c) {
         if (typeof c === "string" && c.length >= 7 && c[0] === "#")
             return Qt.rgba(parseInt(c.substr(1, 2), 16) / 255,
@@ -46,6 +45,7 @@ QtObject {
         return "#" + h(c.r) + h(c.g) + h(c.b)
     }
 
+    // Use withAlpha(target, 0) instead of "transparent" for color fades to avoid passing through black.
     function withAlpha(c, alpha) {
         c = slotColor(c)
         return Qt.rgba(c.r, c.g, c.b, alpha)
@@ -65,7 +65,7 @@ QtObject {
         return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
     }
 
-    // Keep in step with ensureMinimumContrast() in terminal_color.cpp.
+    // Keep in sync with ensureMinimumContrast() in terminal_color.cpp.
     function readable(fg, bg, minimumRatio) {
         fg = slotColor(fg)
         if (!bg || fg.a <= 0 || minimumRatio <= 1.0)
@@ -93,17 +93,13 @@ QtObject {
     }
 
     property bool dark: true
-    // Off until Main applies the persisted theme, so a cold start does not
-    // animate every surface.
+    // Off until Main applies the persisted theme so cold start does not animate.
     property bool animateColors: false
 
     readonly property int durFast: 140
     readonly property int durMid: 260
     readonly property int durTheme: 320
     readonly property int durSlow: 420
-    // Hover tone changes: long enough that a pointer sweeping across rows
-    // does not strobe, short enough to read as immediate. Matches the shared
-    // hover pill's settle (GlideHighlight).
     readonly property int durHover: durFast / 2
     readonly property int colorAnimMs: animateColors ? durTheme : 0
     readonly property int durStagger: 28
@@ -117,7 +113,6 @@ QtObject {
     readonly property real fadeMd: 0.55
     readonly property real fadeLg: 0.85
     readonly property real opacityDisabled: 0.4
-    // Physical-pixel sigma.
     readonly property real focusRingBlurPx: 1.5
     readonly property real focusRingStrength: fadeMd
 
@@ -145,12 +140,9 @@ QtObject {
         return Math.max(rung, Math.ceil(lineHeight) + spaceSm)
     }
     readonly property int titlebarH: sizeMd + spaceSm * 2
-    // Side pane headers and the session-tab strip share one height so their
-    // bottom dividers align.
     readonly property int paneHeaderH: sizeSm + spaceMd * 2
     readonly property int tabbarH: paneHeaderH
     readonly property int handleW: 10
-    // Physical pixels; the resting seam is always one device pixel.
     readonly property int handleHoverPx: 3
     readonly property int scrollPad: 2
     readonly property int scrollEdgeGap: 1
@@ -168,10 +160,8 @@ QtObject {
     readonly property int iconMd: 18
     readonly property int iconLg: 24
 
-    // Shorter than the chevron column so nested rows stay near their parent.
     readonly property int treeDepthStep: 14
 
-    // Initial values match AppearanceSettings::laneSpec defaults.
     property int uiFontSize: 14
     property int uiAuxFontSize: 12
     property int formHintFontSize: 10
@@ -181,8 +171,6 @@ QtObject {
     readonly property int uiMd: uiFontSize
     readonly property int uiHint: formHintFontSize
 
-    // Seeds mirror the Span built-ins and defaultAnsiPalette() in
-    // terminal_color.cpp so the first frame is already coherent.
     property color paper: dark ? "#131211" : "#f5f3ef"
     property color plate: dark ? "#1b1a18" : "#fbfaf8"
     property color ink: dark ? "#ebe7df" : "#26231e"
@@ -209,14 +197,12 @@ QtObject {
 
     readonly property color surfaceBase: paper
     readonly property color surfaceRaised: plate
-    // No rim, so the tone alone must separate it from plate.
     readonly property color surfaceInset: mix(plate, ink, 0.09)
-    // surfaceInset is too faint to hold a white knob.
     readonly property color switchTrackOff: mix(surfaceInset, ink, dark ? 0.10 : 0.06)
     readonly property color overlaySurface: dark ? mix(plate, ink, 0.18)
                                                  : mix(plate, "#ffffff", 0.5)
 
-    // Must stay aligned with defaultSurfaceForeground() in terminal_color.cpp.
+    // Keep aligned with defaultSurfaceForeground() in terminal_color.cpp.
     property color text: dark ? "#ebe7df" : "#26231e"
     property color muted: dark ? "#a29d94" : "#716b62"
 
@@ -248,9 +234,6 @@ QtObject {
     readonly property color pressed: stateFill(plate, "pressed")
     readonly property color pressedOnInset: stateFill(surfaceInset, "pressed")
     readonly property color accentSoft: mix(plate, accent, dark ? 0.26 : 0.20)
-    // Menu and dropdown highlights: a tint over the popup surface, so labels
-    // keep their own colour and a pointer sweeping the rows does not strobe
-    // a bright block with inverting text.
     readonly property color accentOnOverlay: mix(overlaySurface, accent, dark ? 0.26 : 0.20)
     readonly property color accentOnOverlayPressed: mix(overlaySurface, accent, dark ? 0.38 : 0.30)
     readonly property color dangerOnOverlay: mix(overlaySurface, danger, dark ? 0.26 : 0.20)
@@ -258,8 +241,6 @@ QtObject {
     readonly property color textSelection: accentSoft
     readonly property color accentText: (0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b) > 0.55
                                         ? "#10131a" : "#ffffff"
-    // A solid fill is the state itself, so it shifts instead of taking a
-    // scheme state layer.
     function solidFill(fill, state) {
         if (state === "hover")
             return mix(fill, "#ffffff", 0.10)
@@ -283,8 +264,6 @@ QtObject {
     property color dangerText: "#fffafb"
     property color success: dark ? "#69c798" : "#247650"
     property color warning: dark ? "#dca45e" : "#8a581f"
-    // Badge symbols are cut-outs, so these need no text contrast; brighter
-    // than the text-tuned status colors above and not scheme-derived.
     readonly property color statusSuccess: "#67c23a"
     readonly property color statusError: "#f56c6c"
     readonly property color statusWarning: "#e6a23c"
@@ -294,6 +273,14 @@ QtObject {
     property color gitDeleted: dark ? "#f0838f" : "#b3263e"
     property color gitRenamed: dark ? "#b79ae8" : "#7050a0"
     readonly property color gitIgnored: muted
+    function gitStatusColor(status) {
+        if (!status) return text
+        if (status === "ignored") return gitIgnored
+        if (status === "conflict" || status === "deleted") return gitDeleted
+        if (status === "added") return gitAdded
+        if (status === "renamed" || status === "copied") return gitRenamed
+        return gitModified
+    }
     property var gitGraph: dark ? [
         "#78a9e6", "#70c79a", "#f0838f", "#b79ae8",
         "#58cbd4", "#e892c0", "#4cc3a8", "#93a5c4"
@@ -338,11 +325,7 @@ QtObject {
     readonly property color raisedFillTop: dark ? mix(raisedFill, ink, 0.06) : raisedFill
     readonly property color raisedFillHover: stateFill(raisedFill, "hover")
     readonly property color raisedFillPressed: stateFill(raisedFill, "pressed")
-    // A rim strong enough to read as a line turns the thumb back into an
-    // outlined box; lift comes from the shadow.
     readonly property color raisedRim: withAlpha(ink, dark ? 0.08 : 0.035)
-    // Buttons have no track behind them, so on a near-white plate the edge
-    // alone must separate them from the page.
     readonly property color buttonRim: withAlpha(ink, dark ? 0.16 : 0.10)
     readonly property color shadowRaised: dark ? "#59000000" : "#26000000"
     readonly property real raisedShadowBlur: 1
@@ -373,8 +356,7 @@ QtObject {
             statePressed = colors.uiPressed
         ink = colors.foreground
 
-        // Derive from the target values: reading back an animated palette
-        // property mid-flight bakes the previous scheme into these roles.
+        // Derive from target colors: reading animated palette properties mid-flight bakes the old scheme.
         const targetInk = slotColor(colors.foreground)
         const targetRaised = colors.uiPlate ? slotColor(colors.uiPlate)
                                             : slotColor(plate)
@@ -384,11 +366,10 @@ QtObject {
         const pick = (index, fallback) =>
             (ansi && ansi.length === 16 && ansi[index])
             ? slotColor(ansi[index]) : slotColor(fallback)
-        const lo = dark ? 0 : 8   // dark schemes use bright slots 9–14
+        const lo = dark ? 0 : 8
         const guard = c => readable(c, targetRaised, 2.5)
 
         const newText = readable(targetInk, targetRaised, 4.5)
-        // Secondary copy is body text: AA 4.5, not the 3.0 large-text floor.
         const newMuted = readable(pick(8, mix(targetInk, targetRaised, 0.5)),
                                   targetRaised, 4.5)
         const newDanger = guard(pick(9 - lo, danger))
@@ -408,7 +389,7 @@ QtObject {
         gitModified = newGitModified
         gitDeleted = newDanger
         gitRenamed = newGitRenamed
-        // CSS strings: the commit graph feeds them to Canvas.
+        // CSS hex strings: Canvas consumes these directly.
         gitGraph = [
             hexOf(newGitModified), hexOf(newSuccess), hexOf(newDanger),
             hexOf(newGitRenamed), hexOf(newAccentLane),
