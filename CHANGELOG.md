@@ -4,6 +4,8 @@ All notable changes to SpanTui are recorded here. Versions follow [Semantic Vers
 
 ## [Unreleased]
 
+- macOS (Apple Silicon, macOS 14.4 or later) is released with each version as `SpanTui-<version>-macos-arm64.zip`: ad-hoc signed and not notarized, so the first launch has to be allowed in System Settings > Privacy & Security. It updates by hand.
+
 ## [0.1.2]
 
 - Edit files in the code view: typing, cut, copy and paste, undo and redo, and save (Ctrl+S, ⌘S on macOS); the file's tab marks unsaved changes, and saving keeps the line endings and UTF-8 BOM it was opened with. A file changed on disk while it has unsaved edits offers to reload it or keep your changes instead of overwriting either.

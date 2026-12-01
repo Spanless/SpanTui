@@ -24,7 +24,9 @@ SpanTui 是一款基于 Qt 6 / QML 的 Windows 原生工作区与终端应用。
 ## 系统要求与安装
 
 - Windows 10 1809（build 17763）及以上 x64；Windows 11 ARM64 经 x64 模拟运行。
+- macOS 14.4 及以上，Apple Silicon。
 - 从项目的 Releases 页面下载 `SpanTui-<版本>-Setup.exe` 安装程序或便携版压缩包。安装不需要管理员权限，唯一例外：Windows 11 上默认勾选的“资源管理器右键菜单”会请求一次批准，用于信任 SpanTui 的自签名发布者证书。拒绝批准时退回“显示更多选项”下的经典菜单项，取消勾选则不添加菜单项。
+- macOS：下载 `SpanTui-<版本>-macos-arm64.zip`，解压后把 `SpanTui.app` 拖进“应用程序”。应用未经 Apple 公证，首次打开会被拦下：到“系统设置 → 隐私与安全性”点“仍要打开”（或执行 `xattr -dr com.apple.quarantine /Applications/SpanTui.app`）。数据在 `~/Library/Application Support/SpanTui`，新版本同样手动替换安装。
 
 ## 平台与数据
 
