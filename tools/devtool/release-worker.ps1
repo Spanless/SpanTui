@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [switch]$DryRun,
-    [int]$Jobs = 0
+    [int]$Jobs = 0,
+    [string]$Asset = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -87,6 +88,13 @@ if ($LASTEXITCODE -ne 0) { Fail 'Packaging failed.' }
 $output = Resolve-SpanTuiReleaseDirectory -Root $root -Version $version
 $assets = @("SpanTui-$version-Setup.exe", "SpanTui-$version-portable.zip", 'release-manifest.json') |
     ForEach-Object { Join-Path $output $_ }
+if ($Asset) {
+    $extra = (Resolve-Path -LiteralPath $Asset -ErrorAction SilentlyContinue)
+    if (-not $extra) { Fail "Release asset $Asset does not exist." }
+    $extraName = Split-Path -Leaf $extra.Path
+    if ($extraName -notlike "SpanTui-$version-*") { Fail "Release asset $extraName is not named SpanTui-$version-*." }
+    $assets += $extra.Path
+}
 foreach ($asset in $assets) { Require-File $asset 'Release asset' }
 $built = @{
     'release-manifest.json' = (Get-Content -LiteralPath (Join-Path $output 'release-manifest.json') -Raw | ConvertFrom-Json).version
@@ -99,7 +107,7 @@ Write-Host "Package checked: $version in release-manifest.json and spantui-build
 
 if ($DryRun) {
     Write-Host 'Dry run: would now run'
-    Write-Host "  gh release create $tag <Setup.exe, portable.zip, release-manifest.json> --repo $repo --draft --target $head --title `"SpanTui $version`" --notes-file $notes"
+    Write-Host "  gh release create $tag $(($assets | ForEach-Object { Split-Path -Leaf $_ }) -join ', ') --repo $repo --draft --target $head --title `"SpanTui $version`" --notes-file $notes"
     Write-Host "  gh release edit $tag --repo $repo --draft=false --latest"
     if ($blocked.Count -gt 0) {
         Write-Host "DRY_RUN_BLOCKED: a real release would stop at $($blocked.Count) gate(s) above; the package itself is in $output" -ForegroundColor Yellow

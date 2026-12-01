@@ -12,7 +12,7 @@ Windows 需 Win10 1809+ x64、Qt 6.12.x MinGW 64-bit（含 Shader Tools、SVG）
 | `SPANTUI_LINKER` / `SPANTUI_DEBUG_INFO` / `SPANTUI_SCCACHE` / `SPANTUI_SCCACHE_DIR` | 链接器（如 `lld`）、`-g0` 开关、外部/目录 sccache |
 | `SPANTUI_ISCC` / `SPANTUI_MSIX_CERT_THUMBPRINT` | Inno Setup 路径、多证书时指定 `CN=Span` 指纹 |
 
-- **macOS（Apple Silicon，不签名、不发布）**：Qt 6.12（版本同 `tools/toolchain-versions.json`）+ AppleClang + Ninja；配置时必须传 `-DSPANTUI_LIBGHOSTTY_VT_LIBRARY=<aarch64-macos libghostty-vt.a>`（见 [libghostty-vt](legal/libghostty-vt.md)）。CI `macos` 任务（必需检查）以 Debug 构建并跑全量测试；静态检查只在 `windows` 任务跑。
+- **macOS（Apple Silicon，ad-hoc 签名、不公证）**：Qt 6.12（版本同 `tools/toolchain-versions.json`）+ AppleClang + Ninja；配置时必须传 `-DSPANTUI_LIBGHOSTTY_VT_LIBRARY=<aarch64-macos libghostty-vt.a>`（见 [libghostty-vt](legal/libghostty-vt.md)）。CI `macos` 任务（必需检查）以 Debug 构建并跑全量测试，静态检查只在 `windows` 任务跑；推送 dev/master 时另跑 `tools/package-macos.sh`（部署目标取 QtCore 的最低 macOS，未设则只能在构建机同版本及以上运行），产出 `SpanTui-<ver>-macos-arm64.zip` 构件。
 
 ## 2. `dev.bat` 速查与工作树
 
@@ -44,7 +44,7 @@ dev.bat worktree add <分支> | list | remove <分支> | prune
 
 ## 5. 发布与签名证书
 
-1. 分支规则：`feat/*` → `dev`（squash PR），`dev` → `master`（merge PR，合并后 CI `release` 自动跑 `dev.bat release`）；禁止直推 `dev`/`master`。
+1. 分支规则：`feat/*` → `dev`（squash PR），`dev` → `master`（merge PR，合并后 CI `release` 自动跑 `dev.bat release --asset <macOS zip>`，两平台进同一草稿再发布）；禁止直推 `dev`/`master`。
 2. 版本唯一来源为 `CMakeLists.txt` 的 `project(SpanTui VERSION X.Y.Z)`，发版前同步 `assets/brand/*.manifest`（`X.Y.Z.0`）与 `CHANGELOG.md`（非空 `## [X.Y.Z]` 且清空 `[Unreleased]`），`tools/check-version.ps1` 校验。
 3. 一次性准备并发布 `CN=Span` 自签名证书（备份目录必须在仓库外，需管理员权限 `gh auth login`）：
    `tools\create-shell-signing-certificate.ps1 -BackupDir <仓库外目录> -Publish`（写入 GitHub `release` 环境机密 `SHELL_SIGNING_PFX`、`SHELL_SIGNING_PFX_PASSWORD`）。

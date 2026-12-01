@@ -300,13 +300,21 @@ jobs:
   # Apple Silicon: a Debug build and the whole suite (a dozen targets, under
   # a minute), so no core/affected split. The static checks are
   # platform-neutral and stay in the Windows job; a docs-only change skips
-  # this job. macOS builds are not signed or released.
+  # this job. Pushes to dev and master also package the release zip
+  # (tools/package-macos.sh: ad-hoc signed, not notarized) as an artifact:
+  # dev's run catches a broken package before a release and warms the
+  # Release objects in the compiler cache; master's runs even when `reuse`
+  # skips the tests, and the release job publishes its zip.
   macos:
     needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.reuse.outputs.docs_only != 'true' }}
+    if: >-
+      ${{ !cancelled() && needs.reuse.outputs.docs_only != 'true' &&
+      (needs.reuse.outputs.skip != 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) }}
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
+      TEST: ${{ needs.reuse.outputs.skip != 'true' }}
+      PACKAGE: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/master') }}
       SCCACHE_CACHE_SIZE: 1G
       SCCACHE_IDLE_TIMEOUT: '0'
       QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
@@ -398,6 +406,7 @@ jobs:
       # SPANTUI_SCCACHE=external makes CMake launch sccache directly (the
       # depfile-rewriting launcher is for local worktrees).
       - name: Build and tests
+        if: env.TEST == 'true'
         shell: bash
         env:
           SPANTUI_SCCACHE: external
@@ -411,6 +420,32 @@ jobs:
             -DSPANTUI_DEBUG_INFO=OFF
           cmake --build target/build
           ctest --test-dir target/build --output-on-failure --timeout 300
+
+      - name: Package the release zip
+        if: env.PACKAGE == 'true'
+        id: package
+        shell: bash
+        env:
+          SPANTUI_SCCACHE: external
+          GHOSTTY_LIB: ${{ steps.versions.outputs.ghostty_dir }}/lib/libghostty-vt.a
+        run: |
+          export PATH="$(dirname "$SCCACHE_PATH"):$PATH"
+          tools/package-macos.sh --qt "$SPANTUI_QT_ROOT" --ghostty "$GHOSTTY_LIB" \
+            --out "$RUNNER_TEMP/macos-package" | tee "$RUNNER_TEMP/package.log"
+          zip=$(sed -n 's/^PACKAGE_OK //p' "$RUNNER_TEMP/package.log")
+          [ -f "$zip" ]
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+
+      # The zip is the artifact's only file; the release job downloads it
+      # back unchanged.
+      - name: Upload the zip
+        if: env.PACKAGE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-package
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Compiler cache statistics
         if: always()
@@ -426,17 +461,19 @@ jobs:
 
   # A push to master is the merge of a dev -> master pull request, whose
   # version already passed the `version` job: once the commit is tested here
-  # (or `reuse` found its tree passed on dev), dev release packages it, signs
-  # the shell identity package and publishes the GitHub release vX.Y.Z.
+  # (or `reuse` found its tree passed on dev) and the macos job packaged its
+  # zip, dev release packages Windows, signs the shell identity package and
+  # publishes the GitHub release vX.Y.Z with both platforms in one draft.
   # The signing key lives only in the secrets of the `release` environment,
   # which admits master alone (deployment branch policy), so no pull request
   # run can read it, whatever its workflow file says.
   # tools/create-shell-signing-certificate.ps1 creates the certificate and
   # the environment.
   release:
-    needs: [reuse, windows]
+    needs: [reuse, windows, macos]
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      needs.macos.result == 'success' &&
       (needs.windows.result == 'success' ||
        (needs.windows.result == 'skipped' && needs.reuse.outputs.skip == 'true')) }}
     runs-on: windows-2022
@@ -475,12 +512,20 @@ jobs:
           "SPANTUI_MSIX_CERT_THUMBPRINT=$($certificate.Thumbprint)" >> $env:GITHUB_ENV
           Write-Host "Signing certificate $($certificate.Subject) $($certificate.Thumbprint), valid until $($certificate.NotAfter.ToString('u'))"
 
+      - name: Download the macOS zip
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-package
+          path: ${{ runner.temp }}\macos-package
+
       - name: Package and publish the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          & .\dev.bat release
+          $zip = @(Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'macos-package') -Filter 'SpanTui-*-macos-arm64.zip')
+          if ($zip.Count -ne 1) { Write-Host "::error::Expected one macOS zip, found $($zip.Count)."; exit 1 }
+          & .\dev.bat release --asset $zip[0].FullName
           exit $LASTEXITCODE
 
       - name: Remove the signing certificate

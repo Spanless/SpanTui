@@ -18,10 +18,13 @@ SpanTui is a native Windows workspace and terminal app built with Qt 6 and QML. 
 ## Requirements
 
 - Windows 10 1809 (build 17763) or later, x64. Windows 11 on ARM64 runs it through x64 emulation.
+- macOS 14.4 or later on Apple Silicon.
 
 ## Install
 
 Download the `SpanTui-<version>-Setup.exe` installer or the portable package from the project's Releases page. The installer needs no administrator rights, with one exception: on Windows 11 the Explorer context-menu option (ticked by default) asks for one approval to trust SpanTui's self-signed publisher certificate. Declining falls back to the classic entry under "Show more options"; unticking the option adds no entry.
+
+On macOS, download `SpanTui-<version>-macos-arm64.zip`, unzip it and move `SpanTui.app` to Applications. The app is not notarized by Apple, so the first launch is blocked: open System Settings > Privacy & Security and click "Open Anyway" (or run `xattr -dr com.apple.quarantine /Applications/SpanTui.app`). Its data lives in `~/Library/Application Support/SpanTui`, and new versions are installed by hand the same way.
 
 Your project files stay where they are. SpanTui keeps everything it writes (settings, project list, workspace restore state, logs and caches) in one data directory: `%LOCALAPPDATA%\SpanTui` for the installer, or the `data` folder next to `SpanTui.exe` for the portable package (the `portable.txt` file beside it turns that on). Start it with `--data-dir <folder>` to use any other folder. Terminal output is not restored on the next launch. Removing a project from SpanTui never deletes the folder on disk.
 
