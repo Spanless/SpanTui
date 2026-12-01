@@ -12,7 +12,7 @@ Windows 需 Win10 1809+ x64、Qt 6.12.x MinGW 64-bit（含 Shader Tools、SVG）
 | `SPANTUI_LINKER` / `SPANTUI_DEBUG_INFO` / `SPANTUI_SCCACHE` / `SPANTUI_SCCACHE_DIR` | 链接器（如 `lld`）、`-g0` 开关、外部/目录 sccache |
 | `SPANTUI_ISCC` / `SPANTUI_MSIX_CERT_THUMBPRINT` | Inno Setup 路径、多证书时指定 `CN=Span` 指纹 |
 
-- **macOS（Apple Silicon，无 CI/不签名）**：Homebrew Qt 6.12 + AppleClang + Ninja；配置时必须传 `-DSPANTUI_LIBGHOSTTY_VT_LIBRARY=<aarch64-macos libghostty-vt.a>`（见 [libghostty-vt](legal/libghostty-vt.md)）。
+- **macOS（Apple Silicon，不签名、不发布）**：Qt 6.12（版本同 `tools/toolchain-versions.json`）+ AppleClang + Ninja；配置时必须传 `-DSPANTUI_LIBGHOSTTY_VT_LIBRARY=<aarch64-macos libghostty-vt.a>`（见 [libghostty-vt](legal/libghostty-vt.md)）。CI `macos` 任务（必需检查）以 Debug 构建并跑全量测试；静态检查只在 `windows` 任务跑。
 
 ## 2. `dev.bat` 速查与工作树
 
