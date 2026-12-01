@@ -8,7 +8,7 @@ class InstallerSource final {
     Q_DECLARE_TR_FUNCTIONS(InstallerSource)
 
 public:
-    enum class ImageKind { Installed, Portable, Development };
+    enum class ImageKind { Installed, Portable, ReleaseBundle, Development };
 
     static ImageKind imageKind(const QString &imageDirectory);
 

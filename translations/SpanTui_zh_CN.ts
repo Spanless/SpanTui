@@ -1644,24 +1644,12 @@ SpanTui 将下载并校验安装程序，然后退出；安装程序会显示安
 
 %1  →  %2
 
-A development build does not install updates.</source>
+%3</source>
         <translation>有新版本可用。
 
 %1  →  %2
 
-开发构建不安装更新。</translation>
-    </message>
-    <message>
-        <source>A new version is available.
-
-%1  →  %2
-
-Portable copies do not install updates: unpack the new portable package and move the data folder of this copy into it.</source>
-        <translation>有新版本可用。
-
-%1  →  %2
-
-便携版不安装更新：请解压新的便携包，再把当前副本的 data 文件夹移进去。</translation>
+%3</translation>
     </message>
     <message>
         <source>A newer local package is available.
@@ -3413,6 +3401,10 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
     <message>
         <source>Portable copies update by hand: unpack the new package and move the data folder into it.</source>
         <translation>便携版需手动更新：解压新的便携包，再把 data 文件夹移进去。</translation>
+    </message>
+    <message>
+        <source>macOS copies update by hand: download %1 from the release page and replace SpanTui.app with the app inside it. Your data stays in %2.</source>
+        <translation>macOS 版需手动更新：从发行页下载 %1，用其中的应用替换 SpanTui.app。数据仍保留在 %2。</translation>
     </message>
     <message>
         <source>The installer does not match the digest its source lists.</source>

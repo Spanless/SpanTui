@@ -80,10 +80,8 @@ ApplicationWindow {
         if (!AppUpdate.canInstall) {
             updateConfirmDialog.openFor(
                 qsTr("Download the update?"),
-                (AppUpdate.portable
-                 ? qsTr("A new version is available.\n\n%1  →  %2\n\nPortable copies do not install updates: unpack the new portable package and move the data folder of this copy into it.")
-                 : qsTr("A new version is available.\n\n%1  →  %2\n\nA development build does not install updates."))
-                    .arg(from).arg(to),
+                qsTr("A new version is available.\n\n%1  →  %2\n\n%3")
+                    .arg(from).arg(to).arg(AppUpdate.cannotInstallReason),
                 qsTr("Open download page"),
                 function() { Qt.openUrlExternally(AppUpdate.downloadPageUrl) })
         } else if (AppUpdate.localSourceEnabled) {

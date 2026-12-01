@@ -16,6 +16,8 @@ namespace {
 constexpr auto kStampFile = "spantui-build.json";
 constexpr auto kManifestFile = "release-manifest.json";
 constexpr auto kPlatformSlot = "windows-x64";
+constexpr auto kReleaseBundle = "SpanTui.app";
+constexpr auto kReleaseExecutable = "SpanTui";
 
 struct Package {
     QString directory;
@@ -62,6 +64,14 @@ InstallerSource::ImageKind InstallerSource::imageKind(const QString &imageDirect
     }
     if (!directory.entryList({QStringLiteral("unins*.exe")}, QDir::Files).isEmpty()) {
         return ImageKind::Installed;
+    }
+    // Release macOS bundle: SpanTui.app/Contents/MacOS/SpanTui; the dev bundle is SpanTui-test.app.
+    QDir contents(directory);
+    if (directory.dirName() == QStringLiteral("MacOS") && contents.cdUp()
+        && contents.dirName() == QStringLiteral("Contents") && contents.cdUp()
+        && contents.dirName() == QString::fromLatin1(kReleaseBundle)
+        && QFileInfo(directory.filePath(QString::fromLatin1(kReleaseExecutable))).isFile()) {
+        return ImageKind::ReleaseBundle;
     }
     return ImageKind::Development;
 }

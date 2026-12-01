@@ -29,7 +29,7 @@ class UpdateService final : public QObject {
     Q_PROPERTY(QString releaseRepository READ releaseRepository CONSTANT FINAL)
     Q_PROPERTY(bool canCheck READ canCheck NOTIFY statusChanged FINAL)
     Q_PROPERTY(bool canInstall READ canInstall NOTIFY statusChanged FINAL)
-    Q_PROPERTY(bool portable READ portable NOTIFY statusChanged FINAL)
+    Q_PROPERTY(QString cannotInstallReason READ cannotInstallReason NOTIFY statusChanged FINAL)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY statusChanged FINAL)
     Q_PROPERTY(bool busy READ busy NOTIFY statusChanged FINAL)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged FINAL)
@@ -64,7 +64,7 @@ public:
 
     bool canCheck() const;
     bool canInstall() const;
-    bool portable() const;
+    QString cannotInstallReason() const;
     bool updateAvailable() const;
     bool busy() const;
     QString statusMessage() const;
@@ -128,7 +128,6 @@ private:
     void failApply(const QString &message);
     void resetSource(const QString &cancelReason);
     QString idleStatus() const;
-    QString cannotInstallReason() const;
     QNetworkAccessManager *network();
     void setStatus(const QString &message, bool available);
 
