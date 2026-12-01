@@ -39,6 +39,45 @@
         <source>Empty file</source>
         <translation>空文件</translation>
     </message>
+    <message>
+        <source>Undo</source>
+        <translation>撤销</translation>
+    </message>
+    <message>
+        <source>Redo</source>
+        <translation>重做</translation>
+    </message>
+    <message>
+        <source>Cut</source>
+        <translation>剪切</translation>
+    </message>
+    <message>
+        <source>Copy</source>
+        <translation>复制</translation>
+    </message>
+    <message>
+        <source>Paste</source>
+        <translation>粘贴</translation>
+    </message>
+    <message>
+        <source>Select All</source>
+        <translation>全选</translation>
+    </message>
+    <message>
+        <source>Find…</source>
+        <translation>查找…</translation>
+    </message>
+    <message>
+        <source>Go to Line…</source>
+        <translation>跳转到行…</translation>
+    </message>
+</context>
+<context>
+    <name>CodeViewport</name>
+    <message>
+        <source>No textual changes</source>
+        <translation>没有文本更改</translation>
+    </message>
 </context>
 <context>
     <name>ColorSchemeEditor</name>
@@ -188,10 +227,48 @@
         <source>Terminal</source>
         <translation>终端</translation>
     </message>
+</context>
+<context>
+    <name>EditorHeaderRow</name>
     <message>
         <source>Editor</source>
         <translation>编辑器</translation>
     </message>
+    <message>
+        <source>Close</source>
+        <translation>关闭</translation>
+    </message>
+    <message>
+        <source>Close Others</source>
+        <translation>关闭其他</translation>
+    </message>
+    <message>
+        <source>Close All</source>
+        <translation>全部关闭</translation>
+    </message>
+    <message>
+        <source>Preview Markdown</source>
+        <translation>预览 Markdown</translation>
+    </message>
+    <message>
+        <source>Edit Markdown source</source>
+        <translation>编辑 Markdown 源码</translation>
+    </message>
+    <message>
+        <source>Find (%1)</source>
+        <translation>查找（%1）</translation>
+    </message>
+    <message>
+        <source>Save</source>
+        <translation>保存</translation>
+    </message>
+    <message>
+        <source>Save (%1)</source>
+        <translation>保存（%1）</translation>
+    </message>
+</context>
+<context>
+    <name>TerminalHeaderRow</name>
     <message>
         <source>HEAD</source>
         <translation>HEAD</translation>
@@ -284,12 +361,16 @@
         <source>Opening %1</source>
         <translation>正在打开 %1</translation>
     </message>
+    <message>
+        <source>Could not save %1: %2</source>
+        <translation>无法保存 %1：%2</translation>
+    </message>
 </context>
 <context>
     <name>EditorSearchBar</name>
     <message>
-        <source>Go to line</source>
-        <translation>跳转到行</translation>
+        <source>Line (1–%1)</source>
+        <translation>行号（1–%1）</translation>
     </message>
     <message>
         <source>Close</source>
@@ -299,8 +380,20 @@
 <context>
     <name>EditorStatusBar</name>
     <message>
+        <source>Go to line</source>
+        <translation>跳转到行</translation>
+    </message>
+    <message>
         <source>Ln %1, Col %2</source>
         <translation>第 %1 行，第 %2 列</translation>
+    </message>
+    <message>
+        <source>Toggle tab width</source>
+        <translation>切换缩进宽度</translation>
+    </message>
+    <message>
+        <source>Spaces: %1</source>
+        <translation>空格：%1</translation>
     </message>
     <message>
         <source>%1 selected</source>
@@ -904,6 +997,14 @@
     <message>
         <source>Loading diff…</source>
         <translation>正在加载差异…</translation>
+    </message>
+    <message>
+        <source>Copy</source>
+        <translation>复制</translation>
+    </message>
+    <message>
+        <source>Select All</source>
+        <translation>全选</translation>
     </message>
     <message>
         <source>Show as list</source>
@@ -1604,6 +1705,10 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
         <translation>打开文件夹…</translation>
     </message>
     <message>
+        <source>Save</source>
+        <translation>保存</translation>
+    </message>
+    <message>
         <source>Close Tile</source>
         <translation>关闭 Tile</translation>
     </message>
@@ -1784,6 +1889,18 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
     <message>
         <source>The file is missing on disk.</source>
         <translation>磁盘上的文件已丢失。</translation>
+    </message>
+    <message>
+        <source>This file changed on disk while you have unsaved edits.</source>
+        <translation>磁盘上的文件已更新，当前存在未保存的编辑。</translation>
+    </message>
+    <message>
+        <source>Keep edits</source>
+        <translation>保留当前编辑</translation>
+    </message>
+    <message>
+        <source>Reload from disk</source>
+        <translation>重载磁盘版本</translation>
     </message>
     <message numerus="yes">
         <source>This document has %n remote image(s). Loading them reveals your IP address to external servers.</source>
@@ -2393,6 +2510,10 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
         <translation>下一个提示符</translation>
     </message>
     <message>
+        <source>Save file</source>
+        <translation>保存文件</translation>
+    </message>
+    <message>
         <source>Find in file</source>
         <translation>在文件中查找</translation>
     </message>
@@ -2401,8 +2522,8 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
         <translation>跳转到行</translation>
     </message>
     <message>
-        <source>Copy current line</source>
-        <translation>复制当前行</translation>
+        <source>Copy selection or line</source>
+        <translation>复制选区或当前行</translation>
     </message>
     <message>
         <source>Copy commit hash</source>
@@ -2429,16 +2550,20 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
         <translation>滚动到下一个 Shell 提示符。需要 Shell 集成（OSC 133）；否则按键照常发送给终端。</translation>
     </message>
     <message>
-        <source>Open the find bar in the file viewer.</source>
-        <translation>在文件查看器中打开查找栏。</translation>
+        <source>Write the active document&apos;s changes to disk.</source>
+        <translation>将当前文档的更改写入磁盘。</translation>
     </message>
     <message>
-        <source>Jump to a line number in the file viewer.</source>
-        <translation>在文件查看器中跳转到指定行号。</translation>
+        <source>Open the find bar in the editor.</source>
+        <translation>在编辑器中打开查找栏。</translation>
     </message>
     <message>
-        <source>Copy the line under the cursor in the file viewer.</source>
-        <translation>复制文件查看器中光标所在行。</translation>
+        <source>Jump to a line number in the editor.</source>
+        <translation>在编辑器中跳转到指定行号。</translation>
+    </message>
+    <message>
+        <source>Copy the selection, or the current line when nothing is selected.</source>
+        <translation>复制选区；没有选区时复制光标所在行。</translation>
     </message>
     <message>
         <source>Copy the hash of the selected commit in the history list.</source>
@@ -2449,8 +2574,8 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
         <translation>终端</translation>
     </message>
     <message>
-        <source>File viewer</source>
-        <translation>文件查看器</translation>
+        <source>Editor</source>
+        <translation>编辑器</translation>
     </message>
     <message>
         <source>Git history</source>
@@ -3107,13 +3232,6 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
     <message>
         <source>Find…</source>
         <translation>查找…</translation>
-    </message>
-</context>
-<context>
-    <name>TextLinesView</name>
-    <message>
-        <source>No textual changes</source>
-        <translation>没有文本更改</translation>
     </message>
 </context>
 <context>

@@ -31,8 +31,7 @@ constexpr DWORD kPipeDefaultTimeoutMs = 30000;
 
 std::atomic_uint32_t g_pipeCounter = 0;
 
-// Restrict named-pipe DACL to the current process user so other same-session
-// processes cannot open \\.\pipe\SpanTui-* during the connect window.
+// Owner-only pipe DACL blocks other same-session processes during the connect window.
 class OwnerOnlyPipeSecurity final {
 public:
     OwnerOnlyPipeSecurity() {
@@ -149,8 +148,7 @@ private:
     HANDLE m_handle = nullptr;
 };
 
-// MinGW / older SDKs may lack this ConPTY-adjacent attribute. Process is still
-// assigned via AssignProcessToJobObject after CreateProcess when missing.
+// Fallback for older MinGW/SDKs; process is assigned after CreateProcess if absent.
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
 #  define PROC_THREAD_ATTRIBUTE_JOB_LIST \
       ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
@@ -180,9 +178,7 @@ std::vector<DWORD> childProcessIds(DWORD parentProcessId)
     return ids;
 }
 
-// Creating a pseudo console starts its console host (conhost.exe, or the
-// bundled OpenConsole.exe) as our child but does not put it in the session
-// job. Capture the new children and assign them before the shell runs.
+// CreatePseudoConsole spawns conhost/OpenConsole outside our job; capture and assign them before shell runs.
 void assignNewChildrenToJob(HANDLE job, const std::vector<DWORD> &before)
 {
     if (!job) {
@@ -205,8 +201,6 @@ void assignNewChildrenToJob(HANDLE job, const std::vector<DWORD> &before)
     }
 }
 
-// One job per session owns the whole shell tree: closing a terminal kills its
-// foreground child too, which would otherwise hold the pseudo console open.
 class ConPtyChildJob final {
 public:
     ConPtyChildJob() { initialize(); }
@@ -219,7 +213,6 @@ public:
             return false;
         if (AssignProcessToJobObject(m_job, process))
             return true;
-        // Already in a nested/compatible job, or OS rejected a second job.
         return false;
     }
 
@@ -272,8 +265,7 @@ private:
         if (!m_job)
             return;
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        // Do not set BREAKAWAY_OK: foreground grandchildren stay in this
-        // session's ownership domain.
+        // No BREAKAWAY_OK: foreground grandchildren must stay in this session's job.
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (!SetInformationJobObject(m_job, JobObjectExtendedLimitInformation,
                                      &limits, sizeof(limits))) {
@@ -302,17 +294,15 @@ public:
         }
     }
 
-    // `job` may be null.
     bool attachPseudoConsole(HPCON pseudoConsole, HANDLE job, QString *errorMessage);
     STARTUPINFOEXW *get() { return &m_info; }
 
 private:
     STARTUPINFOEXW m_info{};
-    // Storage must outlive CreateProcess when JOB_LIST is used.
+    // Must outlive CreateProcess when PROC_THREAD_ATTRIBUTE_JOB_LIST is used.
     HANDLE m_jobList[1] = {};
 };
 
-// Only when no command line was given.
 QString findShell() {
     const auto shells = span::terminal::detectShells();
     return shells.isEmpty() ? QStringLiteral("cmd.exe")
@@ -341,15 +331,11 @@ QString windowsErrorMessage(const QString &prefix, DWORD error = GetLastError())
     return message;
 }
 
-// Chosen once per process. The bundled conpty.dll + OpenConsole.exe gives
-// every Windows build the same console host; the system ConPTY varies with
-// the build and is the fallback (bundle missing or damaged, --conpty=system).
 struct ConPtyApi {
     using CreateFn = HRESULT(WINAPI *)(COORD, HANDLE, HANDLE, DWORD, HPCON *);
     using ResizeFn = HRESULT(WINAPI *)(HPCON, COORD);
     using CloseFn = void(WINAPI *)(HPCON);
-    // ConptyClearPseudoConsole(hPC, keepCursorRow): conhost drops every row
-    // but the cursor's, which becomes the top row; it repaints nothing.
+    // ConptyClearPseudoConsole(hPC, keepCursorRow): drops every row except cursor's.
     using ClearFn = HRESULT(WINAPI *)(HPCON, BOOL);
     CreateFn create = CreatePseudoConsole;
     ResizeFn resize = ResizePseudoConsole;
@@ -396,15 +382,13 @@ ConPtyApi loadConPtyApi()
         qInfo("ConPTY: system (no bundled conpty.dll).");
         return api;
     }
-    // conpty.dll silently starts the system conhost.exe when OpenConsole.exe
-    // is missing: report the broken bundle instead of running half of it.
+    // conpty.dll silently falls back to system conhost if OpenConsole.exe is missing.
     if (!QFileInfo(directory.filePath(QStringLiteral("OpenConsole.exe"))).isFile()) {
         qWarning().noquote() << "Bundled ConPTY is incomplete: OpenConsole.exe is missing next to"
                              << library << "- using the system ConPTY.";
         return api;
     }
-    // Absolute path and restricted search: neither the DLL nor its imports
-    // resolve through the current directory, which is the opened folder.
+    // Restricted LoadLibraryExW flags prevent CWD DLL hijack from the opened workspace folder.
     const HMODULE module = LoadLibraryExW(reinterpret_cast<LPCWSTR>(library.utf16()), nullptr,
                                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
                                               | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -422,7 +406,7 @@ ConPtyApi loadConPtyApi()
         FreeLibrary(module);
         return api;
     }
-    // Never unloaded: its pseudo consoles may live until the process exits.
+    // Never unloaded: pseudo consoles may outlive callers until process exit.
     api.create = create;
     api.resize = resize;
     api.close = close;
@@ -469,8 +453,7 @@ std::vector<wchar_t> terminalEnvironment(const QString &colorFgBg,
         entries.emplace_back(std::wstring(name) + L"=" + value);
     };
 
-    // Allow-list TUIs negotiate the Kitty keyboard protocol only for
-    // xterm-kitty; TERM_PROGRAM carries the real identity.
+    // TUIs negotiate Kitty keyboard protocol on TERM=xterm-kitty; TERM_PROGRAM holds real identity.
     replace(L"TERM", L"xterm-kitty");
     replace(L"COLORTERM", L"truecolor");
     {
@@ -484,8 +467,7 @@ std::vector<wchar_t> terminalEnvironment(const QString &colorFgBg,
         (colorFgBg.isEmpty() ? QStringLiteral("15;0") : colorFgBg).toStdWString();
     replace(L"COLORFGBG", colorFgBgValue.c_str());
 
-    // An inherited WT_SESSION makes TUIs apply Windows Terminal deny-lists and
-    // skip probing the Kitty/CSI-u keyboard support.
+    // Strip inherited WT_SESSION so TUIs don't hit Windows Terminal deny-lists and skip Kitty/CSI-u probes.
     entries.erase(std::remove_if(entries.begin(), entries.end(), [](const std::wstring &entry) {
                       return environmentEntryMatches(entry, L"WT_SESSION");
                   }),
@@ -526,7 +508,6 @@ UniqueHandle createPipeServer(const QString &name,
     return UniqueHandle(handle);
 }
 
-// Overlapped: its reads and writes complete on the thread pool.
 UniqueHandle openPipeClient(const QString &name, DWORD access, QString *errorMessage) {
     const std::wstring nativeName = name.toStdWString();
     HANDLE handle = CreateFileW(nativeName.c_str(), access, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
@@ -594,7 +575,6 @@ bool StartupInfo::attachPseudoConsole(HPCON pseudoConsole, HANDLE job, QString *
                                        sizeof(m_jobList),
                                        nullptr,
                                        nullptr)) {
-            // Non-fatal: the job is assigned after CreateProcess instead.
             DeleteProcThreadAttributeList(m_info.lpAttributeList);
             HeapFree(GetProcessHeap(), 0, m_info.lpAttributeList);
             m_info.lpAttributeList = nullptr;
@@ -612,10 +592,7 @@ constexpr qsizetype kMaximumPendingWriteBytes = 1024 * 1024;
 constexpr DWORD kReadChunkBytes = 64 * 1024;
 }
 
-// A session owns no thread: pipe reads and writes, the exit wait and resizes
-// run as thread-pool callbacks. Each has at most one callback in flight, so
-// output stays ordered and writes stay FIFO. shutdown() returns only after the
-// last callback, so none outlives the handles it uses.
+// Thread-pool I/O (max 1 callback in flight per op); shutdown() drains all callbacks before freeing handles.
 struct WinConPtyProcess::Impl final {
     HPCON pseudoConsole = nullptr;
     UniqueHandle process;
@@ -635,15 +612,11 @@ struct WinConPtyProcess::Impl final {
     OVERLAPPED readOverlapped{};
     OVERLAPPED writeOverlapped{};
     std::vector<char> readBuffer = std::vector<char>(kReadChunkBytes);
-    // Waited on by the inline reads that drain what one producer write left.
     UniqueHandle drainEvent;
-    // Set once the reader has delivered its last chunk.
     UniqueHandle readerDone;
 
-    // Orders issuing reads and writes against shutdown's cancel.
     std::mutex ioMutex;
     bool stopping = false;
-    // The child exited or the input pipe broke: output still drains.
     bool writesClosed = false;
     struct PendingWrite {
         QByteArray bytes;
@@ -678,7 +651,6 @@ struct WinConPtyProcess::Impl final {
         }
     }
 
-    // ioMutex held.
     void issueRead()
     {
         if (stopping) {
@@ -694,8 +666,7 @@ struct WinConPtyProcess::Impl final {
         }
     }
 
-    // Reads bytes PeekNamedPipe reported, so it completes at once. The low
-    // bit of the event keeps this completion off the thread pool.
+    // Low bit on overlapped event keeps synchronous PeekNamedPipe drain off the thread pool.
     bool readAvailable(char *data, DWORD size, DWORD *count)
     {
         OVERLAPPED overlapped{};
@@ -717,9 +688,7 @@ struct WinConPtyProcess::Impl final {
         char *buffer = self->readBuffer.data();
         DWORD filled = DWORD(bytes);
         bool open = true;
-        // conhost flushes each painted frame with one write. Collect what
-        // that write already put in the pipe, so the chunk ends where the
-        // pipe ran dry: the only place the Core may present the screen.
+        // Drain all bytes currently buffered in pipe so chunk ends at producer write boundary.
         DWORD available = 0;
         while (filled < kReadChunkBytes && PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr)
                && available > 0) {
@@ -745,7 +714,6 @@ struct WinConPtyProcess::Impl final {
         self->issueRead();
     }
 
-    // ioMutex held.
     void pumpWrites()
     {
         if (writing || stopping || writesClosed || pendingWrites.empty()) return;
@@ -760,7 +728,6 @@ struct WinConPtyProcess::Impl final {
         issueWrite();
     }
 
-    // ioMutex held.
     void issueWrite()
     {
         StartThreadpoolIo(writeIo);
@@ -773,7 +740,6 @@ struct WinConPtyProcess::Impl final {
         }
     }
 
-    // ioMutex held.
     void closeWrites()
     {
         writing = false;
@@ -800,8 +766,7 @@ struct WinConPtyProcess::Impl final {
         self->pumpWrites();
     }
 
-    // Exit is reported after the last output, which conhost flushes when its
-    // pseudo console closes.
+    // Report exit only after final output flushes on ClosePseudoConsole.
     static void CALLBACK processExited(PVOID context, BOOLEAN)
     {
         auto *self = static_cast<Impl *>(context);
@@ -817,8 +782,7 @@ struct WinConPtyProcess::Impl final {
         self->notifyExit(exitCode);
     }
 
-    // Only the newest request waits; one runs at a time. The context owns a
-    // reference: shutdown() does not wait for this callback.
+    // Context holds shared_ptr; shutdown() intentionally does not wait for resizeWork.
     static void CALLBACK resizeWork(PTP_CALLBACK_INSTANCE, PVOID context)
     {
         const std::unique_ptr<std::shared_ptr<Impl>> owner(static_cast<std::shared_ptr<Impl> *>(context));
@@ -834,7 +798,7 @@ struct WinConPtyProcess::Impl final {
                 size = *self->pendingResize;
                 self->pendingResize.reset();
             }
-            // Under the lock: closing the console waits for the call.
+            // Lock orders ResizePseudoConsole against ClosePseudoConsole.
             HRESULT result = S_OK;
             {
                 const std::lock_guard<std::mutex> lock(self->pseudoConsoleMutex);
@@ -860,7 +824,7 @@ struct WinConPtyProcess::Impl final {
             pendingResize.reset();
         }
 
-        // Before draining I/O, so no descendant keeps ConPTY alive.
+        // 1. Kill session job first so no descendant keeps ConPTY alive.
         childJob.reset();
         if (process) {
             DWORD exitCode = 0;
@@ -869,8 +833,7 @@ struct WinConPtyProcess::Impl final {
             }
         }
 
-        // No read or write is issued after `stopping`; cancel the ones in
-        // flight and wait for their callbacks.
+        // 2. Cancel in-flight pipe I/O and drain callbacks before closing handles.
         if (outputRead) CancelIoEx(outputRead.get(), nullptr);
         if (inputWrite) CancelIoEx(inputWrite.get(), nullptr);
         for (PTP_IO *io : {&readIo, &writeIo}) {
@@ -882,13 +845,11 @@ struct WinConPtyProcess::Impl final {
         }
         if (readerDone) SetEvent(readerDone.get());
 
-        // Nothing drains the output pipe any more: close it before
-        // ClosePseudoConsole, or conhost can block on a full pipe.
+        // 3. Close pipes before ClosePseudoConsole or conhost can deadlock on a full output pipe.
         inputWrite.reset();
         outputRead.reset();
 
-        // Releases conhost even when a descendant ignored termination or
-        // escaped the job.
+        // 4. ClosePseudoConsole releases conhost even if a child escaped the job.
         closePseudoConsole();
 
         if (exitWait) {
@@ -1016,7 +977,7 @@ bool WinConPtyProcess::start(const StartOptions &options,
     std::vector<wchar_t> environment = terminalEnvironment(options.colorFgBg, options.environment);
 
     PROCESS_INFORMATION processInfo{};
-    // Suspended until it is in the job, so no grandchild races out of it.
+    // Create suspended until assigned to session job so no grandchild escapes.
     const DWORD creationFlags = EXTENDED_STARTUPINFO_PRESENT
                                 | CREATE_UNICODE_ENVIRONMENT
                                 | CREATE_SUSPENDED;
@@ -1041,7 +1002,7 @@ bool WinConPtyProcess::start(const StartOptions &options,
     UniqueHandle process(processInfo.hProcess);
     UniqueHandle processThread(processInfo.hThread);
 
-    // JOB_LIST may already own it. Never resume a shell outside the job.
+    // Never resume a shell outside the session job.
     BOOL alreadyInJob = FALSE;
     if (!IsProcessInJob(process.get(), childJobHandle, &alreadyInJob)) {
         alreadyInJob = FALSE;
@@ -1080,7 +1041,7 @@ bool WinConPtyProcess::start(const StartOptions &options,
     impl->readerDone = UniqueHandle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     impl->readIo = CreateThreadpoolIo(impl->outputRead.get(), &Impl::readCompleted, impl.get(), nullptr);
     impl->writeIo = CreateThreadpoolIo(impl->inputWrite.get(), &Impl::writeCompleted, impl.get(), nullptr);
-    // Before the wait: an instant exit must not be overwritten.
+    // Set running before RegisterWaitForSingleObject so instant exit isn't overwritten.
     impl->running = true;
     if (!impl->drainEvent || !impl->readerDone || !impl->readIo || !impl->writeIo
         || !RegisterWaitForSingleObject(&impl->exitWait, impl->process.get(), &Impl::processExited, impl.get(),
@@ -1144,7 +1105,6 @@ void WinConPtyProcess::clearScreen()
 {
     const auto impl = std::atomic_load(&m_impl);
     if (!impl || !impl->running || !conPtyApi().clear) return;
-    // A signal-pipe write: it does not wait for conhost.
     std::lock_guard<std::mutex> lock(impl->pseudoConsoleMutex);
     if (impl->pseudoConsole) conPtyApi().clear(impl->pseudoConsole, TRUE);
 }

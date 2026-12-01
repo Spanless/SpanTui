@@ -11,10 +11,6 @@
 namespace span::core {
 namespace {
 
-// The baseline creates every table the workspace owns in its current shape.
-// Existing v5/v6 databases already hold some of these tables in an older
-// shape; dropRetiredSchema() brings them to the same result. v7 databases
-// only gain remote_hosts; v8 databases gain sessions.shell_profile.
 const QStringList &baselineSchema()
 {
     static const QStringList statements{
@@ -38,8 +34,7 @@ const QStringList &baselineSchema()
                        "primary key(owner_project, owner_tile, path))"),
         QStringLiteral("create index if not exists document_tabs_owner "
                        "on document_tabs(owner_project, owner_tile, sort_order)"),
-        // Saved SSH hosts (v8). password/key_passphrase hold Windows DPAPI
-        // blobs for the current user, never plain text.
+        // password/key_passphrase store encrypted blobs, never plaintext.
         QStringLiteral("create table if not exists remote_hosts ("
                        "id text primary key, name text not null, host text not null, "
                        "port integer not null default 22, user text not null default '', "
@@ -67,7 +62,6 @@ bool hasColumn(QSqlQuery &query, const QString &table, const QString &column)
     return false;
 }
 
-// v7: columns, tables and settings that were written but never read.
 bool dropRetiredSchema(QSqlQuery &query)
 {
     static const QList<QPair<QString, QString>> columns{
@@ -88,21 +82,18 @@ bool dropRetiredSchema(QSqlQuery &query)
         && query.exec(QStringLiteral("delete from settings where key='git.favorites'"));
 }
 
-// v9: the shell profile each terminal session starts ('' = the default).
 bool addSessionShellProfile(QSqlQuery &query)
 {
     return hasColumn(query, QStringLiteral("sessions"), QStringLiteral("shell_profile"))
         || query.exec(QStringLiteral("alter table sessions add column shell_profile text not null default ''"));
 }
 
-// v11: a linked Git worktree listed under its main project ('' = top level).
 bool addProjectParentPath(QSqlQuery &query)
 {
     return hasColumn(query, QStringLiteral("projects"), QStringLiteral("parent_path"))
         || query.exec(QStringLiteral("alter table projects add column parent_path text not null default ''"));
 }
 
-// v10: settings keys take a `domain.` prefix. A new key already present wins.
 bool renameSettingKeys(QSqlQuery &query)
 {
     static const QList<QPair<QString, QString>> keys{
@@ -148,7 +139,7 @@ bool fail(QSqlDatabase &database, QString *errorMessage, const QString &message)
     return false;
 }
 
-} // namespace
+}
 
 bool migrateWorkspaceDatabase(QSqlDatabase &database, QString *errorMessage)
 {
@@ -192,4 +183,4 @@ bool migrateWorkspaceDatabase(QSqlDatabase &database, QString *errorMessage)
     return true;
 }
 
-} // namespace span::core
+}

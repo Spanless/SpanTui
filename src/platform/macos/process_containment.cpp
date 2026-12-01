@@ -7,8 +7,7 @@ namespace span::platform::process {
 
 namespace {
 
-// macOS has no job object, so owned and unaffiliated processes start alike:
-// detached, reparented to launchd, never left as a zombie of this process.
+// macOS has no job object; all starts detach cleanly.
 quint32 startDetached(const QString &executable, const QStringList &arguments, const QString &workingDirectory,
                       QString *errorMessage)
 {

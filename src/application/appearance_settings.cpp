@@ -22,8 +22,6 @@ QString matchAvailableFamily(const QStringList &families, const QString &request
     return match == families.cend() ? QString() : *match;
 }
 
-// Exact match first; then prefix match so "JetBrains Mono" can resolve
-// "JetBrains Mono NL" / Nerd Font variants when the plain name is missing.
 QString matchInstalledFamily(const QStringList &installed, const QString &requested)
 {
     if (requested.trimmed().isEmpty()) {
@@ -47,7 +45,6 @@ QString usableFamily(const QString &requested, const QStringList &families, cons
     return families.isEmpty() ? preferred : families.first();
 }
 
-// Keep installed faces only; append platform fallbacks for missing CJK etc.
 QStringList resolveInstalledFamilies(const QStringList &requested, const QStringList &platformFallbacks)
 {
     const QStringList installed = QFontDatabase::families();
@@ -130,7 +127,7 @@ QFont resolvedTerminalFont(const QString &primary, const QString &fallback, int 
     return fonts.baseFont();
 }
 
-} // namespace
+}
 
 AppearanceSettings::AppearanceSettings(SettingsStore *store, QObject *parent) : QObject(parent), m_store(store)
 {
@@ -159,10 +156,7 @@ void AppearanceSettings::load()
     const QString storedThemeMode = m_store->value(kSettingThemeMode);
     m_themeMode =
         storedThemeMode == kThemeLight || storedThemeMode == kThemeDark ? storedThemeMode : QString(kThemeSystem);
-    // An unset terminal family follows the bundled safe fixed-pitch face.
     const QString safeTerminalFamily = span::terminal::TerminalFontSet::safeFixedFont().family();
-    // A lane family or weight changed from its default predates font sets:
-    // keep that choice by starting in the custom set.
     bool lanesCustomized = false;
     for (int id = 0; id < FontLaneCount; ++id) {
         const FontLaneSpec &spec = laneSpec(FontLaneId(id));
@@ -283,7 +277,6 @@ QStringList AppearanceSettings::availableFixedPitchFonts() const
     return m_fixedPitchFonts;
 }
 
-// Editor primaries are fixed-pitch only; every other pick is any face.
 QStringList AppearanceSettings::laneFamilyChoices(FontLaneId lane, bool primary) const
 {
     return primary && lane == EditorLane ? availableFixedPitchFonts() : availableFonts();
@@ -297,7 +290,6 @@ AppearanceSettings::FontLane AppearanceSettings::effectiveLane(FontLaneId lane) 
     }
     result.weight = QFont::Normal;
     if (lane == TerminalLane) {
-        // The face an unset terminal lane loads with (see load()).
         result.primary = span::terminal::TerminalFontSet::safeFixedFont().family();
         result.fallback = result.primary;
     } else {
@@ -305,9 +297,7 @@ AppearanceSettings::FontLane AppearanceSettings::effectiveLane(FontLaneId lane) 
         result.fallback = QString::fromLatin1(laneSpec(lane).fallback);
     }
     if (m_fontPreset == kFontPresetSystem) {
-        // A family the platform lacks keeps the Span one. The terminal keeps
-        // Span Mono as its fallback: the CJK face is not fixed-pitch, and
-        // the terminal's own fallback chain reaches it anyway.
+        // Keep Span Mono as terminal fallback; system CJK face is not fixed-pitch.
         const span::platform::SystemFontFamilies system = span::platform::systemFontFamilies();
         const QString &primary = lane == EditorLane || lane == TerminalLane ? system.mono : system.ui;
         if (!primary.isEmpty()) {
@@ -341,7 +331,7 @@ QFont AppearanceSettings::laneFont(FontLaneId lane, int pixelSize) const
         font.setFixedPitch(true);
         font.setKerning(false);
     } else {
-        // Do not force SansSerif: the user may set a mono face as the UI font.
+        // Do not force SansSerif; user may choose a monospace UI font.
         font.setKerning(true);
     }
     return font;
@@ -486,7 +476,6 @@ void AppearanceSettings::setFontPreset(const QString &value)
         return;
     }
     if (normalized == kFontPresetCustom) {
-        // Customizing starts from the fonts on screen.
         for (int id = 0; id < FontLaneCount; ++id) {
             const FontLane seed = effectiveLane(FontLaneId(id));
             FontLane &lane = m_fontLanes[id];
@@ -543,4 +532,4 @@ void AppearanceSettings::setEditorLineHeight(double value)
     emit appearanceChanged();
 }
 
-} // namespace span::application
+}

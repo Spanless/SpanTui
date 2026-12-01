@@ -17,11 +17,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Saved secrets are AES-256-CBC encrypted and HMAC-SHA256 authenticated
-// (encrypt-then-MAC) under a random key kept in an owner-only file of the data
-// root. The login Keychain would bind the key to the account more tightly, but
-// without a signing identity every rebuilt binary has a new code signature and
-// the Keychain asks the user again, which a headless test cannot answer.
+// AES-256-CBC + HMAC-SHA256 under an owner-only keyfile; login Keychain
+// prompts on every unsigned rebuild and breaks headless tests.
 namespace span::platform::credentials {
 namespace {
 
@@ -62,8 +59,7 @@ bool writeAll(int fd, const QByteArray &data)
     return true;
 }
 
-// The key of the current data root, created on first use. Cached per root:
-// --data-dir and tests switch roots within one process.
+// Cached per data root (--data-dir / tests switch roots in-process).
 QByteArray masterKey()
 {
     static std::mutex mutex;
@@ -73,9 +69,7 @@ QByteArray masterKey()
     const QString path = span::core::ProductPaths::credentialKeyPath();
     if (path == cachedPath && cachedKey.size() == kKeyFileBytes) return cachedKey;
 
-    // Only a missing key is created. One that exists but cannot be read
-    // (permissions) or is damaged still encrypts what is saved; replacing it
-    // would lose every saved secret, so it stays for inspection.
+    // Never overwrite an unreadable/damaged keyfile or all saved secrets are lost.
     if (QFileInfo::exists(path)) {
         QFile existing(path);
         const QByteArray key = existing.open(QIODevice::ReadOnly) ? existing.readAll() : QByteArray();
@@ -159,7 +153,6 @@ bool writeOwnerOnlyFile(const QString &path, const QByteArray &data, QString *er
     const QString staging =
         path + QStringLiteral(".") + QUuid::createUuid().toString(QUuid::Id128) + QStringLiteral(".tmp");
     const QByteArray stagingName = QFile::encodeName(staging);
-    // Created 0600 regardless of the umask's group/other bits.
     const int fd = ::open(stagingName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         setError(error, errnoMessage(errno));

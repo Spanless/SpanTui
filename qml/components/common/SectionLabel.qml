@@ -3,8 +3,6 @@ import QtQuick.Layouts
 import SpanTui
 
 RenderText {
-    // Group headers carry their own gap: SettingsSection owns no spacing, and the
-    // preceding item's bottom pad already gives the group its break.
     Layout.bottomMargin: Theme.spaceMd
 
     color: Theme.muted

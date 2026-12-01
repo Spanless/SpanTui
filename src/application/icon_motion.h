@@ -19,9 +19,6 @@ class QJsonObject;
 class QTimer;
 class UiIconCatalog;
 
-// Motion of one animated icon: its parts and three keyframe layers, loaded
-// from <name>.motion.json next to the SVG. Format and design rules:
-// docs/ui/icons.md.
 struct IconMotionSpec {
     enum class Property { Rotate, TranslateX, TranslateY, Scale, ScaleX, ScaleY, Opacity, Draw, Morph, Tint, Fill };
     enum class Easing { Linear, In, Out, InOut, Back };
@@ -42,15 +39,15 @@ struct IconMotionSpec {
     };
     struct Part {
         QString id;
-        QString path;          // SVG path data; empty for a pure transform group
-        int parent = -1;       // always an earlier part
+        QString path;
+        int parent = -1;
         QPointF origin;
-        bool solid = false;    // filled instead of stroked
-        QString tint;          // Theme role the part leans towards; empty = none
+        bool solid = false;
+        QString tint;
         double restOpacity = 1;
         double restFill = 1;
-        double wrap = 0;       // rotation period at which the part looks unchanged
-        double length = 0;     // stroke length for Draw (dash trim)
+        double wrap = 0;
+        double length = 0;
         QStringList morphSeparators;
         QList<double> morphFrom;
         QList<double> morphTo;
@@ -62,43 +59,31 @@ struct IconMotionSpec {
     QList<Part> parts;
     std::array<QList<Track>, LayerCount> layers;
 
-    // `paths` maps the SVG's path ids to their data. Fails closed with a
-    // reason in `error`.
     static bool parse(const QJsonObject &json, const QHash<QString, QString> &paths,
                       IconMotionSpec *out, QString *error);
-    // Longest delay + duration in a layer.
     double layerLength(Layer layer) const;
 };
 
-// Resolved per-part values for one instant.
 struct IconMotionFrame {
-    QMatrix4x4 matrix;     // design-grid (24x24) transform, parents applied
-    double opacity = 1;    // parents applied
-    double draw = 1;       // visible fraction of the stroke, from its start
+    QMatrix4x4 matrix;
+    double opacity = 1;
+    double draw = 1;
     double tint = 0;
     double fill = 1;
     double morph = 0;
 };
 
-// Deterministic evaluator; callers pass time in milliseconds. Layers add up:
-// hover is held while hovered, press is a one-shot, active is a static pose
-// reached by its tracks. Properties the active layer animates silence hover
-// while active. Leaving a held layer settles its values back to rest.
 class IconMotionPlayer {
 public:
     explicit IconMotionPlayer(const IconMotionSpec *spec = nullptr);
 
-    // Reduced motion drops hover and press and makes active switch instantly.
     void setReducedMotion(bool reduced);
     void setHovered(bool hovered, double now);
-    // `instant` lands on the final pose (initial state, reduced motion).
     void setActive(bool active, double now, bool instant = false);
     void press(double now);
 
     QList<IconMotionFrame> evaluate(double now);
-    // Nothing changes after `now` until the next input.
     bool settled(double now) const;
-    // Every value is at rest: the plain static glyph is equivalent.
     bool atRest(double now) const;
 
 private:
@@ -126,21 +111,13 @@ private:
     bool m_reduced = false;
 };
 
-// QML face of IconMotionPlayer, ticked by the animation timer and timed by
-// the wall clock, so motion speed does not depend on the frame rate. Idle
-// icons do not tick: the clock runs only while some layer still moves. The
-// state an instance is created with applies without animation. With
-// hoverIntent, hover starts only after the pointer dwells
-// kIconHoverIntentMs; leaving cancels it or settles at once.
 class IconMotion : public QObject, public QQmlParserStatus {
     Q_OBJECT
     Q_INTERFACES(QQmlParserStatus)
     Q_MOC_INCLUDE("application/ui_icon_catalog.h")
-    // The `UiIcons` singleton.
     Q_PROPERTY(UiIconCatalog *catalog READ catalog WRITE setCatalog NOTIFY catalogChanged FINAL)
     Q_PROPERTY(QString name READ name WRITE setName NOTIFY nameChanged FINAL)
     Q_PROPERTY(bool hovered READ hovered WRITE setHovered NOTIFY hoveredChanged FINAL)
-    // Off when `hovered` is a state rather than the pointer (a spinner).
     Q_PROPERTY(bool hoverIntent READ hoverIntent WRITE setHoverIntent NOTIFY hoverIntentChanged FINAL)
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged FINAL)
     Q_PROPERTY(bool reduceMotion READ reduceMotion WRITE setReduceMotion NOTIFY reduceMotionChanged FINAL)
@@ -165,12 +142,8 @@ public:
     bool reduceMotion() const;
     void setReduceMotion(bool reduce);
 
-    // True while the icon differs from its static glyph.
     bool engaged() const;
-    // Static per-part descriptors: path, solid, tint, length.
     QVariantList parts() const;
-    // Per-part values for the current instant: matrix, opacity, draw, tint,
-    // fill, path.
     QVariantList frame() const;
 
     Q_INVOKABLE void press();
@@ -204,7 +177,6 @@ private:
     QString m_name;
     bool m_hovered = false;
     bool m_hoverIntent = true;
-    // Whether the player's hover layer is on (the dwell has elapsed).
     bool m_hoverApplied = false;
     QTimer *m_hoverDelay = nullptr;
     bool m_active = false;

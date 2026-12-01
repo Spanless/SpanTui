@@ -14,7 +14,7 @@ qreal snapped(qreal value, qreal dpr) {
     return std::round(value * dpr) / dpr;
 }
 
-} // namespace
+}
 
 PixelSnap::PixelSnap(QObject *parent)
     : QQuickTransform(parent) {}
@@ -36,8 +36,7 @@ void PixelSnap::attachWindow(QQuickWindow *window) {
         return;
     QObject::disconnect(m_frameConnection);
     m_window = window;
-    // afterAnimating runs on the GUI thread after polish and before sync, so
-    // an offset set here lands in the same frame as the move that caused it.
+    // afterAnimating runs before scene-graph sync so the shift lands in the same frame.
     m_frameConnection = window
         ? connect(window, &QQuickWindow::afterAnimating, this, &PixelSnap::realign)
         : QMetaObject::Connection();
@@ -52,8 +51,7 @@ void PixelSnap::realign() {
             return;
         bool ok = false;
         const QTransform toScene = parent->itemTransform(nullptr, &ok);
-        // Only translation and scale keep pixel edges axis-aligned; under a
-        // rotation (or a bad mapping) there is no pixel grid to land on.
+        // Disable under rotation where no axis-aligned pixel grid exists.
         if (ok && toScene.type() <= QTransform::TxScale
             && toScene.m11() > 0 && toScene.m22() > 0) {
             const qreal dpr = m_window->effectiveDevicePixelRatio();

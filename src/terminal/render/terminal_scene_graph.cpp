@@ -35,8 +35,11 @@ namespace span::terminal {
 
 namespace {
 
-// Textures and material of one glyph atlas, shared by every row drawn with
-// it; on the software renderer, its CPU rasterizer instead.
+bool nearlyEqual(qreal left, qreal right)
+{
+    return qAbs(left - right) <= 0.0001;
+}
+
 struct AtlasMaterial {
     std::unique_ptr<TerminalAtlasTexture> mask;
     std::unique_ptr<TerminalAtlasTexture> colors;
@@ -44,142 +47,31 @@ struct AtlasMaterial {
     std::unique_ptr<TerminalCellRasterizer> rasterizer;
 };
 
-class TerminalRowNode final : public QSGTransformNode {
-public:
-    TerminalRowNode() = default;
-    ~TerminalRowNode() override { clear(); }
+struct CellMeshNode {
+    std::shared_ptr<const TerminalGlyphAtlas> atlas;
+    QSGGeometryNode *geometryNode = nullptr;
+    QSGSimpleTextureNode *imageNode = nullptr;
+    std::unique_ptr<QSGTexture> imageTexture;
 
-    void setRowPosition(qreal top, qreal devicePixelRatio)
+    void clear(QSGNode *parent)
     {
-        const qreal snappedTop = TerminalGlyphGeometry::snap(top, devicePixelRatio);
-        if (!nearlyEqual(m_top, snappedTop)) {
-            m_top = snappedTop;
-            QMatrix4x4 matrix;
-            matrix.translate(0.0f, float(snappedTop));
-            setMatrix(matrix);
+        if (geometryNode) {
+            if (parent) parent->removeChildNode(geometryNode);
+            delete geometryNode;
+            geometryNode = nullptr;
         }
+        if (imageNode) {
+            if (parent) parent->removeChildNode(imageNode);
+            delete imageNode;
+            imageNode = nullptr;
+        }
+        imageTexture.reset();
+        atlas.reset();
     }
 
-    // Whether the node already shows this prepared row in this blink phase.
-    bool presents(const TerminalPreparedRow *row, bool blinkHidden) const
-    {
-        return m_row.get() == row && m_blinkHidden == blinkHidden;
-    }
-
-    const TerminalPreparedRow *shownRow() const { return m_row.get(); }
-
-    // A row not prepared yet draws nothing until it is.
-    void showNothing()
-    {
-        if (!m_row) return;
-        clear();
-        m_row.reset();
-    }
-
-    // The whole row is one node; a new row only replaces its content, which
-    // the renderer uploads once and then moves by matrix.
-    void show(const std::shared_ptr<const TerminalPreparedRow> &source, bool blinkHidden, AtlasMaterial &atlas,
-              QQuickWindow *window, qreal devicePixelRatio)
-    {
-        m_row = source;
-        m_blinkHidden = blinkHidden;
-        const QVector<TerminalCellVertex> &vertices =
-            blinkHidden ? source->blinkHiddenVertices : source->geometry.vertices;
-        const QVector<quint16> &indices = source->geometry.indices;
-        if (vertices.isEmpty() || indices.isEmpty()) {
-            clear();
-        } else if (atlas.rasterizer) {
-            showImage(vertices, indices, *atlas.rasterizer, window, devicePixelRatio);
-        } else {
-            showGeometry(vertices, indices, atlas.material.get());
-        }
-    }
-
-private:
-    static bool nearlyEqual(qreal left, qreal right)
-    {
-        return qAbs(left - right) <= 0.0001;
-    }
-
-    void showGeometry(const QVector<TerminalCellVertex> &vertices, const QVector<quint16> &indices,
-                      TerminalCellMaterial *material)
-    {
-        const bool added = !m_geometry;
-        if (added) {
-            clear();
-            auto *geometry = new QSGGeometry(TerminalCellMaterial::attributes(), 0, 0, QSGGeometry::UnsignedShortType);
-            geometry->setDrawingMode(QSGGeometry::DrawTriangles);
-            geometry->setVertexDataPattern(QSGGeometry::StaticPattern);
-            geometry->setIndexDataPattern(QSGGeometry::StaticPattern);
-            m_geometry = new QSGGeometryNode;
-            m_geometry->setGeometry(geometry);
-            m_geometry->setFlag(QSGNode::OwnsGeometry);
-        }
-        QSGGeometry *geometry = m_geometry->geometry();
-        geometry->allocate(int(vertices.size()), int(indices.size()));
-        std::memcpy(geometry->vertexData(), vertices.constData(), size_t(vertices.size()) * sizeof(TerminalCellVertex));
-        std::memcpy(geometry->indexData(), indices.constData(), size_t(indices.size()) * sizeof(quint16));
-        geometry->markVertexDataDirty();
-        geometry->markIndexDataDirty();
-        if (m_geometry->material() != material) m_geometry->setMaterial(material);
-        // A renderer reads geometry and material as soon as the node is added.
-        if (added) {
-            appendChildNode(m_geometry);
-        } else {
-            m_geometry->markDirty(QSGNode::DirtyGeometry);
-        }
-    }
-
-    // The software renderer draws no custom material: the row is painted on
-    // the CPU once and drawn as a texture.
-    void showImage(const QVector<TerminalCellVertex> &vertices, const QVector<quint16> &indices,
-                   TerminalCellRasterizer &rasterizer, QQuickWindow *window, qreal devicePixelRatio)
-    {
-        QRectF bounds;
-        const QImage image = rasterizer.paint(vertices, indices, devicePixelRatio, &bounds);
-        std::unique_ptr<QSGTexture> texture(image.isNull() ? nullptr : window->createTextureFromImage(image));
-        if (!texture) {
-            clear();
-            return;
-        }
-        const bool added = !m_image;
-        if (added) {
-            clear();
-            m_image = new QSGSimpleTextureNode;
-            m_image->setOwnsTexture(false);
-            m_image->setFiltering(QSGTexture::Nearest);
-        }
-        m_image->setTexture(texture.get());
-        m_image->setRect(bounds);
-        if (added) appendChildNode(m_image);
-        m_imageTexture = std::move(texture);
-    }
-
-    void clear()
-    {
-        if (m_geometry) {
-            removeChildNode(m_geometry);
-            delete m_geometry;
-            m_geometry = nullptr;
-        }
-        if (m_image) {
-            removeChildNode(m_image);
-            delete m_image;
-            m_image = nullptr;
-        }
-        m_imageTexture.reset();
-    }
-
-    std::shared_ptr<const TerminalPreparedRow> m_row;
-    QSGGeometryNode *m_geometry = nullptr;
-    QSGSimpleTextureNode *m_image = nullptr;
-    std::unique_ptr<QSGTexture> m_imageTexture;
-    bool m_blinkHidden = false;
-    qreal m_top = -1.0;
+    bool hasVisualChild() const { return geometryNode != nullptr || imageNode != nullptr; }
 };
 
-// Clips to the grid; everything drawn sits in `content`, whose translation is
-// the part of the top row scrolled out. Scrolling within a row moves only it.
 class TerminalSceneNode final : public QSGClipNode {
 public:
     explicit TerminalSceneNode(quint64 sceneGeneration) : sceneGeneration(sceneGeneration)
@@ -211,7 +103,7 @@ public:
 
     ~TerminalSceneNode() override
     {
-        // Nodes must stop referring to shared textures before those textures die.
+        // Detach child nodes before destroying shared textures/materials.
         for (auto *node : std::as_const(graphicNodes)) {
             graphicsLayer->removeChildNode(node);
             delete node;
@@ -219,14 +111,14 @@ public:
         for (const auto &texture : std::as_const(graphicTextures)) {
             delete texture.texture;
         }
-        for (TerminalRowNode *row : std::as_const(rows)) {
-            content->removeChildNode(row);
-            delete row;
+        for (CellMeshNode &mesh : cellNodes) {
+            mesh.clear(content);
         }
+        cellNodes.clear();
     }
 
     AtlasMaterial &materialFor(const std::shared_ptr<const TerminalGlyphAtlas> &atlas,
-                               QSGRendererInterface::GraphicsApi api)
+                               QSGRendererInterface::GraphicsApi api, bool blinkVisible)
     {
         auto found = atlasMaterials.find(atlas.get());
         if (found == atlasMaterials.end()) {
@@ -238,18 +130,18 @@ public:
                 entry.colors = std::make_unique<TerminalAtlasTexture>(atlas, TerminalGlyphAtlas::Page::Color);
                 entry.material = std::make_unique<TerminalCellMaterial>(entry.mask.get(), entry.colors.get(),
                                                                         TerminalCellMaterial::supportsSubpixel(api));
+                entry.material->setBlinkVisible(blinkVisible);
             }
             found = atlasMaterials.emplace(atlas.get(), std::move(entry)).first;
         }
         return found->second;
     }
 
-    // Drops the textures of atlases no row shows any more.
     void pruneAtlasMaterials()
     {
         QSet<const TerminalGlyphAtlas *> shown;
-        for (const TerminalRowNode *row : std::as_const(rows)) {
-            if (const TerminalPreparedRow *source = row->shownRow()) shown.insert(source->geometry.atlas.get());
+        for (const CellMeshNode &mesh : cellNodes) {
+            if (mesh.atlas) shown.insert(mesh.atlas.get());
         }
         for (auto it = atlasMaterials.begin(); it != atlasMaterials.end();) {
             it = shown.contains(it->first) ? std::next(it) : atlasMaterials.erase(it);
@@ -265,7 +157,11 @@ public:
     QHash<QString, QSGSimpleTextureNode *> graphicNodes;
     QHash<QString, GraphicTexture> graphicTextures;
 
-    QVector<TerminalRowNode *> rows;
+    QVector<std::shared_ptr<const TerminalPreparedRow>> shownRows;
+    std::vector<CellMeshNode> cellNodes;
+    qreal cellMeshRowHeight = 0;
+    qreal cellMeshDpr = 0;
+    bool cellMeshBlinkVisible = true;
     QSGTransformNode *content = nullptr;
     qreal contentOffset = 0;
     QRectF gridClip;
@@ -307,7 +203,6 @@ void clearChildren(QSGNode *node)
     }
 }
 
-// One rectangle per highlight on a drawn row.
 void paintHighlights(QSGNode *layer, const QVector<TerminalHighlight> &highlights, qsizetype rowCount, qreal cellWidth,
                      qreal cellHeight, const QColor &color, const QColor &currentColor)
 {
@@ -369,7 +264,6 @@ TerminalSceneGraph::PreeditPlacement TerminalSceneGraph::placePreedit(
 QSGNode *TerminalSceneGraph::sync(QSGNode *oldNode, const PaintState &state, PaintResult &result)
 {
     if (!state.frame || !state.rows || !state.imeComposition) {
-        // Release builds must not dereference a partial paint state.
         return oldNode;
     }
     result = {};
@@ -397,64 +291,196 @@ QSGNode *TerminalSceneGraph::sync(QSGNode *oldNode, const PaintState &state, Pai
     }
     root->setContentOffset(TerminalGlyphGeometry::snap(state.rowOffset, dpr));
 
-    // Scrolling hands prepared rows to other indices. Each row takes the node
-    // that already shows it, so only rows with new content upload vertices;
-    // nodes left over go to rows nobody shows, and only then are any dropped.
     const qsizetype rowCount = state.rows->size();
-    QHash<const TerminalPreparedRow *, int> nodeByShownRow;
-    nodeByShownRow.reserve(root->rows.size());
-    for (int index = 0; index < root->rows.size(); ++index) {
-        if (const TerminalPreparedRow *shown = root->rows.at(index)->shownRow()) nodeByShownRow.insert(shown, index);
-    }
-    QVector<TerminalRowNode *> ordered(rowCount, nullptr);
-    QVector<bool> taken(root->rows.size(), false);
-    for (int row = 0; row < rowCount; ++row) {
-        const auto shown = nodeByShownRow.constFind(state.rows->at(row).get());
-        if (shown != nodeByShownRow.cend() && !taken.at(*shown)) {
-            ordered[row] = root->rows.at(*shown);
-            taken[*shown] = true;
+    bool rowsChanged = root->shownRows.size() != rowCount || !nearlyEqual(root->cellMeshRowHeight, rowHeight)
+        || !nearlyEqual(root->cellMeshDpr, dpr);
+    int changedRows = 0;
+    if (!rowsChanged) {
+        for (qsizetype row = 0; row < rowCount; ++row) {
+            if (root->shownRows.at(row).get() != state.rows->at(row).get()) {
+                rowsChanged = true;
+                ++changedRows;
+            }
         }
+    } else {
+        changedRows = int(rowCount);
     }
-    int spare = 0;
-    for (TerminalRowNode *&slot : ordered) {
-        if (slot) continue;
-        while (spare < taken.size() && taken.at(spare)) ++spare;
-        if (spare < taken.size()) {
-            slot = root->rows.at(spare);
-            taken[spare] = true;
-        } else {
-            slot = new TerminalRowNode;
-            root->content->insertChildNodeBefore(slot, root->cursor);
-        }
-    }
-    for (int index = 0; index < taken.size(); ++index) {
-        if (!taken.at(index)) {
-            root->content->removeChildNode(root->rows.at(index));
-            delete root->rows.at(index);
-        }
-    }
-    root->rows = std::move(ordered);
 
+    const bool blinkChanged = root->cellMeshBlinkVisible != state.blinkVisible;
     const QSGRendererInterface::GraphicsApi api =
         state.window ? state.window->rendererInterface()->graphicsApi() : QSGRendererInterface::Unknown;
-    for (int row = 0; row < root->rows.size(); ++row) {
-        auto *node = root->rows.at(row);
-        node->setRowPosition(row * rowHeight, dpr);
-        const std::shared_ptr<const TerminalPreparedRow> &source = state.rows->at(row);
-        if (!source) {
-            node->showNothing();
-            continue;
+    const bool software = api == QSGRendererInterface::Software;
+
+    bool anyRowHasBlink = false;
+    if (software && blinkChanged && !rowsChanged) {
+        for (const auto &source : *state.rows) {
+            if (source && source->hasBlink) {
+                anyRowHasBlink = true;
+                break;
+            }
         }
-        // Unchanged rows keep their prepared pointer, so this is the whole
-        // dirty test; blink only swaps between two prepared vertex sets.
-        const bool blinkHidden = !state.blinkVisible && source->hasBlink;
-        if (node->presents(source.get(), blinkHidden)) {
-            continue;
-        }
-        node->show(source, blinkHidden, root->materialFor(source->geometry.atlas, api), state.window, dpr);
-        ++result.updatedRows;
     }
-    root->pruneAtlasMaterials();
+
+    if (rowsChanged || (software && blinkChanged && anyRowHasBlink)) {
+        struct AtlasBatch {
+            std::shared_ptr<const TerminalGlyphAtlas> atlas;
+            qsizetype totalVertices = 0;
+            qsizetype totalIndices = 0;
+            QVector<TerminalCellVertex> vertices;
+            QVector<quint32> indices;
+        };
+        std::vector<AtlasBatch> batches;
+        const auto findBatch = [&batches](const TerminalGlyphAtlas *atlas) -> AtlasBatch * {
+            for (AtlasBatch &batch : batches) {
+                if (batch.atlas.get() == atlas) return &batch;
+            }
+            return nullptr;
+        };
+        for (qsizetype row = 0; row < rowCount; ++row) {
+            const std::shared_ptr<const TerminalPreparedRow> &source = state.rows->at(row);
+            if (!source || !source->geometry.atlas || source->geometry.vertices.isEmpty()
+                || source->geometry.indices.isEmpty()) {
+                continue;
+            }
+            AtlasBatch *batch = findBatch(source->geometry.atlas.get());
+            if (!batch) {
+                batches.push_back({source->geometry.atlas, 0, 0, {}, {}});
+                batch = &batches.back();
+            }
+            batch->totalVertices += source->geometry.vertices.size();
+            batch->totalIndices += source->geometry.indices.size();
+        }
+        for (AtlasBatch &batch : batches) {
+            batch.vertices.reserve(batch.totalVertices);
+            batch.indices.reserve(batch.totalIndices);
+        }
+        for (qsizetype row = 0; row < rowCount; ++row) {
+            const std::shared_ptr<const TerminalPreparedRow> &source = state.rows->at(row);
+            if (!source || !source->geometry.atlas || source->geometry.vertices.isEmpty()
+                || source->geometry.indices.isEmpty()) {
+                continue;
+            }
+            AtlasBatch *batch = findBatch(source->geometry.atlas.get());
+            const float yOffset = float(TerminalGlyphGeometry::snap(row * rowHeight, dpr));
+            const quint32 baseVertex = quint32(batch->vertices.size());
+            const QVector<TerminalCellVertex> &srcVerts = source->geometry.vertices;
+            const qsizetype oldVerts = batch->vertices.size();
+            batch->vertices.resize(oldVerts + srcVerts.size());
+            TerminalCellVertex *dstVerts = batch->vertices.data() + oldVerts;
+            for (qsizetype i = 0; i < srcVerts.size(); ++i) {
+                TerminalCellVertex v = srcVerts.at(i);
+                v.y += yOffset;
+                dstVerts[i] = v;
+            }
+            const QVector<quint16> &srcIdx = source->geometry.indices;
+            const qsizetype oldIdx = batch->indices.size();
+            batch->indices.resize(oldIdx + srcIdx.size());
+            quint32 *dstIdx = batch->indices.data() + oldIdx;
+            for (qsizetype i = 0; i < srcIdx.size(); ++i) {
+                dstIdx[i] = baseVertex + quint32(srcIdx.at(i));
+            }
+        }
+
+        while (root->cellNodes.size() > batches.size()) {
+            root->cellNodes.back().clear(root->content);
+            root->cellNodes.pop_back();
+        }
+        while (root->cellNodes.size() < batches.size()) {
+            root->cellNodes.emplace_back();
+        }
+
+        for (size_t index = 0; index < batches.size(); ++index) {
+            const AtlasBatch &batch = batches[index];
+            CellMeshNode &mesh = root->cellNodes[index];
+            AtlasMaterial &atlasMat = root->materialFor(batch.atlas, api, state.blinkVisible);
+            mesh.atlas = batch.atlas;
+            if (atlasMat.rasterizer) {
+                if (mesh.geometryNode) {
+                    root->content->removeChildNode(mesh.geometryNode);
+                    delete mesh.geometryNode;
+                    mesh.geometryNode = nullptr;
+                }
+                QRectF bounds;
+                const QImage image =
+                    atlasMat.rasterizer->paint(batch.vertices, batch.indices, dpr, &bounds, state.blinkVisible);
+                std::unique_ptr<QSGTexture> texture(
+                    image.isNull() || !state.window ? nullptr : state.window->createTextureFromImage(image));
+                if (!texture) {
+                    if (mesh.imageNode) {
+                        root->content->removeChildNode(mesh.imageNode);
+                        delete mesh.imageNode;
+                        mesh.imageNode = nullptr;
+                    }
+                    mesh.imageTexture.reset();
+                    continue;
+                }
+                const bool added = !mesh.imageNode;
+                if (added) {
+                    mesh.imageNode = new QSGSimpleTextureNode;
+                    mesh.imageNode->setOwnsTexture(false);
+                    mesh.imageNode->setFiltering(QSGTexture::Nearest);
+                }
+                mesh.imageNode->setTexture(texture.get());
+                mesh.imageNode->setRect(bounds);
+                if (added) root->content->insertChildNodeBefore(mesh.imageNode, root->cursor);
+                mesh.imageTexture = std::move(texture);
+            } else {
+                if (mesh.imageNode) {
+                    root->content->removeChildNode(mesh.imageNode);
+                    delete mesh.imageNode;
+                    mesh.imageNode = nullptr;
+                }
+                mesh.imageTexture.reset();
+                const bool added = !mesh.geometryNode;
+                if (added) {
+                    auto *geometry =
+                        new QSGGeometry(TerminalCellMaterial::attributes(), 0, 0, QSGGeometry::UnsignedIntType);
+                    geometry->setDrawingMode(QSGGeometry::DrawTriangles);
+                    geometry->setVertexDataPattern(QSGGeometry::DynamicPattern);
+                    geometry->setIndexDataPattern(QSGGeometry::DynamicPattern);
+                    mesh.geometryNode = new QSGGeometryNode;
+                    mesh.geometryNode->setGeometry(geometry);
+                    mesh.geometryNode->setFlag(QSGNode::OwnsGeometry);
+                }
+                QSGGeometry *geometry = mesh.geometryNode->geometry();
+                geometry->allocate(int(batch.vertices.size()), int(batch.indices.size()));
+                std::memcpy(geometry->vertexData(), batch.vertices.constData(),
+                            size_t(batch.vertices.size()) * sizeof(TerminalCellVertex));
+                std::memcpy(geometry->indexData(), batch.indices.constData(),
+                            size_t(batch.indices.size()) * sizeof(quint32));
+                geometry->markVertexDataDirty();
+                geometry->markIndexDataDirty();
+                const bool blinkUniformChanged = atlasMat.material->setBlinkVisible(state.blinkVisible);
+                const bool materialSwapped = mesh.geometryNode->material() != atlasMat.material.get();
+                if (materialSwapped) mesh.geometryNode->setMaterial(atlasMat.material.get());
+                // Set geometry and material before inserting node into scene graph.
+                if (added) {
+                    root->content->insertChildNodeBefore(mesh.geometryNode, root->cursor);
+                } else {
+                    QSGNode::DirtyState dirty = QSGNode::DirtyGeometry;
+                    if (blinkUniformChanged || materialSwapped) dirty |= QSGNode::DirtyMaterial;
+                    mesh.geometryNode->markDirty(dirty);
+                }
+            }
+        }
+        root->shownRows = *state.rows;
+        root->cellMeshRowHeight = rowHeight;
+        root->cellMeshDpr = dpr;
+        root->cellMeshBlinkVisible = state.blinkVisible;
+        root->pruneAtlasMaterials();
+        result.updatedRows = changedRows;
+    } else if (blinkChanged) {
+        root->cellMeshBlinkVisible = state.blinkVisible;
+        if (!software) {
+            for (CellMeshNode &mesh : root->cellNodes) {
+                if (!mesh.atlas || !mesh.geometryNode) continue;
+                AtlasMaterial &atlasMat = root->materialFor(mesh.atlas, api, state.blinkVisible);
+                if (atlasMat.material && atlasMat.material->setBlinkVisible(state.blinkVisible)) {
+                    mesh.geometryNode->markDirty(QSGNode::DirtyMaterial);
+                }
+            }
+        }
+    }
 
     if (state.traceEnabled
         && (root->viewportTraceSequence != state.lastSnapshotSequence
@@ -462,16 +488,14 @@ QSGNode *TerminalSceneGraph::sync(QSGNode *oldNode, const PaintState &state, Pai
         root->viewportTraceSequence = state.lastSnapshotSequence;
         root->viewportTraceEpoch = state.viewportEpoch;
         result.viewportTraceChanged = true;
-        result.rowCount = root->rows.size();
-        for (const auto *row : std::as_const(root->rows)) {
-            if (row) {
-                result.rowChildCount += row->childCount();
+        result.rowCount = rowCount;
+        for (const CellMeshNode &mesh : root->cellNodes) {
+            if (mesh.hasVisualChild()) {
+                ++result.rowChildCount;
             }
         }
     }
 
-    // Graphics rows are relative to the viewport; the clip spans the drawn
-    // rows in content coordinates.
     const QRectF graphicViewport(0, 0, std::min(state.itemWidth, state.frame->columns * state.cellWidth),
                                  rowCount * state.cellHeight);
     if (state.window

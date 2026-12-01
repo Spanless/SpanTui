@@ -1,10 +1,4 @@
-﻿# Shared helpers for `dev diag` probes — dot-source from a probe script:
-#     . (Join-Path $PSScriptRoot 'common.ps1')
-# Every probe is invoked by diag-worker.ps1 with the standard context
-#   -Root <repo> -BuildDir <build tree> -AppPath <build tree>\SpanTui-test.exe -OutDir <dir>
-# plus its own arguments, and reports a verdict by exit code (0 = OK, 1 = WARN).
-# Process-boundary helpers (Get/Stop-SpanTuiTestProcesses, log paths,
-# Format-SpanTuiAppArgs, Fail, Require-File) come from tools/toolchain.ps1.
+﻿# Shared helpers for `dev diag` probes (exit 0 = OK, 1 = WARN).
 Set-StrictMode -Version Latest
 
 . (Join-Path $PSScriptRoot '..\..\toolchain.ps1')

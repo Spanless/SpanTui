@@ -30,8 +30,7 @@ bool toolFromId(const QString &id, ExternalTool *tool)
     return false;
 }
 
-// Porcelain v2 status (2.11), --absolute-git-dir (2.13) and
-// --ignored=matching (2.16) are all required by the Git pages.
+// Git >= 2.16 required for porcelain v2 (2.11), --absolute-git-dir (2.13), --ignored=matching (2.16).
 QVersionNumber minimumVersion(ExternalTool tool)
 {
     return tool == ExternalTool::Git ? QVersionNumber(2, 16) : QVersionNumber();
@@ -70,7 +69,7 @@ QString statusKey(ToolRegistry::Status status)
     return {};
 }
 
-} // namespace
+}
 
 ToolRegistry::ToolRegistry(WorkspaceSettings *settings, QObject *parent)
     : QAbstractListModel(parent),
@@ -166,8 +165,6 @@ bool ToolRegistry::checking() const
     return false;
 }
 
-// A found tool counts as available while its probe runs, so pages do not
-// flash away at every launch; a failed probe withdraws it.
 bool ToolRegistry::available(ExternalTool tool) const
 {
     const Status current = entry(tool).status;
@@ -232,16 +229,13 @@ QString ToolRegistry::parseVersion(ExternalTool tool, const QByteArray &output)
     QRegularExpression pattern;
     switch (tool) {
     case ExternalTool::Git:
-        // "git version 2.45.1.windows.1"
         pattern.setPattern(QStringLiteral(R"(git version (\d+\.\d+(?:\.\d+)?\S*))"));
         break;
     case ExternalTool::Ssh:
     case ExternalTool::Sftp:
-        // "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2"
         pattern.setPattern(QStringLiteral(R"(OpenSSH\w*?_(\d+\.\d+\w*))"));
         break;
     case ExternalTool::Tailscale:
-        // "1.104.2\n  tailscale commit: …" — the version is the first line.
         pattern.setPattern(QStringLiteral(R"(\A\s*(\d+\.\d+(?:\.\d+)?)\s*$)"));
         pattern.setPatternOptions(QRegularExpression::MultilineOption);
         break;
@@ -266,8 +260,6 @@ void ToolRegistry::resolve(Entry &item)
     const QString configured =
         m_settings ? m_settings->toolPathOverrides().value(toolId(item.tool)).toString().trimmed() : QString();
     if (!configured.isEmpty()) {
-        // An explicit choice is honoured or reported, never silently
-        // replaced by whatever auto-detection finds.
         const QFileInfo info(configured);
         item.path = QDir::toNativeSeparators(configured);
         item.status = QDir::isAbsolutePath(configured) && info.isFile() && info.isExecutable()
@@ -276,7 +268,7 @@ void ToolRegistry::resolve(Entry &item)
         item.path = span::core::defaultToolExecutable(item.tool);
         item.status = item.path.isEmpty() ? Status::Missing : Status::Checking;
     }
-    // sftp has no version switch; it ships with ssh and is ready once found.
+    // sftp has no version flag; treat as available once found.
     if (item.status == Status::Checking && probeArguments(item.tool).isEmpty()) {
         item.status = Status::Available;
     }
@@ -299,8 +291,6 @@ void ToolRegistry::startProbe(Entry &item)
             finishProbe(tool, probe, false);
         }
     });
-    // A hung probe (network-mounted binary, broken install) gets killed and
-    // then reports as finished with a crash exit.
     QTimer::singleShot(kProbeTimeoutMs, probe, [probe]() { probe->kill(); });
     probe->start(QIODevice::ReadOnly);
 }
@@ -337,8 +327,7 @@ void ToolRegistry::finishProbe(ExternalTool tool, QProcess *probe, bool ran)
 void ToolRegistry::publish(Entry &item)
 {
     const QString usable = available(item.tool) ? item.path : QString();
-    // The first publication always lands: until then core falls back to the
-    // default location, which may differ from an invalid user override.
+    // Always publish first result so core stops falling back to default on invalid override.
     if (item.publishedOnce && usable == item.published) {
         return;
     }
@@ -378,4 +367,4 @@ void ToolRegistry::settle(bool wasChecking, quint32 availableWas)
     }
 }
 
-} // namespace span::application
+}

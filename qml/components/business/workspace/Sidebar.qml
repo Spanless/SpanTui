@@ -11,10 +11,7 @@ Item {
     readonly property real topBandHeight: hostWindow && hostWindow.topBarHeight > 0
                                           ? hostWindow.topBarHeight : Theme.paneHeaderH
 
-    // Project and worktree rows share this menu. A project whose folder is
-    // gone offers only its removal; a worktree row adds its own deletion.
     function openProjectMenu(source, x, y, projectPath, projectName) {
-        // Folders deleted while the app was in the background show up now.
         ProjectRegistry.refreshFolders()
         OpenTargets.refresh()
         const mainProject = ProjectRegistry.parentProject(projectPath)
@@ -33,8 +30,6 @@ Item {
             return
         }
 
-        // "New terminal" starts the default shell on click; hovering opens
-        // every startable shell, remembered by the session it creates.
         const profiles = Shells.launchProfiles
         const defaultShell = profiles.find(profile => profile.profileId === Shells.defaultProfileId)
         const items = [
@@ -48,8 +43,6 @@ Item {
                   } })) : [] }
         ]
 
-        // Worktrees of a main project: create one, or list an existing one
-        // that is not shown yet. Nothing is listed without being asked for.
         if (!isWorktree && Tools.gitAvailable && ProjectRegistry.isGitRepository(projectPath)) {
             const worktreeItems = [
                 { text: qsTr("New worktree..."), icon: "plus",
@@ -74,8 +67,6 @@ Item {
             items.push({ text: qsTr("Worktrees"), icon: "git-branch", submenu: worktreeItems })
         }
 
-        // Open in: File Explorer, then the editors Windows recommends for
-        // source files (detected, not a fixed list).
         const openItems = [
             { text: qsTr("File Explorer"), icon: "folder-open",
               programIcon: OpenTargets.fileExplorerIcon,
@@ -149,8 +140,6 @@ Item {
         ])
     }
 
-    // Section label inside the list column, aligned with the row icon gutter
-    // below — no separator line under it.
     component SectionHeader: Item {
         id: header
         property string title: ""
@@ -185,7 +174,6 @@ Item {
         }
     }
 
-    // One terminal session under a project or a remote host.
     component SessionRow: NavRow {
         id: sessionRow
         required property var modelData
@@ -221,12 +209,6 @@ Item {
         }
     }
 
-    // One project row: folder icon, name, and its checked-out branch on the
-    // right (hovering swaps in a quick new-terminal button). Expanded, a main
-    // project shows its listed worktrees (through `nested`) and then its own
-    // sessions at the bottom. A worktree row starts with a corner glyph in its
-    // main project's icon column, and its sessions line up under its folder
-    // icon. A project whose folder is gone is dimmed and says so on hover.
     component ProjectNode: Column {
         id: node
         property string name: ""
@@ -237,7 +219,6 @@ Item {
         property bool worktree: false
         property int nestedCount: 0
         default property alias nested: nestedColumn.data
-        // Rows under a worktree start at its folder icon.
         readonly property real childIndent: worktree ? Theme.iconMd + Theme.spaceSm : 0
         readonly property var sessions: {
             const revision = root.sessionRevision
@@ -280,7 +261,6 @@ Item {
                 UiText { Layout.fillWidth: true; text: node.name; elide: Text.ElideRight }
                 UiText {
                     visible: node.branch.length > 0 && !projectHeaderRow.showQuickAdd
-                    // The name keeps at least half the row.
                     Layout.maximumWidth: nodeHeader.width / 2
                     text: node.branch
                     tone: "muted"
@@ -339,11 +319,6 @@ Item {
         function onSessionStatesChanged() { root.sessionRevision += 1 }
     }
 
-    // Unified top-band header: matches the center tiles' PaneHeader and
-    // RightDock's header so one unbroken hairline spans all three columns.
-    // On macOS, native traffic lights occupy the left side; on Windows, the
-    // app name sits on the left while Main.qml's SidebarToggles floats on the
-    // right. Empty space drags the window.
     Item {
         id: sidebarHeader
         anchors.left: parent.left
@@ -389,9 +364,6 @@ Item {
             }
         }
 
-        // The project list, or the empty state while there is no project,
-        // hugs its content so the Remote section follows it directly; the
-        // list only scrolls once the rail runs out of height.
         Item {
             readonly property real contentHeight: ProjectRegistry.needsInitialProject
                 ? noProjects.implicitHeight : projectList.contentHeight
@@ -410,8 +382,6 @@ Item {
                 subtitle: qsTr("Add a project folder from the Local header")
             }
 
-            // The list bleeds through the column's right margin so its
-            // scrollbar sits on the sidebar edge; rows keep the margin.
             TreeListView {
                 id: projectList
                 anchors.fill: parent
@@ -419,7 +389,6 @@ Item {
                 spacing: Theme.spaceSm
                 model: ProjectRegistry
                 visible: !ProjectRegistry.needsInitialProject
-                glideHover: true
 
                 delegate: Item {
                     id: projectItem
@@ -429,7 +398,6 @@ Item {
                     required property bool expanded
                     required property bool available
                     required property string branch
-                    // [{name, path, expanded, available, branch}], listed worktrees.
                     required property var worktrees
                     width: projectList.width - Theme.spaceMd
                     height: projectNode.implicitHeight
@@ -462,8 +430,6 @@ Item {
             }
         }
 
-        // Divides the Local and Remote sections. The whole Remote section
-        // exists only while an OpenSSH client is available.
         PixelLine {
             visible: Tools.sshAvailable
             Layout.fillWidth: true
@@ -484,8 +450,6 @@ Item {
             onActionClicked: hostDialog.openFor("")
         }
 
-        // Saved SSH hosts. The list grows with its content up to a share of
-        // the rail so the local projects always keep most of the height.
         Item {
             visible: Tools.sshAvailable
             Layout.fillWidth: true
@@ -524,8 +488,6 @@ Item {
                 }
             }
 
-            // Dashed outline aligned to addHostRow's surface rect, marking the
-            // empty-state CTA clearly without visual weight.
             Shape {
                 id: addHostOutline
                 visible: addHostRow.visible
@@ -580,7 +542,6 @@ Item {
                 spacing: Theme.spaceSm
                 model: RemoteHosts
                 visible: RemoteHosts.count > 0
-                glideHover: true
 
                 delegate: Item {
                     id: hostItem
@@ -612,7 +573,6 @@ Item {
                                                       hostItem.hostId, hostItem.name)
                                 }
                             }
-                            // Saved-session style: double-click a host to connect.
                             onDoubleClicked: mouse => {
                                 if (mouse.button === Qt.LeftButton)
                                     WorkspaceController.createRemoteSession(hostItem.hostId)
@@ -648,13 +608,11 @@ Item {
             }
         }
 
-        // Takes the leftover height so the app entries stay at the bottom.
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
         }
 
-        // Running background task row, shown on demand above the footer bar.
         ListItem {
             id: taskRow
             visible: TaskProgress.count > 0
@@ -690,9 +648,6 @@ Item {
             opacity: Theme.fadeSm
         }
 
-        // Compact single-row app footer: Messages (hugging its icon, label and
-        // unread badge together) on the left, spacer in the middle, and
-        // Updates / Theme / Settings icon buttons on the right.
         RowLayout {
             Layout.fillWidth: true
             Layout.minimumHeight: Theme.sizeMd
@@ -735,11 +690,6 @@ Item {
                             ? "99+" : String(MessageCenter.unreadCount)
                         readonly property color badgeFill: hasError ? Theme.danger : Theme.accent
                         readonly property color badgeInk: hasError ? Theme.dangerText : Theme.accentText
-                        // The digits' ink, relative to the baseline origin.
-                        // Both axes centre on the tight ink box: vertically
-                        // the empty descent would push digits up, and
-                        // horizontally tabular sidebearings (notably "1")
-                        // would pull the glyph off centre.
                         readonly property rect labelInk: badgeMetrics.tightBoundingRect(badgeLabel)
                         readonly property int badgeH: PixelGrid.snapSize(
                             Math.max(13, Math.ceil(labelInk.height) + Theme.spaceSm), root.renderDpr)

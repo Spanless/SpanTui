@@ -1,10 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Hit box and visual rail stay separate. The rail is a thin light seam at rest,
-// thickens + darkens on hover and turns accent only while dragging — the one
-// seam state grammar for panel and canvas handles alike. The mouse area
-// stays Theme.handleW.
 Item {
     id: root
 
@@ -17,7 +13,6 @@ Item {
     signal dragged(real delta)
     signal dragEnded()
 
-    // Qt.Vertical: vertical bar, resize width. Qt.Horizontal: row seam.
     property int orientation: Qt.Vertical
     property int visualMode: ResizeHandle.GutterCenter
     property string edge: "right"
@@ -65,8 +60,7 @@ Item {
         preventStealing: true
         cursorShape: root.verticalBar ? Qt.SplitHCursor : Qt.SplitVCursor
 
-        // Global coordinates avoid the resize-feedback loop caused by a handle
-        // moving under a local mouseX while its parent width changes.
+        // Global coords avoid resize feedback as the handle moves under local mouseX.
         property real pressGlobal: 0
 
         function globalCoord() {

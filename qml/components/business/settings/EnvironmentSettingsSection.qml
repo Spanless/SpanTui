@@ -5,13 +5,6 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import SpanTui
 
-// Environment section: the external tools SpanTui drives, whether each one
-// was found and runs, and an optional executable override. A tool that is
-// not available hides the features built on it (Git pages, remote hosts).
-// Each tool row shows the path in use inside its field, led by a StatusIcon
-// in the field's leading slot; the hint line keeps to a short status, since
-// it is one line capped at the control width. Install guidance sits in the ⓘ.
-// Rendering: hardware or software (WARP) graphics, fixed per launch.
 SettingsSection {
     id: root
 
@@ -39,7 +32,6 @@ SettingsSection {
         return ""
     }
 
-    // The path is in the field, so the status stays short.
     function statusText(status, version, minimumVersion) {
         switch (status) {
         case "checking":
@@ -63,8 +55,6 @@ SettingsSection {
         return status === "available" ? "success" : status === "checking" ? "busy" : "warning"
     }
 
-    // Hint lines are one line capped at the control width: short notes
-    // only. Why this launch differs from the choice, or "" when it does not.
     function graphicsNote() {
         if (Graphics.restartRequired)
             return qsTr("Applies after restarting SpanTui.")
@@ -115,7 +105,6 @@ SettingsSection {
                 Layout.alignment: Qt.AlignVCenter
                 role: "mono"
                 fadeOverflow: true
-                // The path in use: the chosen one, else the detected one.
                 text: toolRow.overridePath.length > 0 ? toolRow.overridePath : toolRow.path
                 placeholderText: qsTr("Detect automatically")
                 leading: StatusIcon {
@@ -124,7 +113,6 @@ SettingsSection {
                 }
                 onEditingFinished: {
                     const value = text.trim()
-                    // Leaving the detected path as shown is not a choice.
                     if (value === toolRow.overridePath
                             || (toolRow.overridePath.length === 0 && value === toolRow.path))
                         return
@@ -175,8 +163,6 @@ SettingsSection {
         text: qsTr("Git")
     }
 
-    // Empty until the first worktree asks for it; cleared, the next new
-    // worktree asks again.
     SettingRow {
         id: worktreeRootRow
         readonly property string problem: worktreeRootField.text.trim().length > 0
@@ -194,8 +180,6 @@ SettingsSection {
             fadeOverflow: true
             text: WorkspaceSettings.worktreeRoot
             placeholderText: qsTr("Asked at the first worktree")
-            // Typing breaks the binding; a picked or first-run folder
-            // still shows.
             Connections {
                 target: WorkspaceSettings
                 function onWorktreeRootChanged() {
@@ -244,7 +228,6 @@ SettingsSection {
     SettingRow {
         title: qsTr("Current renderer")
         description: qsTr("The graphics interface and adapter this launch draws with, read after the first frame.")
-        // Hardware was asked for, but Direct3D fell back by itself.
         hint: Graphics.rendererSoftware && Graphics.softwareReason === ""
               ? qsTr("No usable graphics card; Direct3D fell back to software.") : ""
         hintTone: "warning"

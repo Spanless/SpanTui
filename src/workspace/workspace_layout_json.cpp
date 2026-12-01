@@ -11,11 +11,9 @@
 namespace span::workspace {
 namespace {
 
-// v4 files may still carry the retired "zone"/"colSpan" fields; both are
-// derived now and ignored on restore.
 constexpr int kLayoutVersion = 4;
 
-} // namespace
+}
 
 QString layoutToJson(const LayoutSnapshot &snapshot)
 {
@@ -141,7 +139,6 @@ LayoutParse layoutFromJson(const QString &json, LayoutSnapshot *snapshot)
     if (widthArray.size() != columnCount || ratioArray.size() != columnCount) {
         return LayoutParse::Invalid;
     }
-    // Drop empty columns so every stored column holds at least one tile.
     QVector<int> widths;
     QVector<qreal> ratios;
     QHash<int, int> columnRemap;
@@ -149,8 +146,6 @@ LayoutParse layoutFromJson(const QString &json, LayoutSnapshot *snapshot)
         if (tile_grid::columnOccupants(parsed, column).isEmpty()) {
             continue;
         }
-        // A layout saved in a narrow window holds columns below their
-        // minimum; the widths are weights that fillCenterColumns refits.
         const int width = widthArray.at(column).toInt();
         if (width <= 0) {
             return LayoutParse::Invalid;
@@ -177,4 +172,4 @@ LayoutParse layoutFromJson(const QString &json, LayoutSnapshot *snapshot)
     return LayoutParse::Restored;
 }
 
-} // namespace span::workspace
+}

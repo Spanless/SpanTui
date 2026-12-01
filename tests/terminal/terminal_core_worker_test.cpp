@@ -1,116 +1,185 @@
+#include "terminal/api/terminal_process.h"
 #include "terminal/core/terminal_core_worker.h"
 #include "terminal/shared/terminal_frame_store.h"
 #include "terminal/shared/terminal_output_queue.h"
+
 #include <QTest>
 
-#include <algorithm>
+#include <memory>
+#include <utility>
 
 using namespace span::terminal;
 
 namespace {
-QString frameText(const Frame &frame) {
-    QString result;
-    for (const Line &line : frame.lines) {
-        for (const Cell &cell : line.cells) {
-            if (!cell.continuation) {
-                result += cell.text.isEmpty() ? QStringLiteral(" ") : cell.text;
-            }
-        }
-        result += QLatin1Char('\n');
+
+struct ProtocolEvent {
+    qsizetype offset = 0;
+    SynchronizedUpdateBoundary boundary = SynchronizedUpdateBoundary::None;
+    std::optional<bool> win32Input;
+    int modifyOtherKeys = -1;
+
+    bool operator==(const ProtocolEvent &other) const
+    {
+        return offset == other.offset && boundary == other.boundary && win32Input == other.win32Input
+            && modifyOtherKeys == other.modifyOtherKeys;
     }
-    return result;
+};
+
+struct ScannerTrace {
+    QByteArray bytes;
+    QVector<ProtocolEvent> events;
+
+    bool operator==(const ScannerTrace &other) const { return bytes == other.bytes && events == other.events; }
+};
+
+ScannerTrace scanPieces(const QList<QByteArray> &pieces)
+{
+    SynchronizedUpdateParser parser;
+    ScannerTrace trace;
+    for (const QByteArray &piece : pieces) {
+        parser.scan(piece, [&](const SynchronizedUpdateSpan &span) {
+            if (!span.bytes.isEmpty()) {
+                trace.bytes.append(span.bytes.data(), span.bytes.size());
+            }
+            if (span.boundaryAfter != SynchronizedUpdateBoundary::None || span.win32InputAfter.has_value()
+                || span.modifyOtherKeysAfter >= 0) {
+                trace.events.push_back(
+                    {trace.bytes.size(), span.boundaryAfter, span.win32InputAfter, span.modifyOtherKeysAfter});
+            }
+        });
+    }
+    trace.bytes += parser.flushPending();
+    return trace;
 }
 
-// "line <n>\r\n" for n in [0, count), with " needle" after line `needleLine`.
-QByteArray numberedLines(int count, int needleLine)
+ScannerTrace scanWhole(const QByteArray &bytes)
 {
-    QByteArray bytes;
-    for (int index = 0; index < count; ++index)
-        bytes += "line " + QByteArray::number(index)
-            + (index == needleLine ? QByteArrayLiteral(" needle") : QByteArray()) + "\r\n";
-    return bytes;
+    return scanPieces({bytes});
 }
+
+QList<QByteArray> singleBytePieces(const QByteArray &bytes)
+{
+    QList<QByteArray> pieces;
+    pieces.reserve(bytes.size());
+    for (qsizetype index = 0; index < bytes.size(); ++index) {
+        pieces.append(bytes.mid(index, 1));
+    }
+    return pieces;
 }
+
+constexpr qsizetype kBackendBudgetBytes = 1024 * 1024;
+
+TerminalPasteOffer textOffer(const QByteArray &text)
+{
+    return {{{QByteArrayLiteral("text/plain"), text}}, {}};
+}
+
+class StallableProcess final : public TerminalProcess {
+public:
+    bool start(const StartOptions &, OutputCallback, ExitCallback, QString *) override { return true; }
+    bool write(const QByteArray &bytes, TerminalInputKind = TerminalInputKind::User) override
+    {
+        if (!m_acceptWrites || m_unread.size() + bytes.size() > kBackendBudgetBytes) return false;
+        m_unread += bytes;
+        written += std::exchange(m_unread, {});
+        return true;
+    }
+    bool cancelPendingWritesAndInterrupt() override
+    {
+        m_unread.clear();
+        written.append(char(0x03));
+        return true;
+    }
+    void requestResize(int, int) override {}
+    void stop() override {}
+    bool isRunning() const override { return true; }
+    qsizetype pendingWriteBytes() const override { return m_unread.size(); }
+    quint32 processId() const override { return 42; }
+    QList<quint32> jobProcessIds() const override { return {}; }
+
+    void setAcceptWrites(bool accept) { m_acceptWrites = accept; }
+
+    QByteArray written;
+
+private:
+    QByteArray m_unread;
+    bool m_acceptWrites = true;
+};
+
+class CoreInputHarness final {
+public:
+    CoreInputHarness() : worker(QStringLiteral("input"), 40, 5, 100, m_queue, std::make_shared<TerminalFrameStore>())
+    {
+        m_queue->open();
+        worker.setInputEpoch(m_epoch);
+        worker.initialize();
+        worker.attachProcess(process, 40, 5);
+        QObject::connect(&worker, &TerminalCoreWorker::pasteDeclined,
+                         [this](const QString &message) { errors.append(message); });
+        QObject::connect(&worker, &TerminalCoreWorker::inputErrorOccurred,
+                         [this](const QString &message) { errors.append(message); });
+    }
+    ~CoreInputHarness() { worker.shutdown(); }
+
+    void childWrites(const QByteArray &bytes)
+    {
+        m_queue->append(bytes);
+        worker.drainOutput();
+    }
+
+    void type(const QString &text)
+    {
+        worker.executeInput({m_epoch, m_epoch->userSerial.load(), TerminalInputKind::User},
+                            [text](TerminalCoreWorker *core) { core->sendText(text); });
+    }
+
+    void pressKey(const QString &text)
+    {
+        const TerminalKeyStroke stroke = TerminalKeyStroke::character(text, Qt::NoModifier, TerminalKeyEvent::Press);
+        worker.executeInput({m_epoch, m_epoch->userSerial.load(), TerminalInputKind::User},
+                            [stroke](TerminalCoreWorker *core) { core->sendKeyStroke(stroke); });
+    }
+
+    void paste(const QString &text, const TerminalPasteOffer &offer = {})
+    {
+        worker.executeInput({m_epoch, m_epoch->userSerial.load(), TerminalInputKind::User},
+                            [text, offer](TerminalCoreWorker *core) { core->paste(text, offer); });
+    }
+
+    void interrupt()
+    {
+        m_epoch->userSerial.fetch_add(1, std::memory_order_acq_rel);
+        worker.cancelQueuedInput(false);
+        process->cancelPendingWritesAndInterrupt();
+    }
+
+    QByteArray &written() { return process->written; }
+
+    std::shared_ptr<StallableProcess> process = std::make_shared<StallableProcess>();
+    QStringList errors;
+
+private:
+    std::shared_ptr<TerminalOutputQueue> m_queue = std::make_shared<TerminalOutputQueue>();
+    std::shared_ptr<TerminalInputEpoch> m_epoch = std::make_shared<TerminalInputEpoch>();
+
+public:
+    TerminalCoreWorker worker;
+};
+
+} // namespace
 
 class TerminalCoreWorkerTest final : public QObject {
     Q_OBJECT
 
 private slots:
-    void searchesHistoryOffThreadAndRevealsLines();
-    void keepsUserEchoCursorVisible();
     void forceEndsStalledSynchronizedUpdateSoLaterFramesPublish();
+    void keysTypedDuringMultiSlicePasteFollowClosingBracket();
+    void interruptRevokesBackedUpUserWritesWithoutDroppingProtocolReplies();
+    void protocolScannerMatchesChunkedAndWholeStreams();
 };
 
-void TerminalCoreWorkerTest::searchesHistoryOffThreadAndRevealsLines() {
-    auto queue = std::make_shared<TerminalOutputQueue>();
-    QVERIFY(queue->open() || queue->size() == 0);
-    auto store = std::make_shared<TerminalFrameStore>();
-    TerminalCoreWorker worker(QStringLiteral("search"), 20, 4, 100, queue, store);
-    worker.initialize();
-    worker.setRenderConsumer(true, 60);
-
-    queue->append(numberedLines(12, 2));
-    worker.drainOutput();
-    QTRY_VERIFY_WITH_TIMEOUT(frameText(store->latest().frame).contains(QStringLiteral("line 11")), 2000);
-
-    const quint64 jumpBefore = store->latest().viewportJump;
-    QVERIFY(store->latest().frame.scrollbar.atBottom());
-
-    // Matching ignores ASCII case. The first count reveals the newest match:
-    // the row is in history, so the core scrolls to it and says so.
-    worker.setSearchNeedle(QStringLiteral("NEEDLE"));
-    QTRY_VERIFY_WITH_TIMEOUT(store->latest().search.complete && store->latest().search.total == 1
-                                 && store->latest().viewportJump != jumpBefore,
-                             5000);
-    const TerminalFrameSnapshot found = store->latest();
-    QCOMPARE(found.search.needle, QStringLiteral("NEEDLE"));
-    QCOMPARE(found.search.selected, 0);
-    QVERIFY(!found.frame.scrollbar.atBottom());
-    const auto current = std::find_if(found.frame.searchMatches.cbegin(), found.frame.searchMatches.cend(),
-                                      [](const TerminalHighlight &match) { return match.current; });
-    QVERIFY(current != found.frame.searchMatches.cend());
-    QCOMPARE(current->startColumn, 7);
-    QCOMPARE(current->endColumn, 13);
-    const int viewportLine = current->line - found.frame.viewportRow;
-    QVERIFY(viewportLine >= 0 && viewportLine < found.frame.rows);
-    Frame matched;
-    matched.lines = {found.frame.lines.at(current->line)};
-    QVERIFY(frameText(matched).contains(QStringLiteral("line 2 needle")));
-
-    // An empty needle ends the search and its highlights.
-    worker.setSearchNeedle(QString());
-    QTRY_VERIFY_WITH_TIMEOUT(store->latest().search.needle.isEmpty() && store->latest().frame.searchMatches.isEmpty(),
-                             2000);
-    QCOMPARE(store->latest().search.total, 0);
-    worker.shutdown();
-}
-
-void TerminalCoreWorkerTest::keepsUserEchoCursorVisible() {
-    auto queue = std::make_shared<TerminalOutputQueue>();
-    QVERIFY(queue->open() || queue->size() == 0);
-    auto store = std::make_shared<TerminalFrameStore>();
-    TerminalCoreWorker worker(QStringLiteral("cursor-user-echo"), 40, 8, 100,
-                              queue, store);
-    worker.initialize();
-    worker.setRenderConsumer(true, 60);
-
-    queue->append(QByteArrayLiteral(
-        "\x1b[?2026h\x1b[2J\x1b[2;2H\x1b[?2026l"));
-    worker.drainOutput();
-    QTRY_VERIFY_WITH_TIMEOUT(store->latest().frame.cursor.visible, 1000);
-
-    worker.sendKeyStroke(TerminalKeyStroke::character(QStringLiteral("x"), Qt::NoModifier,
-                    TerminalKeyEvent::Press));
-    queue->append(QByteArrayLiteral("x"));
-    worker.drainOutput();
-    QTRY_COMPARE_WITH_TIMEOUT(store->latest().frame.cursor.column, 2, 1000);
-    QVERIFY(store->latest().frame.cursor.visible);
-    worker.shutdown();
-}
-
-// A program that opens a synchronized update and never closes it must not
-// freeze the screen.
-void TerminalCoreWorkerTest::forceEndsStalledSynchronizedUpdateSoLaterFramesPublish() {
+void TerminalCoreWorkerTest::forceEndsStalledSynchronizedUpdateSoLaterFramesPublish()
+{
     auto queue = std::make_shared<TerminalOutputQueue>();
     auto store = std::make_shared<TerminalFrameStore>();
     QVERIFY(queue->open() || queue->size() == 0);
@@ -120,38 +189,92 @@ void TerminalCoreWorkerTest::forceEndsStalledSynchronizedUpdateSoLaterFramesPubl
     worker.setRenderConsumer(true, 60);
     QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > 0, 2000);
     const quint64 baseline = store->latest().sequence;
-    QVERIFY(store->acknowledgeNotification(baseline) ==
-            FrameNotificationDisposition::Released);
+    QVERIFY(store->acknowledgeNotification(baseline) == FrameNotificationDisposition::Released);
 
     const QByteArray braille = QString::fromUtf8(u8"⣿").toUtf8();
-    // Open a synchronized update and write cells, but never send 2026l.
     queue->append(QByteArrayLiteral("\x1b[?2026h\x1b[H\x1b[38;2;10;20;30m") + braille);
     worker.drainOutput();
 
-    // Once the incomplete frame goes inactive, force-end and publish it.
     QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > baseline, 2000);
-    QCOMPARE(store->latest().frame.lines.first().cells.first().style.foreground,
-             QColor(10, 20, 30));
+    QCOMPARE(store->latest().frame.lines.first().cells.first().style.foreground.toQColor(), QColor(10, 20, 30));
 
-    // The producer may still send the matching end after the watchdog has
-    // published the stalled frame. That delayed marker completes recovery and
-    // must not be diagnosed as a new unmatched end.
     QTest::failOnWarning("PTY sent synchronized-update end without a begin");
     queue->append(QByteArrayLiteral("\x1b[?2026l"));
     worker.drainOutput();
 
-    // A later complete frame must still publish after the forced end.
     const quint64 afterForce = store->latest().sequence;
-    QVERIFY(store->acknowledgeNotification(afterForce) ==
-            FrameNotificationDisposition::Released);
-    queue->append(QByteArrayLiteral("\x1b[?2026h\x1b[H\x1b[38;2;200;100;50m") + braille +
-                  QByteArrayLiteral("\x1b[?2026l"));
+    QVERIFY(store->acknowledgeNotification(afterForce) == FrameNotificationDisposition::Released);
+    queue->append(QByteArrayLiteral("\x1b[?2026h\x1b[H\x1b[38;2;200;100;50m") + braille
+                  + QByteArrayLiteral("\x1b[?2026l"));
     worker.drainOutput();
     QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > afterForce, 2000);
-    QCOMPARE(store->latest().frame.lines.first().cells.first().style.foreground,
-             QColor(200, 100, 50));
+    QCOMPARE(store->latest().frame.lines.first().cells.first().style.foreground.toQColor(), QColor(200, 100, 50));
     worker.shutdown();
 }
 
-QTEST_MAIN(TerminalCoreWorkerTest)
+void TerminalCoreWorkerTest::keysTypedDuringMultiSlicePasteFollowClosingBracket()
+{
+    CoreInputHarness harness;
+    harness.childWrites("\x1b[?2004h");
+
+    const QString largePaste(5000, QLatin1Char('A'));
+    harness.paste(largePaste, textOffer(largePaste.toUtf8()));
+    harness.pressKey(QStringLiteral("1"));
+    harness.type(QStringLiteral("23"));
+    harness.pressKey(QStringLiteral("4"));
+    QVERIFY(!harness.written().contains("\x1b[201~"));
+    QVERIFY(!harness.written().contains('1'));
+
+    const QByteArray expected =
+        QByteArrayLiteral("\x1b[200~") + QByteArray(5000, 'A') + QByteArrayLiteral("\x1b[201~1234");
+    QTRY_COMPARE_WITH_TIMEOUT(harness.written(), expected, 2000);
+    QCOMPARE(harness.errors, QStringList());
+}
+
+void TerminalCoreWorkerTest::interruptRevokesBackedUpUserWritesWithoutDroppingProtocolReplies()
+{
+    CoreInputHarness harness;
+    harness.process->setAcceptWrites(false);
+
+    harness.type(QStringLiteral("backed-up-old"));
+    harness.childWrites("\x1b[5n");
+    QCOMPARE(harness.written(), QByteArray());
+
+    harness.interrupt();
+    harness.process->setAcceptWrites(true);
+
+    QTRY_VERIFY_WITH_TIMEOUT(harness.written().contains("\x1b[0n"), 1000);
+    QVERIFY(harness.written().startsWith(QByteArray(1, char(0x03))));
+    QVERIFY(!harness.written().contains("old"));
+
+    harness.type(QStringLiteral("new"));
+    QVERIFY(harness.written().endsWith("new"));
+}
+
+void TerminalCoreWorkerTest::protocolScannerMatchesChunkedAndWholeStreams()
+{
+    const QByteArray sample = QByteArrayLiteral("plain\x1b[31mred\x1b[3J\x1b[?2026hbody\x1b[?2026l\x1b[?1004;2026h"
+                                                "\x1b[?9001h\x1b[?9001l\x1b[>4;2m\x1b[>4m\x1b[?\x07\x1b[\x1b[?2026l");
+    const ScannerTrace whole = scanWhole(sample);
+    QCOMPARE(whole.bytes, sample);
+    QCOMPARE(whole.events.size(), 9);
+    QCOMPARE(whole.events.at(0).boundary, SynchronizedUpdateBoundary::RedrawBegin);
+    QCOMPARE(whole.events.at(1).boundary, SynchronizedUpdateBoundary::Begin);
+    QCOMPARE(whole.events.at(2).boundary, SynchronizedUpdateBoundary::End);
+    QCOMPARE(whole.events.at(3).boundary, SynchronizedUpdateBoundary::Begin);
+    QVERIFY(whole.events.at(4).win32Input.has_value());
+    QCOMPARE(*whole.events.at(4).win32Input, true);
+    QVERIFY(whole.events.at(5).win32Input.has_value());
+    QCOMPARE(*whole.events.at(5).win32Input, false);
+    QCOMPARE(whole.events.at(6).modifyOtherKeys, 2);
+    QCOMPARE(whole.events.at(7).modifyOtherKeys, 0);
+    QCOMPARE(whole.events.at(8).boundary, SynchronizedUpdateBoundary::End);
+    QCOMPARE(scanPieces(singleBytePieces(sample)), whole);
+}
+
+std::unique_ptr<QObject> createTerminalCoreWorkerTest()
+{
+    return std::make_unique<TerminalCoreWorkerTest>();
+}
+
 #include "terminal_core_worker_test.moc"

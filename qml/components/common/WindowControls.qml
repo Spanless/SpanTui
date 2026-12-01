@@ -2,13 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Caption actions live in the frosted title bar, not on the window rim.
-// Compact ChromeButton squares match the left tool cluster.
-// All three stay Qt-interactive (HTCLIENT) — no HTMAXBUTTON, so Win11 Snap
-// Layouts flyout does not steal maximize.
-// Uses the WindowChrome singleton: only the workspace window (Main.qml),
-// which provides it, shows these controls, and only where the system does
-// not draw its own (WindowChrome.systemCaptionButtons).
+// Keep HTCLIENT (no HTMAXBUTTON) so Win11 Snap Layouts flyout does not steal maximize.
 Row {
     id: root
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)

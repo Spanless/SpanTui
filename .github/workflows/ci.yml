@@ -1,7 +1,7 @@
 name: CI
 
-# Every pull request is tested here, each in its own run, and `windows` is the
-# required status check; nobody waits for anyone else's run.
+# Every pull request is tested here, each in its own run, and `windows` and
+# `macos` are the required status checks; nobody waits for anyone else's run.
 # - A pull request into dev runs the core tests plus the tests its changes
 #   touch (dev ci --core).
 # - Every other run is the full suite: the run after a merge into dev, which
@@ -9,9 +9,7 @@ name: CI
 #   one merge, and keeps dev's compiler cache warm for the pull requests that
 #   branch from it; dev -> master normally reuses that result.
 # A tree that already passed is not tested again (see the `reuse` job).
-# A push to master (the merge of the dev -> master pull request) is a
-# release: once it is tested, the `release` job packages, signs and publishes
-# it (dev release). Policy: docs/workflow/release.md.
+# Push to master packages, signs, and publishes vX.Y.Z (docs/dev.md).
 # Actions are pinned to commit SHAs (the tag in the trailing comment);
 # Dependabot proposes updates (.github/dependabot.yml). Tool versions come
 # from tools/toolchain-versions.json.
@@ -135,19 +133,11 @@ jobs:
       # The build scripts would otherwise move compiles to a server of the
       # repository's own (port, cache folder) and miss the restored cache.
       SPANTUI_SCCACHE: external
-      # CI never needs debug info; without it objects, the cache archive and
-      # links are much smaller (docs/workflow/build.md).
+      # Omit debug info on CI for smaller objects, cache archive, and faster links (docs/dev.md).
       SPANTUI_DEBUG_INFO: 'OFF'
-      # sccache caches compiles, not links: with GNU ld, linking the test
-      # executables against the static project libraries took more than half
-      # of the run. The build scripts find ld.lld in the LLVM the runner image
-      # preinstalls (configure prints "Linker: lld").
+      # sccache caches compiles, not links; ld.lld (runner LLVM) cuts link time.
       SPANTUI_LINKER: lld
-      # rcc writes each file's modification time into the generated qrc
-      # sources, and a fresh checkout has new times every run, so those
-      # objects (the font resource alone compiles 10-16 s) never hit the
-      # compiler cache. A constant time (2000-01-01) makes them reproducible.
-      # Test runs only: the release job builds without it.
+      # Pin rcc mtime (2000-01-01) so generated qrc objects hit sccache across checkouts; release omits it.
       QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
     steps:
       # Two commits deep: a core run diffs the tested merge against its first
@@ -306,6 +296,133 @@ jobs:
         with:
           path: ${{ runner.temp }}\sccache
           key: sccache-windows-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Apple Silicon: a Debug build and the whole suite (a dozen targets, under
+  # a minute), so no core/affected split. The static checks are
+  # platform-neutral and stay in the Windows job; a docs-only change skips
+  # this job. macOS builds are not signed or released.
+  macos:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.reuse.outputs.docs_only != 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      SCCACHE_CACHE_SIZE: 1G
+      SCCACHE_IDLE_TIMEOUT: '0'
+      QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The repository ships the Windows libghostty-vt only; macOS links one
+      # built from the commit docs/legal/libghostty-vt.md records, with the
+      # pinned Zig, cached per commit and Zig version.
+      - name: Read the pinned tool versions
+        id: versions
+        shell: bash
+        run: |
+          echo "sccache=$(jq -r .sccache tools/toolchain-versions.json)" >> "$GITHUB_OUTPUT"
+          echo "zig=$(jq -r .zig tools/toolchain-versions.json)" >> "$GITHUB_OUTPUT"
+          commit=$(grep -oE '[0-9a-f]{40}' docs/legal/libghostty-vt.md | head -1)
+          [ -n "$commit" ] || { echo '::error::No libghostty-vt commit in docs/legal/libghostty-vt.md'; exit 1; }
+          echo "ghostty=$commit" >> "$GITHUB_OUTPUT"
+          echo "ghostty_dir=$RUNNER_TEMP/libghostty-vt" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Qt
+        uses: ./.github/actions/setup-qt
+
+      - name: Restore libghostty-vt
+        id: ghostty
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.versions.outputs.ghostty_dir }}
+          key: libghostty-vt-aarch64-macos-${{ steps.versions.outputs.ghostty }}-zig${{ steps.versions.outputs.zig }}
+
+      - name: Set up Zig
+        if: steps.ghostty.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.versions.outputs.zig }}
+          use-cache: false
+
+      - name: Build libghostty-vt
+        if: steps.ghostty.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          COMMIT: ${{ steps.versions.outputs.ghostty }}
+          OUT: ${{ steps.versions.outputs.ghostty_dir }}
+        run: |
+          src="$RUNNER_TEMP/ghostty"
+          git init --quiet "$src"
+          git -C "$src" fetch --quiet --depth 1 https://github.com/ghostty-org/ghostty "$COMMIT"
+          git -C "$src" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+          (cd "$src" && zig build -Demit-lib-vt -Demit-xcframework=false \
+            -Dtarget=aarch64-macos -Doptimize=ReleaseFast --prefix "$OUT")
+          test -f "$OUT/lib/libghostty-vt.a"
+          diff -rq "$OUT/include/ghostty" src/terminal/vendor/libghostty-vt/include/ghostty ||
+            echo '::warning::Built libghostty-vt headers differ from src/terminal/vendor/libghostty-vt/include'
+
+      - name: Save libghostty-vt
+        if: steps.ghostty.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.versions.outputs.ghostty_dir }}
+          key: libghostty-vt-aarch64-macos-${{ steps.versions.outputs.ghostty }}-zig${{ steps.versions.outputs.zig }}
+
+      - name: Install Ninja
+        shell: bash
+        run: command -v ninja >/dev/null || brew install --quiet ninja
+
+      # Same archive scheme as the Windows job, under its own key prefix.
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sccache-macos-
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v${{ steps.versions.outputs.sccache }}
+          disable_annotations: true
+
+      - name: Start sccache
+        shell: bash
+        run: |
+          echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" "$SCCACHE_PATH" --start-server
+          "$SCCACHE_PATH" --show-stats
+
+      # SPANTUI_SCCACHE=external makes CMake launch sccache directly (the
+      # depfile-rewriting launcher is for local worktrees).
+      - name: Build and tests
+        shell: bash
+        env:
+          SPANTUI_SCCACHE: external
+          GHOSTTY_LIB: ${{ steps.versions.outputs.ghostty_dir }}/lib/libghostty-vt.a
+        run: |
+          export PATH="$(dirname "$SCCACHE_PATH"):$PATH"
+          cmake -S . -B target/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_PREFIX_PATH="$SPANTUI_QT_ROOT" \
+            -DSPANTUI_LIBGHOSTTY_VT_LIBRARY="$GHOSTTY_LIB" \
+            -DSPANTUI_DEBUG_INFO=OFF
+          cmake --build target/build
+          ctest --test-dir target/build --output-on-failure --timeout 300
+
+      - name: Compiler cache statistics
+        if: always()
+        shell: bash
+        run: '"$SCCACHE_PATH" --stop-server || true'
+
+      - name: Save the compiler cache
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-macos-${{ github.run_id }}-${{ github.run_attempt }}
 
   # A push to master is the merge of a dev -> master pull request, whose
   # version already passed the `version` job: once the commit is tested here

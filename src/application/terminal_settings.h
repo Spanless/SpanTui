@@ -16,10 +16,6 @@ namespace span::application {
 class AppearanceSettings;
 class SettingsStore;
 
-// Terminal preferences (QML singleton `TerminalSettings`). Color schemes:
-// one active scheme per surface (dark/light) plus the user-managed
-// collection; each scheme owns the terminal surfaces and the UI paper.
-// surfaceColors resolves the slot for the current effective theme.
 class TerminalSettings final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString colorSchemeDark READ colorSchemeDark WRITE setColorSchemeDark NOTIFY appearanceChanged FINAL)
@@ -29,23 +25,17 @@ class TerminalSettings final : public QObject {
     Q_PROPERTY(int refreshRate READ refreshRate WRITE setRefreshRate NOTIFY appearanceChanged FINAL)
     Q_PROPERTY(bool terminateOnTileClose READ terminateOnTileClose WRITE setTerminateOnTileClose NOTIFY
                    closePreferenceChanged FINAL)
-    // Shell profile choices as stored: {"default": id, "arguments": {id: text},
-    // "custom": [{id, name, executable, arguments}]}. ShellProfileRegistry
-    // owns their meaning and validation.
     Q_PROPERTY(QVariantMap shellProfiles READ shellProfiles NOTIFY shellProfilesChanged FINAL)
 
 public:
     TerminalSettings(SettingsStore *store, const AppearanceSettings *appearance, QObject *parent = nullptr);
 
-    // Reads every key from the store; call once after it opened.
     void load();
 
     QString colorSchemeDark() const { return m_colorSchemeDark; }
     QString colorSchemeLight() const { return m_colorSchemeLight; }
     QVariantMap surfaceColors() const;
-    // Fully resolved scheme for the currently active surface.
     span::terminal::TerminalColorScheme activeColorScheme() const;
-    // Built-in (builtIn = true) plus user schemes, in display order.
     Q_INVOKABLE QVariantList colorSchemes() const;
     Q_INVOKABLE QVariantMap colorScheme(const QString &name) const;
     Q_INVOKABLE bool saveColorScheme(const QString &name, const QVariantMap &scheme);
@@ -63,7 +53,6 @@ public:
     void setShellProfiles(const QVariantMap &value);
 
 signals:
-    // Colors (including an effective theme flip), cursor style, refresh rate.
     void appearanceChanged();
     void colorSchemesChanged();
     void closePreferenceChanged();
@@ -87,4 +76,4 @@ private:
     QVariantMap m_shellProfiles;
 };
 
-} // namespace span::application
+}

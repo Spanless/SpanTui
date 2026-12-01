@@ -2,6 +2,8 @@
 
 #include <QTest>
 
+#include <memory>
+
 class MarkdownNetworkPolicyTest final : public QObject {
     Q_OBJECT
 
@@ -14,7 +16,8 @@ private slots:
     void classifiesResolvedAddresses();
 };
 
-void MarkdownNetworkPolicyTest::rejectsUnsafeUrls_data() {
+void MarkdownNetworkPolicyTest::rejectsUnsafeUrls_data()
+{
     QTest::addColumn<QUrl>("url");
     const auto row = [](const char *name, const char *url) {
         QTest::newRow(name) << QUrl(QString::fromLatin1(url));
@@ -46,17 +49,18 @@ void MarkdownNetworkPolicyTest::rejectsUnsafeUrls_data() {
     row("relative", "images/a.png");
 }
 
-void MarkdownNetworkPolicyTest::rejectsUnsafeUrls() {
+void MarkdownNetworkPolicyTest::rejectsUnsafeUrls()
+{
     QFETCH(QUrl, url);
     QVERIFY(!MarkdownNetworkPolicy::isUrlAllowed(url));
 }
 
-void MarkdownNetworkPolicyTest::acceptsPublicUrls_data() {
+void MarkdownNetworkPolicyTest::acceptsPublicUrls_data()
+{
     QTest::addColumn<QUrl>("url");
     const auto row = [](const char *name, const char *url) {
         QTest::newRow(name) << QUrl(QString::fromLatin1(url));
     };
-    // Host names pass here; their resolved addresses are checked separately.
     row("public-host", "https://example.test/a.png");
     row("public-host-port", "https://example.test:8443/a.png");
     row("local-is-only-a-suffix", "https://notlocal.test/a.png");
@@ -65,14 +69,14 @@ void MarkdownNetworkPolicyTest::acceptsPublicUrls_data() {
     row("public-v6", "https://[2606:4700::1111]/a.png");
 }
 
-void MarkdownNetworkPolicyTest::acceptsPublicUrls() {
+void MarkdownNetworkPolicyTest::acceptsPublicUrls()
+{
     QFETCH(QUrl, url);
     QVERIFY(MarkdownNetworkPolicy::isUrlAllowed(url));
 }
 
-void MarkdownNetworkPolicyTest::classifiesResolvedAddresses_data() {
-    // The loader pins every DNS answer through isPublicAddress, so this is
-    // the boundary that stops a public name resolving to an internal host.
+void MarkdownNetworkPolicyTest::classifiesResolvedAddresses_data()
+{
     QTest::addColumn<QString>("address");
     QTest::addColumn<bool>("isPublic");
     const auto row = [](const char *address, bool isPublic) {
@@ -85,7 +89,6 @@ void MarkdownNetworkPolicyTest::classifiesResolvedAddresses_data() {
     row("10.255.255.255", false);
     row("169.254.169.254", false);
     row("255.255.255.255", false);
-    // Range edges: the address inside the block and its outside neighbour.
     row("100.63.255.255", true);
     row("100.64.0.0", false);
     row("100.127.255.255", false);
@@ -110,14 +113,14 @@ void MarkdownNetworkPolicyTest::classifiesResolvedAddresses_data() {
     row("fc00::1", false);
     row("fdff:ffff::1", false);
     row("2606:4700::1111", true);
-    // IPv4-mapped IPv6 must be judged as the IPv4 address it carries.
     row("::ffff:127.0.0.1", false);
     row("::ffff:169.254.169.254", false);
     row("::ffff:172.16.0.1", false);
     row("::ffff:8.8.8.8", true);
 }
 
-void MarkdownNetworkPolicyTest::classifiesResolvedAddresses() {
+void MarkdownNetworkPolicyTest::classifiesResolvedAddresses()
+{
     QFETCH(QString, address);
     QFETCH(bool, isPublic);
     const QHostAddress host(address);
@@ -125,5 +128,11 @@ void MarkdownNetworkPolicyTest::classifiesResolvedAddresses() {
     QCOMPARE(MarkdownNetworkPolicy::isPublicAddress(host), isPublic);
 }
 
-QTEST_GUILESS_MAIN(MarkdownNetworkPolicyTest)
+namespace spantui::test {
+std::unique_ptr<QObject> createMarkdownNetworkPolicyTest()
+{
+    return std::make_unique<MarkdownNetworkPolicyTest>();
+}
+} // namespace spantui::test
+
 #include "markdown_network_policy_test.moc"

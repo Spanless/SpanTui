@@ -1,7 +1,3 @@
-// TerminalView input: keys, shortcuts, the clipboard, mouse selection and
-// links, the wheel, and the input method. Rendering and the frame pipeline
-// are in terminal_view.cpp.
-
 #include "terminal/render/terminal_view.h"
 
 #include "terminal/render/terminal_ime_anchor_resolver.h"
@@ -38,12 +34,7 @@ namespace span::terminal {
 
 namespace {
 
-// angleDelta units per wheel notch.
 constexpr qreal kWheelNotchDelta = 120.0;
-// Wheel acceleration: notches closer than kWheelFastMs apart build up to
-// kWheelFastMaxVelocity, closer than kWheelSteadyMs to
-// kWheelSteadyMaxVelocity; slower notches decay. A pause longer than
-// kWheelResetMs or a reversal starts over at 1.
 constexpr qint64 kWheelResetMs = 200;
 constexpr qint64 kWheelFastMs = 60;
 constexpr qreal kWheelFastBoost = 0.6;
@@ -53,14 +44,12 @@ constexpr qreal kWheelSteadyBoost = 0.25;
 constexpr qreal kWheelSteadyMaxVelocity = 3.0;
 constexpr qreal kWheelDecay = 0.2;
 
-// The link under `column`: an OSC 8 hyperlink, else a plain http(s) URL in
-// the row's text. A wide glyph's continuation cell belongs to its glyph.
 QString linkInLine(const Line &line, int column)
 {
     if (column < 0 || column >= line.cells.size()) return {};
     int owner = column;
-    while (owner > 0 && line.cells.at(owner).continuation) --owner;
-    const QString explicitLink = line.cells.at(owner).style.hyperlink;
+    while (owner > 0 && line.cells.at(owner).continuation()) --owner;
+    const QString explicitLink = line.cellHyperlink(owner);
     if (!explicitLink.isEmpty()) return explicitLink;
 
     QString text;
@@ -68,13 +57,17 @@ QString linkInLine(const Line &line, int column)
     QVector<int> ends(line.cells.size());
     for (int index = 0; index < line.cells.size(); ++index) {
         const Cell &cell = line.cells.at(index);
-        if (cell.continuation) {
+        if (cell.continuation()) {
             starts[index] = index > 0 ? starts.at(index - 1) : int(text.size());
             ends[index] = index > 0 ? ends.at(index - 1) : int(text.size());
             continue;
         }
         starts[index] = int(text.size());
-        text += cell.text.isEmpty() ? QStringLiteral(" ") : cell.text;
+        if (cell.isEmptyText()) {
+            text.append(QLatin1Char(' '));
+        } else {
+            line.appendCellText(index, text);
+        }
         ends[index] = int(text.size());
     }
     static const QRegularExpression urlPattern(QStringLiteral(R"(\bhttps?://[^\s<>\"']+)"),
@@ -115,9 +108,6 @@ void TerminalView::setApplicationBindings(const QVariantMap &bindings)
 
 bool TerminalView::handleShortcut(QKeyEvent *event)
 {
-    // Every bound action whose condition holds runs (copy needs a selection,
-    // prompt navigation needs OSC 133 marks). When none applies the chord
-    // stays an ordinary key, so copy bound to Ctrl+C still interrupts.
     QStringList applicable;
     for (const QString &action : TerminalInputRouting::shortcutActions(event, m_shortcutTable)) {
         const bool promptAction = action == kActionPreviousPrompt || action == kActionNextPrompt;
@@ -175,7 +165,6 @@ QStringList localFiles(const QMimeData *mime)
     return files;
 }
 
-// The clipboard's own PNG when it has one, else its image encoded as PNG.
 QByteArray clipboardPng(const QMimeData *mime)
 {
     const QString png = QString(span::terminal::kPasteMimePng);
@@ -205,8 +194,6 @@ void TerminalView::pasteClipboard()
     noteCursorHoldRestart();
 }
 
-// A drop is typed text, never a paste event (as in Ghostty and kitty):
-// files become quoted paths, anything else its text.
 bool TerminalView::acceptsDrop(const QMimeData *mime) const
 {
     return ownsRenderConsumer() && m_session->running() && mime
@@ -264,9 +251,7 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
         event->ignore();
         return;
     }
-    // AltGr chords carry Ctrl+Alt but produce layout characters, so they are
-    // never shortcuts. Shortcuts also work on an exited session: its history
-    // stays readable.
+    // Skip shortcuts on AltGr (produces layout chars); allow shortcuts on exited sessions.
     if (!m_imeComposition.active() && !m_altGrActive && !TerminalInputRouting::identifiesAltGr(event)
         && handleShortcut(event)) {
         return;
@@ -276,8 +261,7 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
         return;
     }
 
-    // While IME is composing, let Qt deliver inputMethodEvent only — do not
-    // also forward the underlying latin keys to the PTY.
+    // Suppress raw key events while IME is composing.
     if (m_imeComposition.active()) {
         event->accept();
         return;
@@ -293,8 +277,7 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
     const std::optional<TerminalKeyStroke> stroke = TerminalInputRouting::translateKey(
         event, m_altGrActive, event->isAutoRepeat() ? TerminalKeyEvent::Repeat : TerminalKeyEvent::Press);
     const Qt::KeyboardModifiers modifiers = stroke ? stroke->modifiers : Qt::NoModifier;
-    // Plain Ctrl+C copies a selection, otherwise it is immediate
-    // foreground-process input. It is fixed, not a configurable shortcut.
+    // Plain Ctrl+C is fixed (copy selection or interrupt), never a configurable shortcut.
     if (TerminalInputRouting::isPlainCtrlC(event, modifiers)) {
         if (event->isAutoRepeat()) {
             event->accept();
@@ -305,8 +288,6 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
             event->accept();
             return;
         }
-        // Send one raw ETX for each deliberate physical press. The foreground
-        // application owns any cancel/exit confirmation policy.
         clearSelection();
         m_session->interrupt();
         noteCursorHoldRestart();
@@ -333,8 +314,7 @@ void TerminalView::keyReleaseEvent(QKeyEvent *event)
     }
     const bool altGrRelease = TerminalInputRouting::identifiesAltGr(event);
     if (!m_forwardedKeys.remove(TerminalInputRouting::physicalKey(event))) {
-        // Whoever took the press owns the release; the child never saw the
-        // key go down, so it must not see it come up.
+        // Only forward key releases for presses that actually reached the session.
         if (altGrRelease) {
             m_altGrActive = false;
             event->accept();
@@ -347,7 +327,6 @@ void TerminalView::keyReleaseEvent(QKeyEvent *event)
         TerminalInputRouting::translateKey(event, m_altGrActive, TerminalKeyEvent::Release);
     if (altGrRelease) m_altGrActive = false;
     if (!stroke) {
-        // Nothing was forwarded: let the key release propagate to QML shortcuts.
         event->ignore();
         return;
     }
@@ -386,7 +365,6 @@ void TerminalView::mousePressEvent(QMouseEvent *event)
         event->accept();
         return;
     }
-    // The core counts repeated presses into word and line selection.
     sendSelectionEvent(TerminalSelectionEvent::Kind::Press, event);
     m_selecting = true;
     event->accept();
@@ -396,7 +374,6 @@ void TerminalView::mouseDoubleClickEvent(QMouseEvent *event)
 {
     finishImeComposition();
     if (useLocalMouse(event) && event->button() == Qt::LeftButton) {
-        // The second press already reached the core as a repeated click.
         event->accept();
         return;
     }
@@ -417,7 +394,6 @@ void TerminalView::mouseMoveEvent(QMouseEvent *event)
             return;
         }
         m_pressedLink.clear();
-        // Dragging off a link selects from where it was pressed.
         QMouseEvent press(QEvent::MouseButtonPress, m_linkPressPosition, event->scenePosition(),
                           event->globalPosition(), Qt::LeftButton, Qt::LeftButton, event->modifiers());
         sendSelectionEvent(TerminalSelectionEvent::Kind::Press, &press);
@@ -465,8 +441,6 @@ void TerminalView::wheelEvent(QWheelEvent *event)
     const qreal angleRows = qreal(event->angleDelta().y()) / kWheelNotchDelta;
     const qreal pixelRows = qreal(event->pixelDelta().y()) / std::max<qreal>(1.0, m_fontSet.cellHeight());
     if (qFuzzyIsNull(angleRows) && qFuzzyIsNull(pixelRows)) {
-        // A tilt wheel or a sideways touchpad swipe reaches a mouse-reporting
-        // child as buttons 6/7; the view itself never scrolls sideways.
         const qreal angleColumns = qreal(event->angleDelta().x()) / kWheelNotchDelta;
         const qreal pixelColumns = qreal(event->pixelDelta().x()) / std::max<qreal>(1.0, m_fontSet.cellWidth());
         if ((qFuzzyIsNull(angleColumns) && qFuzzyIsNull(pixelColumns)) || useLocalMouse(event)) {
@@ -477,18 +451,16 @@ void TerminalView::wheelEvent(QWheelEvent *event)
         const int steps = int(std::trunc(m_protocolWheelColumnRemainder));
         m_protocolWheelColumnRemainder -= steps;
         const TerminalViewportCell point = liveCellAt(event->position());
-        // Qt reports a leftward tilt as a positive x delta.
         const TerminalMouseButton button = steps > 0 ? TerminalMouseButton::WheelLeft : TerminalMouseButton::WheelRight;
+        const int modifiers = int(TerminalInputRouting::physicalMouseModifiers(event->modifiers()));
         for (int index = 0; index < std::abs(steps); ++index) {
-            m_session->sendMouseButton(int(button), true, point.row, point.column, int(event->modifiers()));
+            m_session->sendMouseButton(int(button), true, point.row, point.column, modifiers);
         }
         event->accept();
         return;
     }
 
     if (!useLocalMouse(event)) {
-        // Terminal mouse reporting is protocol-scaled, not desktop preference
-        // scaled: one physical notch produces one WheelUp/WheelDown report.
         m_protocolWheelStepRemainder += !qFuzzyIsNull(angleRows) ? angleRows : pixelRows;
         const int steps = int(std::trunc(m_protocolWheelStepRemainder));
         if (steps == 0) {
@@ -498,8 +470,9 @@ void TerminalView::wheelEvent(QWheelEvent *event)
         m_protocolWheelStepRemainder -= steps;
         const TerminalViewportCell point = liveCellAt(event->position());
         const TerminalMouseButton button = steps > 0 ? TerminalMouseButton::WheelUp : TerminalMouseButton::WheelDown;
+        const int modifiers = int(TerminalInputRouting::physicalMouseModifiers(event->modifiers()));
         for (int index = 0; index < std::abs(steps); ++index) {
-            m_session->sendMouseButton(int(button), true, point.row, point.column, int(event->modifiers()));
+            m_session->sendMouseButton(int(button), true, point.row, point.column, modifiers);
         }
         event->accept();
         return;
@@ -518,9 +491,6 @@ void TerminalView::wheelEvent(QWheelEvent *event)
     }
 
     if (frame().alternateScreen && !event->modifiers().testFlag(Qt::ShiftModifier)) {
-        // Alternate scroll mode, as in xterm and Windows Terminal: a pager or
-        // editor on the alternate screen without mouse reporting gets cursor
-        // keys, since that screen has no history to scroll.
         m_wheelStepRemainder += rows;
         const int keyRows = int(std::trunc(m_wheelStepRemainder));
         m_wheelStepRemainder -= keyRows;
@@ -536,16 +506,12 @@ void TerminalView::wheelEvent(QWheelEvent *event)
         event->accept();
         return;
     }
-    // Positive rows scroll toward history. At an end of the range the event
-    // is left to the parent.
     if (rows > 0 ? m_scroll.top() <= double(m_scroll.firstLine()) && !m_scroll.animating()
                  : m_scroll.atBottom() && !m_scroll.animating()) {
         event->ignore();
         return;
     }
     if (precise) {
-        // A touchpad already delivers smooth pixel deltas; easing them again
-        // would lag behind the fingers.
         if (m_scroll.scrollTo(m_scroll.top() - rows)) handleScrollMoved();
         event->accept();
         return;
@@ -567,9 +533,6 @@ void TerminalView::wheelEvent(QWheelEvent *event)
     rows *= m_wheelVelocity;
 
     if (m_scroll.animateBy(-rows, m_scrollClock.elapsed())) handleScrollMoved();
-    // The window advances the animation once per frame from here on. A notch
-    // during a running animation asks for a frame too, in case none is
-    // scheduled.
     if (m_scroll.animating() && window()) window()->update();
     event->accept();
 }
@@ -586,8 +549,7 @@ void TerminalView::inputMethodEvent(QInputMethodEvent *event)
     const bool hasCommit = !commit.isEmpty();
     const bool hasPreedit = !preedit.isEmpty();
 
-    // Commit and preedit are independent: Windows IMEs can partially commit
-    // one segment while returning a new composition in the same event.
+    // Windows IME can commit one segment and open a new preedit in the same event.
     if (hasCommit) {
         clearSelection();
         m_session->sendText(commit);
@@ -607,10 +569,7 @@ void TerminalView::inputMethodEvent(QInputMethodEvent *event)
 QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const
 {
     if (query == Qt::ImEnabled) {
-        // Qt reads this only on focus changes and explicit updates, and on
-        // Windows detaches the IME from the window while it is false (IME
-        // hotkeys such as Ctrl+Space then reach the child as keys). Every
-        // change of its inputs must be announced with update(ImEnabled).
+        // Qt caches ImEnabled; Windows detaches IME while false so Ctrl+Space reaches child—always notify on change.
         return ownsRenderConsumer() && m_session->running();
     }
     if (query == Qt::ImHints) {
@@ -632,8 +591,6 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const
     if (query == Qt::ImAnchorRectangle) {
         return inputMethodQuery(Qt::ImCursorRectangle);
     }
-    // Surrounding line text lets the OS IME place the candidate window and
-    // avoid overlapping the already-committed characters after the caret.
     if (query == Qt::ImCursorPosition || query == Qt::ImAnchorPosition || query == Qt::ImSurroundingText
         || query == Qt::ImCurrentSelection || query == Qt::ImAbsolutePosition || query == Qt::ImTextBeforeCursor
         || query == Qt::ImTextAfterCursor) {
@@ -644,15 +601,17 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const
         if (cursor && cursor->row >= 0 && cursorLine < frame().lines.size()) {
             const Line &line = frame().lines.at(cursorLine);
             int column = 0;
-            for (const Cell &cell : line.cells) {
-                if (cell.width <= 0) {
+            for (int i = 0; i < line.cells.size(); ++i) {
+                const Cell &cell = line.cells.at(i);
+                if (cell.width() <= 0) {
                     continue;
                 }
+                const qsizetype before = lineText.size();
+                line.appendCellText(i, lineText);
                 if (column < cursor->column) {
-                    cursorInLine += cell.text.size();
+                    cursorInLine += int(lineText.size() - before);
                 }
-                lineText += cell.text;
-                column += std::max(1, cell.width);
+                column += std::max(1, cell.width());
             }
             cursorInLine = std::clamp(cursorInLine, 0, int(lineText.size()));
         }
@@ -748,7 +707,6 @@ TerminalView::GridPoint TerminalView::pointAt(const QPointF &position) const
 {
     const double top = m_scroll.top();
     const double first = std::floor(top);
-    // Drawn rows start a fraction of a row above the top edge.
     const qreal y = position.y() + (top - first) * cellHeight();
     const int drawnRows = frame().rows + (top > first ? 1 : 0);
     const int row = std::clamp(int(std::floor(y / cellHeight())), 0, std::max(0, drawnRows - 1));
@@ -769,7 +727,6 @@ QString TerminalView::selectedText() const
 
 void TerminalView::clearSelection()
 {
-    // The highlight goes with the core's next frame.
     if (hasSelection() && ownsRenderConsumer()) m_session->clearSelection(m_renderConsumerToken);
 }
 
@@ -783,8 +740,6 @@ void TerminalView::sendSelectionEvent(TerminalSelectionEvent::Kind kind, QMouseE
     selection.row = int(point.row - offset);
     selection.column = point.column;
     selection.offset = offset;
-    // Surface pixels of the frame's viewport, which may sit apart from the
-    // local scroll position while the core catches up.
     selection.x = event->position().x();
     selection.y = event->position().y() + (m_scroll.top() - double(offset)) * cellHeight();
     selection.timeMs = qint64(event->timestamp());
@@ -802,18 +757,17 @@ void TerminalView::forwardMouse(QMouseEvent *event, bool pressed)
 {
     if (!ownsRenderConsumer()) return;
     const TerminalViewportCell point = liveCellAt(event->position());
+    const int modifiers = int(TerminalInputRouting::physicalMouseModifiers(event->modifiers()));
     if (event->button() == Qt::NoButton) {
-        m_session->sendMouseMove(point.row, point.column, int(event->modifiers()));
+        m_session->sendMouseMove(point.row, point.column, modifiers);
         return;
     }
     const TerminalMouseButton button = TerminalInputRouting::mouseButton(event->button());
     if (event->button() != Qt::LeftButton && event->button() != Qt::RightButton
         && event->button() != Qt::MiddleButton) {
-        // Extra buttons have no terminal mouse encoding; never report them as
-        // a left click.
         return;
     }
-    m_session->sendMouseButton(int(button), pressed, point.row, point.column, int(event->modifiers()));
+    m_session->sendMouseButton(int(button), pressed, point.row, point.column, modifiers);
 }
 
 QString TerminalView::linkAt(const GridPoint &point) const
@@ -829,11 +783,11 @@ QString TerminalView::linkAtCell(int row, int column) const
 
 void TerminalView::hoverMoveEvent(QHoverEvent *event)
 {
-    // The hand only over a link, even while the child takes mouse reports.
     setCursor(linkAt(pointAt(event->position())).isEmpty() ? Qt::IBeamCursor : Qt::PointingHandCursor);
     if (!useLocalMouse(event) && m_session) {
         const TerminalViewportCell point = liveCellAt(event->position());
-        m_session->sendMouseMove(point.row, point.column, int(event->modifiers()));
+        m_session->sendMouseMove(point.row, point.column,
+                                 int(TerminalInputRouting::physicalMouseModifiers(event->modifiers())));
     }
     event->accept();
 }

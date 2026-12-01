@@ -3,8 +3,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import SpanTui
 
-// `model` entries: {key, text?, iconName?, tip?}. multiSelect keeps its own
-// checkedKeys, hides the thumb and reports toggled(key, on).
 Item {
     id: root
 
@@ -12,17 +10,12 @@ Item {
     property var current
     property bool multiSelect: false
     property var checkedKeys: []
-    // "sm" | "md" — cell height tier; sm serves dense tool strips.
     property string size: "md"
-    // "sunken" (standard sunken track + raised thumb) | "subtle" (quiet flat
-    // track + flat soft thumb for header bars).
     property string tone: "sunken"
-    // Optional explicit width for icon-only cells (0 keeps square cells).
     property real iconCellWidth: 0
     signal picked(var key)
     signal toggled(var key, bool checked)
 
-    // Gap between the track edge and the thumbs; keeps them concentric.
     readonly property real trackPad: Theme.thumbInset
     readonly property int count: model.length
     readonly property bool subtle: tone === "subtle"
@@ -33,8 +26,6 @@ Item {
     readonly property bool reduceMotion: Appearance.reduceMotion
 
     implicitHeight: size === "sm" ? Theme.sizeSm : Theme.sizeMd
-    // Natural width: square icon cells + text cells at content width, so
-    // tool-strip placements without a fill slot don't collapse to zero.
     implicitWidth: segmentRow.implicitWidth + trackPad * 2
 
     function entryOf(d) {
@@ -64,22 +55,16 @@ Item {
         fillBottomColor: fillTopColor
     }
 
-    // Tracks the real cell (icon segments are square). Depends on
-    // segments.count: itemAt() is null until the Repeater is done, and the
-    // binding would never re-run.
+    // Depend on segments.count: itemAt() is null until Repeater finishes populating.
     readonly property var currentCell: (root.currentIndex >= 0
                                         && segments.count > root.currentIndex)
                                        ? segments.itemAt(root.currentIndex)
                                        : null
-    // Slide animations stay off until the indicator has landed once — the
-    // first placement snaps instead of flying in from the track edge.
     property bool indicatorArmed: false
     Component.onCompleted: Qt.callLater(function() { root.indicatorArmed = true })
 
     CrispSurface {
         id: indicator
-        // Hover paints no surface (the platform convention): only the
-        // hovered label darkens, so the thumb is the one shape on the track.
         visible: !root.multiSelect && root.currentCell !== null
         x: root.currentCell ? root.trackPad + root.currentCell.x : root.trackPad
         y: root.trackPad
@@ -132,10 +117,6 @@ Item {
                     on || segmentMouse.containsMouse ? Theme.text : Theme.muted
                 Behavior on labelColor { ColorAnimation { duration: Theme.durHover } }
 
-                // Icon-only segments stay square by default (or use
-                // iconCellWidth when given); text segments share the width
-                // evenly. implicitWidth feeds the control's natural width for
-                // unfilled placements.
                 readonly property real iconW: root.iconCellWidth > 0 ? root.iconCellWidth : height
                 width: iconOnly ? iconW : root.segmentW
                 height: parent.height
@@ -162,9 +143,6 @@ Item {
                     }
                 }
 
-                // Press on an off segment: the sunken pressed tone, inset like
-                // the thumb so it stays concentric with the track. Hover only
-                // darkens the label (the in-track convention).
                 CrispSurface {
                     anchors.fill: parent
                     anchors.topMargin: root.trackPad
@@ -181,9 +159,6 @@ Item {
                     shadowEnabled: false
                 }
 
-                // Multi-select cells carry their own raised thumb while on;
-                // exclusive mode's selection rides the shared sliding
-                // indicator.
                 CrispSurface {
                     anchors.fill: parent
                     anchors.topMargin: root.trackPad
@@ -219,8 +194,6 @@ Item {
                     }
                     UiText {
                         anchors.verticalCenter: parent.verticalCenter
-                        // Icon-only entries carry no label — falling back to
-                        // the key would render the raw key as visible text.
                         visible: !segment.iconOnly
                         text: visible
                               ? (segment.entry.text !== undefined
@@ -231,7 +204,6 @@ Item {
                         emphasis: segment.on
                         color: segment.labelColor
                         elide: Text.ElideRight
-                        // Elide needs a bounded width.
                         width: Math.min(implicitWidth, Math.max(0,
                                    segment.width - Theme.spaceMd * 2
                                    - (leadIcon.visible

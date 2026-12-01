@@ -3,9 +3,6 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import SpanTui
 
-// Create / edit one saved SSH host. Saved secrets never come back to QML:
-// the fields only say whether one exists, an empty field keeps it and the
-// clear buttons drop it; a new address, port or user drops the password. A new host connects right after saving.
 AppDialog {
     id: dialog
 
@@ -26,16 +23,13 @@ AppDialog {
         keyPassphrase: passphraseField.text,
         clearKeyPassphrase: dialog.clearKeyPassphrase
     })
-    // Pointing the host at another server drops its saved password.
     readonly property bool keepsPassword: hasPassword && !clearPassword
                                           && !RemoteHosts.movesHost(fields)
     readonly property string problem: hostField.text.trim().length === 0
                                       ? "" : RemoteHosts.validationError(fields)
 
-    // A saved new host started its first session (Settings closes on it).
     signal sessionStarted()
 
-    // `prefill` ({ name, host }) seeds a new host, e.g. a Tailscale device.
     function openFor(id, prefill) {
         const details = id.length > 0 ? RemoteHosts.hostDetails(id) : (prefill || ({}))
         hostId = details.id || ""

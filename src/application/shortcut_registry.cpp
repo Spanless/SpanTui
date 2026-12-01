@@ -31,7 +31,7 @@ bool isModifierKey(int key)
         || key == Qt::Key_Super_R || key == Qt::Key_unknown || key == 0;
 }
 
-} // namespace
+}
 
 ShortcutRegistry::ShortcutRegistry(WorkspaceSettings *state, QObject *parent) : QObject(parent), m_state(state)
 {
@@ -45,9 +45,6 @@ ShortcutRegistry::ShortcutRegistry(WorkspaceSettings *state, QObject *parent) : 
 
 const QVector<ShortcutRegistry::Action> &ShortcutRegistry::actions()
 {
-    // Command defaults follow the macOS conventions (⌘T, ⌘W, ⌘,, ⌃⌘F;
-    // Terminal's ⌘↑/⌘↓ marks); Ctrl defaults keep plain Ctrl chords for
-    // the shell, as Windows Terminal does.
     static const QVector<Action> list{
         {"app.newTerminal", "app", Scope::Global, "Ctrl+Shift+T", "Ctrl+T"},
         {"app.openFolder", "app", Scope::Global, "Ctrl+Shift+O", "Ctrl+O"},
@@ -61,6 +58,7 @@ const QVector<ShortcutRegistry::Action> &ShortcutRegistry::actions()
         {span::terminal::kActionPaste.data(), "terminal", Scope::Terminal, "Ctrl+Shift+V", "Ctrl+V"},
         {span::terminal::kActionPreviousPrompt.data(), "terminal", Scope::Terminal, "Ctrl+Shift+Up", "Ctrl+Up"},
         {span::terminal::kActionNextPrompt.data(), "terminal", Scope::Terminal, "Ctrl+Shift+Down", "Ctrl+Down"},
+        {"editor.save", "editor", Scope::Editor, "Ctrl+S", "Ctrl+S"},
         {"editor.find", "editor", Scope::Editor, "Ctrl+F", "Ctrl+F"},
         {"editor.goToLine", "editor", Scope::Editor, "Ctrl+G", "Ctrl+G"},
         {"editor.copyLine", "editor", Scope::Editor, "Ctrl+C", "Ctrl+C"},
@@ -268,4 +266,4 @@ QVariantMap ShortcutRegistry::bindingsIn(Scope scope) const
     return result;
 }
 
-} // namespace span::application
+}

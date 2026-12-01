@@ -10,10 +10,6 @@ namespace span::remote {
 class RemoteFileModel;
 class RemoteSystemMonitor;
 
-// Per-host runtime container, the remote counterpart of ProjectContext:
-// created on first use by RemoteHostRegistry and owning the host's file
-// browser (and through it the shell channel and transfer queue) and the
-// server resource monitor that shares that channel.
 class RemoteHostContext final : public QObject {
     Q_OBJECT
     Q_MOC_INCLUDE("remote/remote_file_model.h")
@@ -31,8 +27,6 @@ public:
     RemoteFileModel *fileModel() const { return m_fileModel; }
     RemoteSystemMonitor *systemMonitor() const { return m_systemMonitor; }
 
-    // New endpoint after the host was edited (see RemoteFileModel::configure);
-    // `keyChanged`: the key copy now holds another key.
     void reconfigure(const SshEndpoint &endpoint, const QHash<QString, QString> &environment, bool keyChanged);
 
 private:

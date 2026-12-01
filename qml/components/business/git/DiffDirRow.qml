@@ -2,17 +2,13 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Directory header inside a grouped diff list: groups the file rows below it
-// and shows their summed stat. Presentation only; the list owns open state.
 ListItem {
     id: root
 
-    // Repository-relative directory; empty for files at the root.
     property string path: ""
     property int additions: 0
     property int deletions: 0
     property bool expanded: true
-    // Shared stat column width; see DiffFileRow.statWidth.
     property real statWidth: 0
 
     signal toggleRequested()
@@ -21,8 +17,7 @@ ListItem {
     expandable: true
     onToggled: root.toggleRequested()
 
-    // Cap from TextMetrics: an elided Text reports its elided width as
-    // implicit, so an implicitWidth cap would ratchet down for good.
+    // Measure via TextMetrics: an elided Text reports its elided width as implicitWidth.
     TextMetrics { id: pathMetrics; font: pathText.font; text: pathText.text }
 
     RowLayout {
@@ -51,7 +46,6 @@ ListItem {
             Layout.maximumWidth: Math.ceil(pathMetrics.advanceWidth) + 1
             text: root.path.length > 0 ? root.path : qsTr("Repository root")
             size: "md"
-            // The tail names the directory; the head is shared context.
             elide: Text.ElideLeft
         }
         Item {

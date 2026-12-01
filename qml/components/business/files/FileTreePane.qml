@@ -9,7 +9,6 @@ Item {
 
     required property FileTreeModel fileTreeModel
     required property string projectPath
-    // Toolbar actions target the selected path; empty means the project root.
     property string selectedPath: ""
     readonly property bool hasProject: projectPath.length > 0
 
@@ -58,9 +57,6 @@ Item {
         WorkspaceController.showSession(sessionId)
     }
 
-    // Right-click never moves the selection: the menu marks its target row
-    // (AppContextMenu → ListItem.menuTarget) and every action takes the
-    // clicked path explicitly.
     function openRootMenu(source: Item, x: real, y: real): void {
         contextMenu.openAt(source, x, y, [
             { text: qsTr("New file"), icon: "file-plus", action: function() { root.newFile(root.projectPath) } },
@@ -146,12 +142,8 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        // No margins: the dock body owns the pane gutter; selection/hover
-        // strips run to the inset edge.
         spacing: Theme.spaceSm
 
-        // Pane toolbar — title on the left (aligned with RightDock's top page
-        // switch), file actions on the right, followed by a quiet hairline.
         Item {
             Layout.fillWidth: true
             Layout.minimumHeight: Theme.sizeSm
@@ -205,7 +197,6 @@ Item {
             opacity: Theme.fadeSm
         }
 
-        // Floating card: sits one gutter step deeper than the list strips.
         InlineBanner {
             Layout.fillWidth: true
             inset: true
@@ -233,15 +224,12 @@ Item {
                           : qsTr("Select a project in the sidebar")
             }
 
-            // The list bleeds through the dock's right gutter so its
-            // scrollbar sits on the dock edge; rows keep the gutter.
             TreeListView {
                 id: fileList
                 anchors.fill: parent
                 anchors.rightMargin: -Theme.spaceMd
                 model: root.fileTreeModel
                 visible: root.hasProject && count > 0 && !parent.treePageLoading
-                glideHover: true
 
                 MouseArea {
                     anchors.fill: parent

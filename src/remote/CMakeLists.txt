@@ -1,7 +1,3 @@
-# SSH remote hosts: argument building for the system OpenSSH client, the
-# askpass bridge, the persistent remote shell channel behind the remote file
-# browser and its sftp transfer queue. No SSH protocol code lives here — every
-# connection is a process of the system OpenSSH client.
 add_library(SpanRemote STATIC
     remote_constants.h
     remote_file_listing.cpp
@@ -36,5 +32,4 @@ if(WIN32)
 else()
     target_sources(SpanRemote PRIVATE macos/ssh_askpass_platform.cpp)
 endif()
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanRemote)

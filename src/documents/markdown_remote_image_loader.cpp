@@ -19,8 +19,6 @@ constexpr int kMaximumImageDimension = 8192;
 constexpr int kMaximumImagePixels = 16 * 1024 * 1024;
 constexpr int kMaximumConcurrentImageRequests = 3;
 constexpr int kMaximumImageRedirects = 3;
-// Transient network/decode failures may be retried after this cool-down; a
-// permanent blank is only correct for policy-rejected URLs.
 constexpr qint64 kFailureRetryCooldownMs = 30'000;
 
 bool decodeImage(const QByteArray &bytes, QImage *image) {
@@ -173,8 +171,7 @@ void MarkdownRemoteImageLoader::resolve(const QUrl &originalUrl,
                 finish(originalUrl, {}, generation);
                 return;
             }
-            // Connect to the resolved IP so a second DNS lookup cannot rebind
-            // to a private address after the public check.
+            // Connect to resolved IP to prevent DNS rebinding to private addresses.
             startRequest(originalUrl, requestUrl, redirectCount, pinned, generation);
         });
 }
@@ -195,7 +192,7 @@ void MarkdownRemoteImageLoader::startRequest(const QUrl &originalUrl,
                          QNetworkRequest::ManualRedirectPolicy);
     request.setTransferTimeout(15000);
     request.setRawHeader("User-Agent", "SpanTui-MarkdownPreview/1");
-    // Keep the original host for virtual hosting / SNI while connecting by IP.
+    // Preserve original Host/SNI while connecting by pinned IP.
     request.setRawHeader("Host", requestUrl.host().toUtf8());
     if (requestUrl.scheme() == QStringLiteral("https"))
         request.setPeerVerifyName(requestUrl.host());
@@ -310,8 +307,6 @@ void MarkdownRemoteImageLoader::cache(const QUrl &url, const QImage &image) {
             continue;
         m_cacheBytes -= qint64(iterator.value().sizeInBytes());
         m_cache.erase(iterator);
-        // Eviction is a cache decision, not a failure: the next request must
-        // be able to download the image again instead of blanking it forever.
         emit imageEvicted(evicted);
     }
 }

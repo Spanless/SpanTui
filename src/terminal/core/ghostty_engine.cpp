@@ -19,13 +19,8 @@ namespace span::terminal {
 
 namespace {
 
-// Scrollback memory budget. libghostty keeps rows in ~400 KiB pages; the
-// row limit (setMaxScrollback) usually applies first.
 constexpr size_t kScrollbackMaxBytes = 128 * 1024 * 1024;
-// OSC 52 payloads larger than this are refused.
 constexpr size_t kClipboardWriteMaxBytes = 8 * 1024 * 1024;
-// Search steps per advanceSearch(): enough for a screenful of pages, small
-// enough that a huge history never stalls the worker between frames.
 constexpr int kSearchTicksPerStep = 64;
 
 template <typename Callback> void setCallback(GhosttyTerminal terminal, GhosttyTerminalOption option, Callback callback)
@@ -55,8 +50,7 @@ QString fromGhosttyString(GhosttyString text)
     return QString::fromUtf8(reinterpret_cast<const char *>(text.ptr), qsizetype(text.len));
 }
 
-// PNG Kitty payloads (f=100). libghostty has no decoder of its own; the
-// option is process-wide, so every engine shares this one.
+// Process-wide PNG decoder callback for Kitty graphics (f=100).
 bool decodePng(void *, const GhosttyAllocator *allocator, const uint8_t *data, size_t length, GhosttySysImage *out)
 {
     if (length > size_t(std::numeric_limits<int>::max())) return false;
@@ -120,9 +114,6 @@ GhosttyKey namedKey(TerminalKey key, int functionNumber, bool keypad)
     return GHOSTTY_KEY_UNIDENTIFIED;
 }
 
-// The physical key behind a character, from the Windows virtual key when
-// there is one (layout-independent, as GhosttyKey is), else from the
-// unshifted ASCII character.
 GhosttyKey characterKey(const TerminalKeyStroke &stroke)
 {
     const quint16 vk = stroke.native.virtualKey;
@@ -196,7 +187,6 @@ GhosttyTerminalCursorStyle cursorStyle(CursorShape shape)
     return GHOSTTY_TERMINAL_CURSOR_STYLE_BLOCK;
 }
 
-// Kitty pixels in the stored format, as an image the view can upload.
 QImage kittyImage(GhosttyKittyGraphicsImage image)
 {
     uint32_t width = 0;
@@ -280,16 +270,13 @@ GhosttyEngine::GhosttyEngine(int columns, int rows)
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &scrollbackBytes);
     const size_t clipboardBytes = kClipboardWriteMaxBytes;
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES, &clipboardBytes);
-    // ConPTY repaints the screen after every resize; rows pulled back out of
-    // history would be painted over twice.
+    // Disable resize scrollback pull: ConPTY repaints on resize and would overwrite pulled rows.
     const bool disabled = false;
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK, &disabled);
-    // Title reports (CSI 21 t) let a child echo attacker-controlled text
-    // back as input.
+    // Disable CSI 21 t title reports (input injection vector).
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_TITLE_REPORT, &disabled);
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, &disabled);
-    // Kitty images arrive only inline (t=d): file and shared-memory media
-    // would let a child make the terminal read paths of its choosing.
+    // Inline Kitty images only (t=d); block file/shm media to prevent arbitrary file reads.
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &disabled);
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &disabled);
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, nullptr);
@@ -395,7 +382,6 @@ void GhosttyEngine::clipboardWriteCallback(GhosttyTerminal, void *user, const Gh
     GhosttyClipboardWriteReply reply = GHOSTTY_INIT_SIZED(GhosttyClipboardWriteReply);
     reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
     if (engine->m_onClipboard) {
-        // Plain text is the one representation the host clipboard takes.
         for (size_t index = 0; index < write->contents_len; ++index) {
             const GhosttyClipboardContent &content = write->contents[index];
             const QString mime = fromGhosttyString(content.mime);
@@ -415,8 +401,7 @@ void GhosttyEngine::clipboardReadCallback(GhosttyTerminal, void *user, const Gho
     auto *engine = static_cast<GhosttyEngine *>(user);
     GhosttyClipboardReadReply reply = GHOSTTY_INIT_SIZED(GhosttyClipboardReadReply);
     reply.result = GHOSTTY_CLIPBOARD_READ_RESULT_DENIED;
-    // `granted` marks the read that follows a paste event the user made;
-    // OSC 52 reads and unprompted 5522 reads stay unanswered.
+    // Only answer granted paste-event reads; deny OSC 52 and unprompted 5522 reads.
     QVector<GhosttyClipboardContent> contents;
     QVector<GhosttyString> available;
     if (read->granted && !engine->m_pasteEventContents.isEmpty()) {
@@ -442,7 +427,7 @@ void GhosttyEngine::clipboardReadCallback(GhosttyTerminal, void *user, const Gho
         }
     }
     read->reply(read, &reply);
-    // The grant is one-time: later reads would be denied anyway.
+    // One-time grant: clear after reply.
     if (read->granted) engine->m_pasteEventContents.clear();
 }
 
@@ -500,7 +485,6 @@ bool GhosttyEngine::modeEnabled(GhosttyMode mode) const
 
 bool GhosttyEngine::darkSurface() const
 {
-    // The child's OSC 11 counts: it decides what the user actually sees.
     GhosttyColorRgb background{};
     QColor color = m_defaultBackground;
     if (m_terminal
@@ -540,7 +524,7 @@ void GhosttyEngine::applyColors()
     ghostty_color_palette_default(palette);
     for (int index = 0; index < m_ansiPalette.size(); ++index) palette[index] = toRgb(m_ansiPalette.at(index));
     ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette);
-    // Which cells keep semantic colours depends on the theme: convert again.
+    // Invalidate cached rows so semantic theme colors re-resolve.
     m_lines.clear();
 }
 
@@ -628,9 +612,7 @@ void GhosttyEngine::resize(int columns, int rows)
 void GhosttyEngine::clearDisplay()
 {
     if (!m_ready) return;
-    // The same clear ConPTY makes (keepCursorRow): the cursor's row becomes
-    // the top row, every other row and the history go, and the cursor keeps
-    // its column. The child's later output then lands where it expects.
+    // Match ConPTY keepCursorRow clear so child output lands on expected row.
     uint16_t column = 0;
     uint16_t row = 0;
     ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_CURSOR_X, &column);
@@ -660,9 +642,6 @@ void GhosttyEngine::sendKeyStroke(const TerminalKeyStroke &stroke)
             respond(TerminalWin32Input::keyRecords(stroke));
             return;
         }
-        // No physical key behind it (an IME placeholder or a synthetic
-        // event). Plain text is then committed text; anything else falls
-        // back to VT encoding.
         const bool shortcut = stroke.modifiers & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
         if (!stroke.key && !shortcut) {
             if (stroke.event != TerminalKeyEvent::Release) respond(TerminalWin32Input::text(stroke.text));
@@ -675,9 +654,7 @@ void GhosttyEngine::sendKeyStroke(const TerminalKeyStroke &stroke)
 QByteArray GhosttyEngine::encodeKey(const TerminalKeyStroke &stroke)
 {
     ghostty_key_encoder_setopt_from_terminal(m_keyEncoder, m_terminal);
-    // Input routing already sent the text an Option chord composed; Alt that
-    // reaches the encoder is a modifier. Only macOS builds read the option,
-    // and the call above resets it.
+    // Re-enable macOS Option-as-Alt after setopt_from_terminal resets it (routing handled composed text).
     const GhosttyOptionAsAlt optionAsAlt = GHOSTTY_OPTION_AS_ALT_TRUE;
     ghostty_key_encoder_setopt(m_keyEncoder, GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, &optionAsAlt);
     ghostty_key_event_set_action(m_keyEvent,
@@ -694,13 +671,10 @@ QByteArray GhosttyEngine::encodeKey(const TerminalKeyStroke &stroke)
         ghostty_key_event_set_unshifted_codepoint(m_keyEvent, 0);
     } else {
         ghostty_key_event_set_key(m_keyEvent, characterKey(stroke));
-        // The encoder derives Ctrl/Alt sequences from the key and mods; the
-        // text is the layout's character before them, never a C0 control.
+        // Omit C0 control chars from utf8 so encoder derives Ctrl sequences from key+mods.
         const bool control =
             !stroke.text.isEmpty() && (stroke.text.front().unicode() < 0x20 || stroke.text.front().unicode() == 0x7f);
         if (!control) utf8 = stroke.text.toUtf8();
-        // Shift that produced the character is part of the text, not a
-        // modifier the child should see again.
         const bool shiftConsumed = stroke.textKey.shiftedCodepoint != 0;
         ghostty_key_event_set_consumed_mods(m_keyEvent,
                                             shiftConsumed ? GhosttyMods(GHOSTTY_MODS_SHIFT) : GhosttyMods(0));
@@ -744,8 +718,6 @@ void GhosttyEngine::endPaste()
 
 void GhosttyEngine::sendPasteBody(const QString &text)
 {
-    // Paste is text, never key events: shells expect the literal clipboard
-    // characters inside bracketed paste markers.
     sendText(text);
 }
 
@@ -762,7 +734,7 @@ bool GhosttyEngine::pasteEvent(const QVector<PasteRepresentation> &representatio
     paste.source = GHOSTTY_PASTE_SOURCE_CLIPBOARD;
     paste.mimes = mimes.constData();
     paste.mimes_len = size_t(mimes.size());
-    // A paste event reads nothing; the reader only satisfies the API.
+    // Reader stub satisfies libghostty API; actual reads go through clipboardReadCallback.
     paste.reader = {[](void *, GhosttyString, GhosttyWriter) { return false; }, nullptr};
     m_pasteEventContents = representations;
     bool written = false;
@@ -806,7 +778,6 @@ void GhosttyEngine::encodeMouse(GhosttyMouseAction action, std::optional<Ghostty
     else
         ghostty_mouse_event_clear_button(m_mouseEvent);
     ghostty_mouse_event_set_mods(m_mouseEvent, toMods(modifiers));
-    // The cell's centre: SGR-pixel reports land inside the cell clicked.
     const int clampedRow = std::clamp(row, 0, m_rows - 1);
     const int clampedColumn = std::clamp(column, 0, m_columns - 1);
     ghostty_mouse_event_set_position(
@@ -958,7 +929,6 @@ bool GhosttyEngine::selectionEvent(const TerminalSelectionEvent &event)
 {
     if (!m_ready) return false;
     const qint64 total = scrollbar().total;
-    // A drag past the first or last row selects up to it.
     const qint64 screenRow = std::clamp<qint64>(event.offset + event.row, 0, std::max<qint64>(0, total - 1));
     const std::optional<GhosttyGridRef> ref = screenRef(screenRow, event.column);
     const GhosttySurfacePosition position{double(event.x), double(event.y)};
@@ -976,8 +946,6 @@ bool GhosttyEngine::selectionEvent(const TerminalSelectionEvent &event)
         ghostty_selection_gesture_event_set(m_gesturePress, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, &timeNs);
         ghostty_selection_gesture_event_set(m_gesturePress, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS,
                                             &intervalNs);
-        // A single click only anchors; double and triple clicks select a
-        // word or a line at once.
         if (ghostty_selection_gesture_event(m_gesture, m_terminal, m_gesturePress, &selection) == GHOSTTY_SUCCESS)
             installSelection(&selection);
         else
@@ -1126,57 +1094,55 @@ TerminalSearchStatus GhosttyEngine::searchStatus() const
 }
 
 bool GhosttyEngine::resolveColor(const GhosttyStyleColor &color, const GhosttyRenderStateColors &colors,
-                                 QColor *resolved, int *paletteIndex) const
+                                 PackedColor *resolved) const
 {
-    *paletteIndex = -1;
     switch (color.tag) {
     case GHOSTTY_STYLE_COLOR_PALETTE: {
         const int index = color.value.palette;
         const GhosttyColorRgb rgb = colors.palette[index];
-        *resolved = toColor(rgb);
-        // A theme slot the child did not redefine (OSC 4) stays semantic, so
-        // a theme switch recolours it.
+        // Keep unmodified ANSI 0-15 slots semantic so theme switches recolor them.
         if (index < 16) {
             const GhosttyColorRgb base = basePaletteColor(index);
-            if (rgb.r == base.r && rgb.g == base.g && rgb.b == base.b) *paletteIndex = index;
+            if (rgb.r == base.r && rgb.g == base.g && rgb.b == base.b) {
+                *resolved = PackedColor::palette(index, rgb.r, rgb.g, rgb.b);
+                return true;
+            }
         }
+        *resolved = PackedColor::rgb(rgb.r, rgb.g, rgb.b);
         return true;
     }
-    case GHOSTTY_STYLE_COLOR_RGB: *resolved = toColor(color.value.rgb); return true;
-    default: return false;
+    case GHOSTTY_STYLE_COLOR_RGB:
+        *resolved = PackedColor::rgb(color.value.rgb.r, color.value.rgb.g, color.value.rgb.b);
+        return true;
+    default: *resolved = PackedColor::defaultColor(); return false;
     }
 }
 
 void GhosttyEngine::convertStyle(const GhosttyStyle &style, const GhosttyRenderStateColors &colors,
                                  CellStyle *cellStyle) const
 {
-    if (resolveColor(style.fg_color, colors, &cellStyle->foreground, &cellStyle->foregroundPaletteIndex)) {
-        cellStyle->defaultForeground = false;
-    } else if (m_defaultForeground.isValid() && !sameColor(colors.foreground, m_defaultForeground)) {
-        // OSC 10 replaced the default: the child's colour, not the theme's.
-        cellStyle->foreground = toColor(colors.foreground);
-        cellStyle->defaultForeground = false;
+    if (!resolveColor(style.fg_color, colors, &cellStyle->foreground) && m_defaultForeground.isValid()
+        && !sameColor(colors.foreground, m_defaultForeground)) {
+        cellStyle->foreground = PackedColor::rgb(colors.foreground.r, colors.foreground.g, colors.foreground.b);
     }
-    if (resolveColor(style.bg_color, colors, &cellStyle->background, &cellStyle->backgroundPaletteIndex)) {
-        cellStyle->defaultBackground = false;
-    } else if (m_defaultBackground.isValid() && !sameColor(colors.background, m_defaultBackground)) {
-        cellStyle->background = toColor(colors.background);
-        cellStyle->defaultBackground = false;
+    if (!resolveColor(style.bg_color, colors, &cellStyle->background) && m_defaultBackground.isValid()
+        && !sameColor(colors.background, m_defaultBackground)) {
+        cellStyle->background = PackedColor::rgb(colors.background.r, colors.background.g, colors.background.b);
     }
-    resolveColor(style.underline_color, colors, &cellStyle->underlineColor, &cellStyle->underlineColorPaletteIndex);
-    if (cellStyle->underlineColorPaletteIndex >= 0) cellStyle->underlineColor = QColor();
-    cellStyle->bold = style.bold;
-    cellStyle->faint = style.faint;
-    cellStyle->italic = style.italic;
-    cellStyle->underline = underlineStyle(style.underline);
-    cellStyle->overline = style.overline;
-    cellStyle->strike = style.strikethrough;
-    cellStyle->blink = style.blink;
-    cellStyle->reverse = style.inverse;
-    cellStyle->conceal = style.invisible;
+    resolveColor(style.underline_color, colors, &cellStyle->underlineColor);
+    cellStyle->setBold(style.bold);
+    cellStyle->setFaint(style.faint);
+    cellStyle->setItalic(style.italic);
+    cellStyle->setUnderline(underlineStyle(style.underline));
+    cellStyle->setOverline(style.overline);
+    cellStyle->setStrike(style.strikethrough);
+    cellStyle->setBlink(style.blink);
+    cellStyle->setReverse(style.inverse);
+    cellStyle->setConceal(style.invisible);
 }
 
-void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Cell *cell) const
+void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Line *line,
+                             Cell *cell) const
 {
     GhosttyCell raw = 0;
     ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
@@ -1192,20 +1158,24 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
 
     *cell = Cell{};
     if (wide == GHOSTTY_CELL_WIDE_WIDE) {
-        cell->width = 2;
+        cell->setWidth(2);
     } else if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) {
-        cell->width = 0;
-        cell->continuation = true;
+        cell->setWidth(0);
+        cell->setContinuation(true);
     }
     if (hasText) {
         uint32_t length = 0;
         ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &length);
-        if (length > 0) {
-            QVarLengthArray<uint32_t, 4> codepoints(qsizetype(length), 0u);
+        if (length == 1) {
+            uint32_t cp = 0;
+            ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &cp);
+            cell->setCodepoint(char32_t(cp));
+        } else if (length > 1) {
+            QVarLengthArray<uint32_t, 8> codepoints(qsizetype(length), 0u);
             ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
                                                codepoints.data());
-            cell->text =
-                QString::fromUcs4(reinterpret_cast<const char32_t *>(codepoints.constData()), qsizetype(length));
+            cell->setGraphemeIndex(line->internGrapheme(
+                QString::fromUcs4(reinterpret_cast<const char32_t *>(codepoints.constData()), qsizetype(length))));
         }
     }
     if (hasStyling) {
@@ -1215,10 +1185,13 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
             convertStyle(style, colors, &cell->style);
         }
     } else {
-        convertStyle(GHOSTTY_INIT_SIZED(GhosttyStyle), colors, &cell->style);
+        if (m_defaultForeground.isValid() && !sameColor(colors.foreground, m_defaultForeground)) {
+            cell->style.foreground = PackedColor::rgb(colors.foreground.r, colors.foreground.g, colors.foreground.b);
+        }
+        if (m_defaultBackground.isValid() && !sameColor(colors.background, m_defaultBackground)) {
+            cell->style.background = PackedColor::rgb(colors.background.r, colors.background.g, colors.background.b);
+        }
     }
-    // Background-only cells (erased with a coloured background) keep the
-    // colour in the cell, not in a style.
     if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE || tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
         GhosttyStyleColor background{};
         if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
@@ -1228,8 +1201,7 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
             background.tag = GHOSTTY_STYLE_COLOR_RGB;
             ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_RGB, &background.value.rgb);
         }
-        if (resolveColor(background, colors, &cell->style.background, &cell->style.backgroundPaletteIndex))
-            cell->style.defaultBackground = false;
+        resolveColor(background, colors, &cell->style.background);
     }
     if (hasHyperlink) {
         if (const std::optional<GhosttyGridRef> ref = screenRef(screenRow, column)) {
@@ -1242,19 +1214,25 @@ void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderSt
                 result = ghostty_grid_ref_hyperlink_uri(&*ref, reinterpret_cast<uint8_t *>(uri.data()),
                                                         size_t(uri.size()), &length);
             }
-            if (result == GHOSTTY_SUCCESS)
-                cell->style.hyperlink = QString::fromUtf8(uri.constData(), qsizetype(length));
+            if (result == GHOSTTY_SUCCESS) {
+                cell->style.hyperlinkIndex =
+                    line->internHyperlink(QString::fromUtf8(uri.constData(), qsizetype(length)));
+            }
         }
     }
+    if (!cell->continuation() && cell->style.blink()) line->hasBlink = true;
 }
 
 void GhosttyEngine::readLine(qint64 screenRow, const GhosttyRenderStateColors &colors, Line *line) const
 {
+    line->graphemes.resize(0);
+    line->hyperlinks.resize(0);
+    line->hasBlink = false;
     line->cells.resize(m_columns);
     int column = 0;
     bool spacerHead = false;
     while (column < m_columns && ghostty_render_state_row_cells_next(m_cells)) {
-        readCell(screenRow, column, colors, &line->cells[column]);
+        readCell(screenRow, column, colors, line, &line->cells[column]);
         spacerHead = false;
         if (column == m_columns - 1) {
             GhosttyCell raw = 0;
@@ -1265,13 +1243,15 @@ void GhosttyEngine::readLine(qint64 screenRow, const GhosttyRenderStateColors &c
         }
         ++column;
     }
+    for (; column < m_columns; ++column) {
+        line->cells[column] = Cell{};
+    }
     GhosttyRow raw = 0;
     bool wrapped = false;
     if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw) == GHOSTTY_SUCCESS)
         ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &wrapped);
     line->softWrapped = wrapped;
-    // A wide glyph that did not fit wrapped early: its padding cell is
-    // structure, not text.
+    // Trailing spacer cell from early wide-glyph wrap is padding, not text.
     line->wrapColumns = wrapped && spacerHead ? m_columns - 1 : -1;
 }
 
@@ -1344,7 +1324,7 @@ void GhosttyEngine::readGraphics(Frame &frame)
         GhosttyRenderStateKittyPlacementKind kind = GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_VIRTUAL;
         ghostty_render_state_image_get(m_images, GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL, &protocol);
         ghostty_render_state_image_get(m_images, GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_KIND, &kind);
-        // Virtual placements (Unicode placeholders) are not supported.
+        // Virtual Kitty placements (Unicode placeholders) are unsupported.
         if (protocol != GHOSTTY_IMAGE_PROTOCOL_KITTY || kind == GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_VIRTUAL)
             continue;
         uint32_t imageId = 0, placementId = 0, gridColumns = 0, gridRows = 0, offsetX = 0, offsetY = 0;
@@ -1451,31 +1431,47 @@ Frame GhosttyEngine::frame()
             const TerminalRowId id{rawId.bits[0], rawId.bits[1]};
             const qint64 screenRow = result.scrollbar.offset + viewportY;
 
-            auto cached = m_lines.find(id);
-            Line line;
-            if (cached != m_lines.end() && !dirty && frameDirty != GHOSTTY_RENDER_STATE_DIRTY_FULL) {
-                line = cached->line;
-            } else {
-                line.id = id;
-                if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &m_cells)
-                    == GHOSTTY_SUCCESS) {
-                    readLine(screenRow, colors, &line);
-                } else {
-                    line.cells.resize(m_columns);
-                }
-                // libghostty marks rows dirty generously; only a real change
-                // costs the view a new prepared row.
-                const bool same = cached != m_lines.end() && cached->line.cells == line.cells
-                    && cached->line.softWrapped == line.softWrapped && cached->line.wrapColumns == line.wrapColumns;
-                line.revision = same ? cached->line.revision : m_nextRevision++;
-            }
             GhosttyRenderStateRowSelection selection = GHOSTTY_INIT_SIZED(GhosttyRenderStateRowSelection);
             if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &selection)
                 == GHOSTTY_SUCCESS) {
                 result.selection.push_back({int(result.lines.size()), selection.start_x, selection.end_x + 1, false});
             }
-            m_lines.insert(id, CachedLine{line, true});
-            result.lines.push_back(std::move(line));
+
+            auto cached = m_lines.find(id);
+            if (cached != m_lines.end() && !dirty && frameDirty != GHOSTTY_RENDER_STATE_DIRTY_FULL) {
+                cached->seen = true;
+                result.lines.push_back(cached->line);
+            } else {
+                m_scratchLine.id = id;
+                m_scratchLine.revision = 0;
+                m_scratchLine.graphemes.resize(0);
+                m_scratchLine.hyperlinks.resize(0);
+                m_scratchLine.softWrapped = false;
+                m_scratchLine.hasBlink = false;
+                m_scratchLine.wrapColumns = -1;
+                if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &m_cells)
+                    == GHOSTTY_SUCCESS) {
+                    readLine(screenRow, colors, &m_scratchLine);
+                } else {
+                    m_scratchLine.cells.resize(m_columns);
+                    std::fill(m_scratchLine.cells.begin(), m_scratchLine.cells.end(), Cell{});
+                }
+                // libghostty over-marks dirty rows; compare content before bumping row revision.
+                if (cached != m_lines.end() && cached->line.sameContent(m_scratchLine)) {
+                    cached->seen = true;
+                    result.lines.push_back(cached->line);
+                } else {
+                    m_scratchLine.revision = m_nextRevision++;
+                    Line line = std::move(m_scratchLine);
+                    if (cached != m_lines.end()) {
+                        cached->line = line;
+                        cached->seen = true;
+                    } else {
+                        m_lines.insert(id, CachedLine{line, true});
+                    }
+                    result.lines.push_back(std::move(line));
+                }
+            }
         }
         result.viewportRow = rowsAbove;
     }

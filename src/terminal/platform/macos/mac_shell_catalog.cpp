@@ -8,9 +8,8 @@ namespace span::terminal {
 
 namespace {
 
-// The shells the system lists as login shells, one absolute path per line.
 constexpr QLatin1StringView kShellsFile{"/etc/shells"};
-// /bin/sh is bash in POSIX mode, not a shell of its own.
+// /bin/sh is bash in POSIX mode, not a distinct shell.
 constexpr QLatin1StringView kPosixShell{"/bin/sh"};
 
 QStringList listedShells()
@@ -29,7 +28,6 @@ QStringList listedShells()
 
 QVector<ShellCandidate> detectShells(const QString &)
 {
-    // The user's login shell first: it is the fallback default.
     QStringList paths;
     const QString login = qEnvironmentVariable("SHELL");
     if (!login.isEmpty()) paths << login;
@@ -42,8 +40,6 @@ QVector<ShellCandidate> detectShells(const QString &)
         const QFileInfo info(path);
         if (seenPaths.contains(info.absoluteFilePath()) || !info.isFile() || !info.isExecutable()) continue;
         seenPaths.insert(info.absoluteFilePath());
-        // "zsh"; a second install of the same shell (Homebrew's bash) is
-        // told apart by its path.
         const QString base = info.fileName();
         const bool duplicate = seenIds.contains(base);
         const QString id = duplicate ? info.absoluteFilePath() : base;
@@ -51,7 +47,6 @@ QVector<ShellCandidate> detectShells(const QString &)
         QString name = base;
         name[0] = name.at(0).toUpper();
         if (duplicate) name += QStringLiteral(" (%1)").arg(info.absolutePath());
-        // A login shell, as Terminal starts it.
         shells.push_back({id, name, info.absoluteFilePath(), info.absoluteFilePath(), QStringLiteral("-l")});
     }
     return shells;

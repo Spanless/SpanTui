@@ -59,8 +59,6 @@ ApplicationWindow {
         anchors.fill: parent
         color: Theme.terminalBackdrop
         backgroundEnabled: true
-        // Independent-window transitions use the same presentation lifecycle
-        // as workspace containers: active geometry is moving, stable is normal.
         contentLifecycle: WindowTransition && WindowTransition.active ? 1 : 0
     }
 

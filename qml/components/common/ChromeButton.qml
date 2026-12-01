@@ -3,35 +3,16 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Single clickable control for the whole app (icon and/or text).
-// Kinds map onto the elevation recipes (design-system.md §5):
-//   primary   → raised accent fill with a top sheen, Medium accentText label
-//   secondary → raised neutral thumb (the default push button)
-//   danger    → the secondary thumb with a danger label (destructive
-//               confirms sit next to secondary buttons and must match them)
-//   ghost     → flat until hovered; toolbars and dense clusters
-//   selected  → a toggled-on ghost: sunken tint, Medium body-color label
-//   close     → window-chrome close: flat, danger fill + dangerText on hover
-// Every clickable kind has a hover and a pressed tone (raised faces take the
-// scheme state layers, solid fills the Theme.solidFill recipe). Keyboard
-// focus only adds the shared focus ring — it never changes fill or label.
-// Icon-only controls use either the standard or compact square token.
 Button {
     id: control
 
-    // "secondary" | "primary" | "danger" | "ghost" | "selected" | "close"
     property string kind: "secondary"
     property string iconName: ""
     property string tip: ""
-    // "sm" | "md" — "sm" shrinks the click target and glyph for dense
-    // headers, rails, and inline tool clusters.
     property string size: "md"
     readonly property bool compact: size === "sm"
     property real iconSize: compact ? Theme.iconSm : Theme.iconMd
 
-    // Caps a labeled button's width: the label elides at its end, and once
-    // less than minLabelWidth of it would show, an icon button keeps only
-    // its icon (the label stays its accessible name). 0 = no cap.
     property real maxWidth: 0
     property real minLabelWidth: Theme.sizeLg * 2
     readonly property bool labelShown: {
@@ -70,23 +51,15 @@ Button {
                 return Theme.dangerPressed
             if (hovered)
                 return Theme.danger
-            // Clear danger, not "transparent" (clear black): the hover fade
-            // then never passes through a dark tone.
             return Theme.withAlpha(Theme.danger, 0)
         }
-        // ghost
         if (down)
             return Theme.pressed
         if (hovered)
             return Theme.hover
         return Theme.withAlpha(Theme.hover, 0)
     }
-    // Hover and press tones ease in over durHover; a toolbar swept by the
-    // pointer otherwise strobes.
     Behavior on surfaceColor { ColorAnimation { duration: Theme.durHover } }
-    // Raised kinds light the top edge at rest; hover and press are flat tones.
-    // The sheen fades with its own weight: surfaceColor already eases, and a
-    // second color Behavior chasing it would lag behind.
     property real engagedMix: engaged ? 1 : 0
     Behavior on engagedMix { NumberAnimation { duration: Theme.durHover } }
     readonly property color restTopColor: kind === "primary" ? Theme.accentTop
@@ -110,12 +83,8 @@ Button {
     Behavior on fg { ColorAnimation { duration: Theme.durHover } }
 
     implicitHeight: controlSize
-    // Labeled buttons breathe wider than the row padding; compact ones keep
-    // the tighter tool-strip inset.
     readonly property real labelPad: compact ? Theme.spaceMd : Theme.spaceMd + Theme.spaceSm
     readonly property real iconSpan: iconName.length > 0 ? iconSize + labelRow.spacing : 0
-    // Width with the label uncapped. It reads the text and implicit sizes
-    // only, never maxWidth, so a host may derive the cap from it.
     readonly property real naturalWidth: text.length === 0
                                          ? controlSize
                                          : Math.max(controlSize, Math.ceil(iconSpan + labelText.implicitWidth)
@@ -123,7 +92,6 @@ Button {
     implicitWidth: iconOnly ? controlSize
                             : Math.max(controlSize, Math.ceil(labelRow.implicitWidth) + labelPad * 2)
 
-    // Absolute size lock (also via Layout.* so RowLayout/ColumnLayout cannot stretch).
     height: controlSize
     width: iconOnly ? controlSize : implicitWidth
 
@@ -147,9 +115,6 @@ Button {
     opacity: control.enabled ? 1 : Theme.opacityDisabled
     Behavior on opacity { NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutCubic } }
 
-    // Tactile press: the whole face sinks while held and springs back on
-    // release. Fill and label tones ease over durHover like hover; only
-    // geometry springs. Window-chrome close stays put (it sits flush in the title bar).
     scale: down && kind !== "close" ? Theme.pressScale : 1
     Behavior on scale {
         enabled: !Appearance.reduceMotion
@@ -172,7 +137,6 @@ Button {
     }
     Accessible.onPressAction: control.clicked()
 
-    // contentItem sized by Button to our width×height; only center children.
     contentItem: Item {
         Row {
             id: labelRow
@@ -188,7 +152,6 @@ Button {
                 hovered: control.hovered
                 pressed: control.down
                 active: control.kind === "selected" || control.checked
-                // Primary and close paint a solid accent/danger fill.
                 tinted: control.kind !== "primary" && control.kind !== "close"
             }
 
@@ -204,8 +167,6 @@ Button {
                 text: control.text
                 color: control.fg
                 emphasis: control.kind === "primary" || control.kind === "selected"
-                // The label is the control's identity — primary tier regardless
-                // of the compact height class.
                 size: "md"
             }
         }

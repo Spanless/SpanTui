@@ -2,9 +2,6 @@ import QtQml
 import QtQuick
 import SpanTui
 
-// The application commands as window shortcuts where there is no system
-// menu bar to carry them (Windows). A focused terminal leaves these chords
-// alone (TerminalView.applicationBindings).
 Instantiator {
     id: root
 

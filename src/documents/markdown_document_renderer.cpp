@@ -115,6 +115,7 @@ void MarkdownDocumentRenderer::setActive(bool active) {
         if (m_rendering) {
             m_rendering = false;
             emit renderingChanged();
+            emit renderingCancelled();
         }
         return;
     }
@@ -198,7 +199,7 @@ void MarkdownDocumentRenderer::renderAttachedDocument() {
         static_cast<QTextDocument::MarkdownFeatures>(
             QTextDocument::MarkdownDialectGitHub
             | QTextDocument::MarkdownNoHTML));
-    // Synchronous so renderingFinished observes the centered/sized document.
+    // Synchronous so renderingFinished observes the decorated document.
     applyDecorations();
 }
 
@@ -275,8 +276,6 @@ void MarkdownDocumentRenderer::allowRemoteImages()
     requestRemoteImages();
 }
 
-// Collects the document's remote image URLs on every decoration pass; only an
-// explicit allowRemoteImages() hands them to the loader.
 void MarkdownDocumentRenderer::requestRemoteImages() {
     if (!m_active || !m_document)
         return;

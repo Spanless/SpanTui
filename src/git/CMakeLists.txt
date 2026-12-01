@@ -15,5 +15,4 @@ add_library(SpanGit STATIC
     git_worktree_layout.h
 )
 target_link_libraries(SpanGit PUBLIC SpanCore SpanPlatform Qt6::Concurrent)
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanGit)

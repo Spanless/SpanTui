@@ -106,8 +106,6 @@ void RemoteFileModel::configure(const SshEndpoint &endpoint,
     if (!switched) {
         return;
     }
-    // Another host (or user/port/key): nothing listed so far applies to it.
-    // Queued transfers stay bound to the old endpoint by the queue itself.
     const bool wasActivated = m_activated;
     m_requests.clear();
     ++m_listGeneration;
@@ -384,9 +382,6 @@ void RemoteFileModel::handleReply(quint64 id, int exitCode, const QByteArray &pa
             return;
         }
         setLoading(false);
-        // Any failure leaves the current directory and its rows shown. The
-        // output then is the shell's or find's error, after the directory
-        // record when the directory could be entered.
         RemoteListing listing;
         if (exitCode == kListMissingFindExitCode) {
             setError(tr("Cannot list %1. The remote host needs GNU find.").arg(request.path));
@@ -429,9 +424,6 @@ void RemoteFileModel::handleFailure(quint64 id, const QString &message)
     if (message.isEmpty()) {
         return;
     }
-    // ssh started without the bridge cannot ask anything: a password, key
-    // passphrase or unknown host key ends the connection with ssh's own
-    // terse error, which does not say why.
     setError(m_promptBridge
                  ? message
                  : message + QLatin1Char('\n')
@@ -464,7 +456,6 @@ void RemoteFileModel::rebuildRows()
     const bool ascending = m_sortAscending;
     std::stable_sort(rows.begin(), rows.end(),
                      [&key, ascending](const RemoteFileEntry &a, const RemoteFileEntry &b) {
-                         // Folders stay on top in either direction.
                          if (a.isDir != b.isDir) {
                              return a.isDir;
                          }

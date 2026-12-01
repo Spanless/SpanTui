@@ -5,8 +5,6 @@ import SpanTui
 Flickable {
     id: control
     property real wheelLineExtent: Theme.sizeSm
-    // Axis-end clearance of the built-in bars; raise it to the corner
-    // radius when the view sits flush against a rounded surface.
     property real scrollBarEndInset: Theme.scrollPad
 
     acceptedButtons: ScrollPolicy.acceptedButtons
@@ -20,7 +18,6 @@ Flickable {
         wheelScrollLines: Appearance.wheelScrollLines
     }
 
-    // Both axes built in; each shows only while its axis overflows.
     ScrollBar.vertical: SlimScrollBar {
         id: vBar
         endInset: control.scrollBarEndInset

@@ -8,9 +8,6 @@
 namespace span::application {
 
 namespace {
-// Two owners (projects, editor tiles) share the same semantic source. Scoping
-// every stored key by owner identity keeps independent operations from
-// overwriting each other while `taskProgressSource()` stays the public name.
 QString ownerScopeSuffix(const QObject *owner)
 {
     if (!owner) {
@@ -19,7 +16,7 @@ QString ownerScopeSuffix(const QObject *owner)
     return QLatin1Char('#')
         + QString::number(reinterpret_cast<quintptr>(owner), 16);
 }
-} // namespace
+}
 
 QString taskProgressSource(ProgressOwner owner)
 {
@@ -49,7 +46,6 @@ QString taskProgressSourceForGitOperation(const QString &operation)
         || operation == kGitOperationDiscover) {
         return taskProgressSource(ProgressOwner::GitHistory);
     }
-    // One commit view: each step restarts the source, the last one closes it.
     if (operation == kGitOperationCommitDetails || operation == kGitOperationCommitFiles
         || operation == kGitOperationCommitFilesStats) {
         return taskProgressSource(ProgressOwner::GitDiff);
@@ -168,4 +164,4 @@ void bindGitProgress(TaskProgressService *service, GitRepositoryService *git, QO
                      });
 }
 
-} // namespace span::application
+}

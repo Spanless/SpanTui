@@ -1,18 +1,5 @@
-# clang-format over the C++ lines a change touches.
-#
-# Existing code is not reformatted in bulk: only added or modified lines of
-# changed .h/.cpp files are checked against .clang-format. Third-party code
-# under src/terminal/vendor/ is skipped.
-#
-# Usage:  tools\check-format.ps1 [-Staged | -Base <revision>] [-Fix] [-Require]
-#   (none)   working tree changes since HEAD, new files included
-#   -Staged  the staged content (pre-commit hook via agent-check -Staged)
-#   -Base    changes since <revision> (CI: the pull request's base)
-#   -Fix     rewrite those lines in the working tree instead of reporting
-#   -Require fail when clang-format is missing (CI); otherwise a WARN
-# The clang-format version CI pins is in tools/toolchain-versions.json; a
-# local one of another major version may format differently and is reported.
-# Exit:   0 clean, 1 lines need formatting (or clang-format missing with -Require).
+# clang-format check over added/modified C++ lines (skips src/terminal/vendor/).
+# Usage: tools\check-format.ps1 [-Staged | -Base <rev>] [-Fix] [-Require]  (0 clean, 1 failed)
 [CmdletBinding()]
 param(
     [switch]$Staged,

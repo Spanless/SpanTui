@@ -45,7 +45,6 @@ void TerminalViewportTrace::record(const QString &session, const QString &stage,
     if (!directory.mkpath(QStringLiteral("."))) return;
     const QString path = directory.filePath(QStringLiteral("viewport.jsonl"));
     QFile file(path);
-    // Bound both the active trace and its single predecessor during long runs.
     if (file.size() >= 2 * 1024 * 1024) {
         const QString previous = directory.filePath(QStringLiteral("viewport.1.jsonl"));
         if (QFile::exists(previous) && !QFile::remove(previous)) return;
@@ -70,8 +69,9 @@ QJsonObject TerminalViewportTrace::describeFrame(const Frame &frame)
     int firstContentRow = -1;
     int lastContentRow = -1;
     for (int row = 0; row < frame.lines.size(); ++row) {
-        for (const Cell &cell : frame.lines.at(row).cells) {
-            if (!cell.continuation && !cell.text.trimmed().isEmpty()) {
+        const Line &line = frame.lines.at(row);
+        for (int col = 0; col < line.cells.size(); ++col) {
+            if (!line.cells.at(col).continuation() && line.cellHasNonSpaceText(col)) {
                 ++contentCells;
                 if (firstContentRow < 0) firstContentRow = row;
                 lastContentRow = row;

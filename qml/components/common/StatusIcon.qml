@@ -1,19 +1,9 @@
 import QtQuick
 import SpanTui
 
-// Status badge: a filled disc in the status color with its symbol cut out
-// (status-success / -error / -warning / -info, docs/ui/icons.md), or a
-// spinner for "busy". The one way to mark success, failure, warning and
-// information in the chrome.
-//
-// Entrance: whenever the badge appears or its kind changes, the disc pops in
-// and the symbol grows out (the icon's active layer). The active pose is the
-// rest shape, so the flag drops again afterwards and the icon goes back to
-// its single static path. Hovering plays each kind's own gesture.
 Item {
     id: root
 
-    // "success" | "error" | "warning" | "info" | "busy"
     property string kind: "info"
     property real size: Theme.iconMd
 
@@ -35,8 +25,7 @@ Item {
     onVisibleChanged: replay()
     Component.onCompleted: replay()
 
-    // One tick between dropping and raising the flag, so a replay is an
-    // off→on edge the icon sees; then hold until the entrance has played.
+    // One-tick gap between drop and raise creates an off->on edge for replay.
     Timer {
         id: entrance
         interval: 0
@@ -58,7 +47,6 @@ Item {
         id: badge
         anchors.centerIn: parent
         visible: root.kind !== "busy"
-        // No glyph behind the spinner: there is no status-busy icon.
         name: root.kind === "busy" ? "" : "status-" + root.kind
         size: root.size
         color: root.toneColor

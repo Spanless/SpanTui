@@ -2,10 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Presents RemoteHostRegistry.pendingPrompt — an ssh/sftp question nobody
-// could answer from the saved or already typed secrets: a password or key
-// passphrase, an unknown host key, or another challenge. One prompt at a
-// time; the registry queues the rest and answers duplicates itself.
 AppDialog {
     id: dialog
 
@@ -14,8 +10,6 @@ AppDialog {
     readonly property string kind: prompt.kind || ""
     readonly property bool secret: kind === "password" || kind === "passphrase" || kind === "secret"
     readonly property bool hostKey: kind === "hostKey"
-    // False for one-time answers and for secrets the registry cannot tie to
-    // this host's own login (a ProxyJump hop): they are used once, never saved.
     readonly property bool canRemember: secret && prompt.canRemember === true
 
     function sync() {
@@ -57,7 +51,7 @@ AppDialog {
 
     onConfirmed: answer(true)
     onCancelled: answer(false)
-    // Escape or any other dismissal refuses, so ssh never waits forever.
+    // Any dismissal must reject so ssh never hangs waiting for askpass.
     onClosed: if (prompt.requestId) answer(false)
     onOpened: if (!hostKey) input.forceActiveFocus()
 
@@ -74,7 +68,6 @@ AppDialog {
         text: qsTr("The previous answer was rejected. Try again.")
     }
 
-    // ssh's own wording: for a host key it carries the fingerprint.
     MonoText {
         Layout.fillWidth: true
         text: dialog.prompt.text || ""

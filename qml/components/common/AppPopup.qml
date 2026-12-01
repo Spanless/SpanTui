@@ -4,25 +4,18 @@ import QtQuick
 import QtQuick.Controls
 import SpanTui
 
-// 所有浮层的公共根，业务不直接实例化。
-// 子类收尾用 popupClosed()：它在出栈之后发出。
 Popup {
     id: root
 
     property bool closeOnEscape: true
     property bool closeOnOutside: true
-    // 自定义遮罩由子类直接覆写 Overlay.modal。
     property bool dimmed: false
-    // AppDialog 的 enter/exit 是自己的覆写，不经此开关。
     property bool motionEnabled: true
 
     property Item anchorItem: null
-    // left | right | center
     property string anchorAlign: "left"
-    // 下方放不下时翻到上方。
     property bool anchorFlip: false
     property bool followAnchor: true
-    // 自带尺寸绑定的子类（BranchPopup 等）关掉它，只用定位。
     property bool autoSizeToContent: true
     property int anchorGap: Theme.spaceSm
     property int edgeMargin: Theme.spaceMd
@@ -34,8 +27,6 @@ Popup {
     signal opening(var source)
     signal popupClosed()
 
-    // `opening` runs before sizing and placement: its handlers reset the
-    // content (filters, ratchets), and the popup is placed for that size.
     function openBelow(item) {
         if (!_beginOpen(item))
             return
@@ -57,10 +48,8 @@ Popup {
         open()
     }
 
-    // Gated on `visible`, not `opened`: `opened` turns true only after the
-    // enter transition, and content laid out on the first visible frame
-    // (implicit sizes settle in polish) would otherwise move the popup only
-    // once that transition ended — a visible jump.
+    // Gate on visible, not opened: opened flips after the enter transition, causing
+    // a visible jump once first-frame polish settles implicit sizes.
     function reposition() {
         if (!visible || !anchorItem)
             return
@@ -121,8 +110,8 @@ Popup {
 
     modal: false
     focus: true
-    // 每个带 CloseOnPressOutside 的弹层都会被同一次外点关闭，所以只有
-    // PopupLayerStack 栈顶携带它。dimmer 收不到指针事件，不能在遮罩里拦截。
+    // CloseOnPressOutside fires on every flagged popup at once, so only the top of
+    // PopupLayerStack carries it; Overlay.modal receives no pointer events.
     closePolicy: {
         var flags = root.closeOnEscape ? Popup.CloseOnEscape
                                        : Popup.NoAutoClose
@@ -152,16 +141,14 @@ Popup {
         PopupLayerStack.remove(root)
         root.popupClosed()
     }
-    // Destruction while open skips `closed` on some paths — a dead entry
-    // left on top would strip CloseOnPressOutside from every lower popup.
+    // Destruction while open can skip closed; a dead top entry would block lower popups.
     Component.onDestruction: PopupLayerStack.remove(root)
     onWidthChanged: if (followAnchor)
                         reposition()
     onHeightChanged: if (followAnchor)
                          reposition()
 
-    // Ancestors move the anchor (window resize, open transitions) without
-    // any geometry signal reaching the popup, so it is re-placed per frame.
+    // Ancestor movement emits no geometry signal to the popup, so track per frame.
     FrameAnimation {
         running: root.visible && root.followAnchor && root.anchorItem !== null
         onTriggered: root.reposition()

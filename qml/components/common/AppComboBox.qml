@@ -4,22 +4,15 @@ import QtQuick
 import QtQuick.Controls
 import SpanTui
 
-// The only dropdown in product QML. `activated(index)` carries the index in
-// the source model, not the filtered view. Custom delegates should build on
-// ComboOptionRow; otherwise they must call pickIndex(index) on click and
-// size to root.listWidth.
 Item {
     id: root
 
     property var model: []
     property int currentIndex: -1
     property bool filterable: true
-    // The face is always an input; the list only offers presets. Enter and
-    // blur commit through parseInput.
     property bool editable: false
     property var currentValue: undefined
     property var valueText: function(value) { return String(value) }
-    // fn(text) → value, or undefined/null to reject and roll back.
     property var parseInput: null
     property string suffixText: ""
     property string displayText: editable && currentValue !== undefined
@@ -33,19 +26,15 @@ Item {
     property string leadingProgramIcon: ""
     property bool warning: false
     property int maximumVisibleRows: 10
-    // Index into the filtered view.
     property int highlightedIndex: -1
     property var itemTextForIndex: function(index, modelData) {
         return String(modelData)
     }
-    // fn(index, modelData) → program path whose icon leads each option.
     property var itemProgramIconForIndex: null
     property Component delegate: defaultRow
 
     readonly property int count: model.length
     readonly property alias popup: comboPopup
-    // The popup has no right padding so the scrollbar reaches its edge; rows
-    // keep the spaceSm inset themselves.
     readonly property real listWidth: Math.max(
         0, comboPopup.availableWidth - Theme.spaceSm)
 
@@ -84,8 +73,6 @@ Item {
                ? filteredSourceIndex[viewIndex] : -1
     }
 
-    // Set when a pick or Esc already decided the value, so closing does not
-    // also commit the field text.
     property bool _suppressCloseCommit: false
 
     function commitText(text) {
@@ -104,8 +91,6 @@ Item {
             return
         root._suppressCloseCommit = true
         root.activated(src)
-        // Written now: if focus survives the close, the closed-face Binding
-        // (active only while unfocused) never shows the pick.
         if (root.editable)
             edit.text = root.valueText(root.model[src])
         comboPopup.close()
@@ -118,7 +103,6 @@ Item {
     Item {
         id: face
         anchors.fill: parent
-        // PopupToggleGuard.sourceHeld reads `down` off the anchor.
         readonly property bool down: faceMouse.pressed
 
         CrispSurface {
@@ -181,8 +165,7 @@ Item {
             clip: true
             selectByMouse: root.filterable || root.editable
             verticalAlignment: TextInput.AlignVCenter
-            // Read-only text is drawn by faceLabel: TextInput centers a CJK
-            // fallback line ~2px higher than Text with the same font.
+            // Read-only face uses Text: TextInput centers CJK fallback ~2px higher than Text.
             color: readOnly ? "transparent" : Theme.text
             selectionColor: Theme.textSelection
             selectedTextColor: Theme.text
@@ -193,7 +176,7 @@ Item {
                 cursorShape: Qt.IBeamCursor
             }
 
-            // Standalone Binding: the `on <prop>` form trips the raw-text style rule.
+            // Standalone Binding: `on text` triggers the raw-text style rule.
             Binding {
                 target: edit
                 property: "text"
@@ -203,8 +186,6 @@ Item {
                 restoreMode: Binding.RestoreNone
             }
 
-            // Editable: focus opens the presets; blur while open closes them
-            // (the commit runs in onAboutToHide); blur while closed commits.
             onActiveFocusChanged: {
                 if (!root.editable)
                     return
@@ -218,8 +199,6 @@ Item {
                 }
             }
 
-            // Set by ↑↓, cleared by typing: Enter then picks the highlight
-            // instead of committing the typed text.
             property bool highlightPicked: false
 
             function commit() {
@@ -245,8 +224,6 @@ Item {
                     root.highlightedIndex = popupList.rowCount > 0 ? 0 : -1
                     highlightPicked = false
                 } else {
-                    // An assignment parks the caret at the end and scrolls
-                    // the text; keep the head visible.
                     const self = edit
                     Qt.callLater(function() {
                         if (!comboPopup.opened)
@@ -306,13 +283,11 @@ Item {
             elide: Text.ElideRight
         }
 
-        // Placeholder. Hidden during IME composition, which would draw over it.
         UiText {
             anchors.fill: edit
             verticalAlignment: Text.AlignVCenter
             visible: edit.text.length === 0 && !edit.inputMethodComposing
-            // `visible`, not `opened`: opening clears the face text, and
-            // `opened` turns true only after the enter transition.
+            // Gate on visible, not opened: opened flips only after the enter transition.
             text: comboPopup.visible && (root.filterable || root.editable)
                   ? root.displayText : root.placeholderText
             tone: "muted"
@@ -333,8 +308,6 @@ Item {
                       ? Theme.text : Theme.muted)
         }
 
-        // Disabled while open: a press on the face is then an outside press
-        // that PopupToggleGuard turns into a single close, never a reopen.
         MouseArea {
             id: faceMouse
             anchors.fill: parent
@@ -358,16 +331,13 @@ Item {
             root.filterText = ""
             root.highlightedIndex = root.filteredSourceIndex.indexOf(
                                         root.currentIndex)
-            // A picker without a filter keeps its text: its face binding
-            // never lets go, so nothing would restore a cleared value.
             if (root.editable)
                 edit.text = root.displayText
             else if (root.filterable)
                 edit.text = ""
         }
 
-        // Not at click time: AppPopup takes focus on open, and the caret
-        // would never show.
+        // Defer focus: AppPopup takes focus on open, which would hide the caret.
         onOpened: {
             if (root.filterable || root.editable) {
                 edit.forceActiveFocus()

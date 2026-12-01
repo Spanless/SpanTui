@@ -24,6 +24,7 @@ namespace span::terminal {
 namespace {
 constexpr int kActivityTimeoutMs = 2000;
 constexpr int kStartRetryMs = 500;
+constexpr int kFirstViewportWaitMs = 1000;
 
 QHash<QString, QString> environmentOption(const QVariantMap &options) {
     QHash<QString, QString> environment;
@@ -34,8 +35,7 @@ QHash<QString, QString> environmentOption(const QVariantMap &options) {
     return environment;
 }
 
-// Runs `work` on a short-lived thread of its own: start() and stop() block on
-// Windows (CreatePseudoConsole, ClosePseudoConsole, a child that will not die).
+// Detached thread: ConPTY start/stop can block on Windows.
 void runDetached(const std::function<void()> &work)
 {
     try {
@@ -46,8 +46,6 @@ void runDetached(const std::function<void()> &work)
     }
 }
 
-// The deleter of every session process: whoever drops the last reference
-// never waits for it to stop.
 void retireProcess(TerminalProcess *process)
 {
     if (!process) return;
@@ -67,25 +65,13 @@ TerminalSession::TerminalSession(QString id, QString cwd, QVariantMap options, Q
                                  ProcessFactory processFactory, EngineFactory engineFactory)
     : QObject(parent),
       m_id(std::move(id)),
-      m_input(TerminalSessionInput::Sink{
-                  [this](const std::function<void(TerminalCoreWorker *)> &operation, TerminalInputKind kind) {
-                      postInput(operation, kind);
-                  },
-                  [this](const QByteArray &bytes, TerminalInputKind kind) {
-                      return m_process && m_process->write(bytes, kind);
-                  },
-                  [this]() { return m_process ? m_process->pendingWriteBytes() : qsizetype(0); },
-                  [this]() { return m_running; },
-                  [this]() { return m_processStarting; },
-                  [this](const QString &message) { emit errorOccurred(message); },
-              },
-              this),
       m_cwd(std::move(cwd)),
       m_commandLine(options.value(kSessionCommandLineKey).toString()),
       m_environment(environmentOption(options)),
       m_columns(std::max(1, options.value(kSessionColumnsKey, kDefaultColumns).toInt())),
       m_rows(std::max(1, options.value(kSessionRowsKey, kDefaultRows).toInt())),
       m_maxScrollback(options.value(kSessionMaxScrollbackKey, kDefaultMaxScrollbackLines).toInt()),
+      m_viewportSettled(options.contains(kSessionColumnsKey) || options.contains(kSessionRowsKey)),
       m_outputQueue(std::make_shared<TerminalOutputQueue>()),
       m_frameStore(std::make_shared<TerminalFrameStore>()),
       m_coreThread(new QThread(this)),
@@ -104,6 +90,12 @@ TerminalSession::TerminalSession(QString id, QString cwd, QVariantMap options, Q
     m_retryTimer.setInterval(kStartRetryMs);
     connect(&m_retryTimer, &QTimer::timeout, this, [this]() {
         if (m_lifecycle == Lifecycle::RetryWait) beginStartAttempt();
+    });
+    m_viewportWaitTimer.setSingleShot(true);
+    m_viewportWaitTimer.setInterval(kFirstViewportWaitMs);
+    connect(&m_viewportWaitTimer, &QTimer::timeout, this, [this]() {
+        m_viewportSettled = true;
+        launchProcess();
     });
 
     m_activityTimer.setSingleShot(true);
@@ -139,9 +131,7 @@ void TerminalSession::connectCore() {
             emit errorOccurred(message);
         }
     }, Qt::QueuedConnection);
-    // ConPTY keeps its own screen and only sends what changes on it: clearing
-    // ours alone would leave the child's next output aimed at rows that no
-    // longer hold what it expects (a vanished prompt).
+    // Clear ConPTY's shadow screen too so later child output doesn't target stale rows.
     connect(
         core, &TerminalCoreWorker::displayCleared, this,
         [this, core]() {
@@ -151,8 +141,12 @@ void TerminalSession::connectCore() {
     connect(core, &TerminalCoreWorker::frameAvailable, this, [this, core]() {
         if (core == m_core) handleFrameAvailable();
     }, Qt::QueuedConnection);
-    connect(core, &TerminalCoreWorker::outputRequested, this, &TerminalSession::writeToPty,
-            Qt::QueuedConnection);
+    connect(
+        core, &TerminalCoreWorker::inputErrorOccurred, this,
+        [this, core](const QString &message) {
+            if (core == m_core) emit errorOccurred(message);
+        },
+        Qt::QueuedConnection);
     connect(core, &TerminalCoreWorker::outputActivity, this,
             [this, core](const TerminalInputToken &token) {
         if (core == m_core && token.valid() && m_running) markActivity();
@@ -179,11 +173,14 @@ void TerminalSession::connectCore() {
 }
 
 TerminalSession::~TerminalSession() {
-    // Revoke producer callbacks before releasing the process and the core.
-    // Neither waits, even if a Windows lifecycle call is stuck.
+    // Revoke producer callbacks before releasing process/core; neither waits on teardown.
     {
         const std::lock_guard lock(m_callbackState->mutex);
         m_callbackState->owner = nullptr;
+    }
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
     }
     abandonQueuedWork();
     m_running = false;
@@ -257,6 +254,10 @@ QList<quint32> TerminalSession::jobProcessIds() const {
 
 quint64 TerminalSession::attachRenderConsumer(QObject *owner) {
     if (!owner || owner->thread() != thread()) return 0;
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
+    }
     const quint64 token = ++m_nextRenderConsumerToken;
     m_renderConsumerOwner = owner;
     m_renderConsumerToken = token;
@@ -275,6 +276,10 @@ bool TerminalSession::ownsRenderConsumer(quint64 token) const {
 
 void TerminalSession::detachRenderConsumer(quint64 token) {
     if (!token || token != m_renderConsumerToken) return;
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
+    }
     m_renderConsumerToken = 0;
     m_renderConsumerOwner.clear();
     m_renderOwnership->store(0, std::memory_order_release);
@@ -329,12 +334,7 @@ void TerminalSession::clearSelection(quint64 token)
 
 QString TerminalSession::selectedText() const
 {
-    if (!m_core || !m_coreThread || !m_coreThread->isRunning()) return {};
-    TerminalCoreWorker *core = m_core;
-    if (QThread::currentThread() == m_coreThread) return core->selectedText();
-    QString text;
-    QMetaObject::invokeMethod(core, [core, &text]() { text = core->selectedText(); }, Qt::BlockingQueuedConnection);
-    return text;
+    return m_frameStore ? m_frameStore->selectedText() : QString();
 }
 
 void TerminalSession::setSearchNeedle(quint64 token, const QString &needle)
@@ -386,6 +386,15 @@ void TerminalSession::setRenderConsumer(quint64 token, bool active, int maximumF
     });
 }
 
+void TerminalSession::setDirectFrameConsumer(quint64 token, TerminalFrameStore::DirectConsumer consumer)
+{
+    if (!ownsRenderConsumer(token)) return;
+    m_directFrameConsumer = std::move(consumer);
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer(m_directFrameConsumer);
+    }
+}
+
 void TerminalSession::setDefaultColors(const QColor &foreground, const QColor &background) {
     if (m_defaultForeground == foreground && m_defaultBackground == background) {
         return;
@@ -425,10 +434,12 @@ QString TerminalSession::colorFgBg() const {
 
 void TerminalSession::acknowledgeFrame(quint64 token, quint64 sequence) {
     if (!ownsRenderConsumer(token) || !m_frameStore || sequence == 0) return;
-    if (m_frameStore->acknowledgeNotification(sequence) == FrameNotificationDisposition::NotifyAgain)
-        QMetaObject::invokeMethod(this, &TerminalSession::handleFrameAvailable, Qt::QueuedConnection);
+    if (m_frameStore->acknowledgeNotification(sequence) == FrameNotificationDisposition::NotifyAgain) {
+        if (!m_frameStore->deliverDirect()) {
+            QMetaObject::invokeMethod(this, &TerminalSession::handleFrameAvailable, Qt::QueuedConnection);
+        }
+    }
 }
-
 
 bool TerminalSession::ensureCoreReady() {
     if (!m_core || !m_coreThread) {
@@ -438,9 +449,7 @@ bool TerminalSession::ensureCoreReady() {
         return false;
     }
     if (!m_coreThread->isRunning()) {
-        // QObject::moveToThread() must be issued by the object's current
-        // owner. Session APIs are GUI-thread APIs, so reject an accidental
-        // cross-thread first start instead of silently creating bad affinity.
+        // Reject cross-thread first start: moveToThread() requires current owner thread.
         if (QThread::currentThread() != thread() || m_core->thread() != thread()) {
             return false;
         }
@@ -508,6 +517,9 @@ void TerminalSession::beginStartAttempt() {
         shutdownCore();
         m_outputQueue = std::make_shared<TerminalOutputQueue>();
         m_frameStore = std::make_shared<TerminalFrameStore>();
+        if (m_directFrameConsumer) {
+            m_frameStore->setDirectConsumer(m_directFrameConsumer);
+        }
         m_coreThread = new QThread(this);
         m_core = new TerminalCoreWorker(m_id, columns(), rows(), m_maxScrollback,
                                         m_outputQueue, m_frameStore, nullptr, m_engineFactory);
@@ -517,8 +529,6 @@ void TerminalSession::beginStartAttempt() {
         m_core->setDefaultCursorShape(m_cursorShape);
         m_coreInitializationQueued = false;
         m_coreState = CoreStopped;
-        // The rebuilt core starts from a fresh engine; another epoch would
-        // only replace it with a second fresh one.
         m_needsNewTransportEpoch = false;
         connectCore();
     }
@@ -543,10 +553,24 @@ void TerminalSession::failStart(const QString &error) {
     else emit errorOccurred(error);
 }
 
+// Wait for bound view's initial viewport so the shell's first prompt isn't wrapped on resize (zsh PROMPT_SP).
+bool TerminalSession::awaitingFirstViewport()
+{
+    if (m_viewportSettled || !ownsRenderConsumer(m_renderConsumerToken)) return false;
+    if (!m_viewportWaitTimer.isActive()) {
+        TerminalViewportTrace::record(m_id, QStringLiteral("process-wait"),
+                                      {{QStringLiteral("timeoutMs"), kFirstViewportWaitMs}});
+        m_viewportWaitTimer.start();
+    }
+    return true;
+}
+
 void TerminalSession::launchProcess()
 {
     handleTitleChanged(QString());
     if (m_lifecycle != Lifecycle::StartingCore || m_coreState != CoreReady) return;
+    if (awaitingFirstViewport()) return;
+    m_viewportWaitTimer.stop();
     if (m_needsNewTransportEpoch) {
         beginCoreTransportEpoch();
         m_needsNewTransportEpoch = false;
@@ -559,8 +583,7 @@ void TerminalSession::launchProcess()
     const int rows = m_rows;
     const quint64 epoch = m_viewportEpoch;
     transitionTo(Lifecycle::StartingProcess);
-    // Through the Core first: the previous child's tail must be drained
-    // before the output queue opens for the next one.
+    // Drain previous child's tail on Core before opening output queue for next child.
     postCore([inputEpoch, callbackState, generation, columns, rows, epoch](TerminalCoreWorker *core) {
         if (!inputEpoch->active.load(std::memory_order_acquire)) return;
         core->setInputEpoch(inputEpoch);
@@ -613,7 +636,6 @@ void TerminalSession::startPreparedProcess(quint64 generation)
         const bool started = process && process->start(options, output, exit, &error);
         const QSize size(options.columns, options.rows);
         const std::lock_guard lock(callbackState->mutex);
-        // A session that is gone drops the event, and with it the process.
         if (TerminalSession *session = callbackState->owner) {
             QMetaObject::invokeMethod(
                 session,
@@ -635,7 +657,6 @@ void TerminalSession::handleProcessStarted(const std::shared_ptr<TerminalProcess
         return;
     }
     m_process = process;
-    // The Core resizes the child to any viewport committed while it started.
     postCore([process, size](TerminalCoreWorker *core) { core->attachProcess(process, size.width(), size.height()); });
     m_startupError.clear();
     m_exitCode = 0;
@@ -645,6 +666,11 @@ void TerminalSession::handleProcessStarted(const std::shared_ptr<TerminalProcess
 void TerminalSession::stop() {
     const bool wasRunning = m_running || starting();
     m_retryTimer.stop();
+    m_viewportWaitTimer.stop();
+    m_directFrameConsumer = {};
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
+    }
     abandonQueuedWork();
     ++m_processGeneration;
     transitionTo(Lifecycle::Stopped);
@@ -676,7 +702,7 @@ void TerminalSession::paste(const QString &text) {
         return;
     }
     markActivity();
-    m_input.paste(text);
+    postInput([text](TerminalCoreWorker *core) { core->paste(text); }, TerminalInputKind::User);
 }
 
 void TerminalSession::pasteClipboard(const QString &text, const QByteArray &png)
@@ -686,7 +712,8 @@ void TerminalSession::pasteClipboard(const QString &text, const QByteArray &png)
     }
     if (!text.isEmpty()) {
         markActivity();
-        m_input.paste(text, {{{QByteArray(kPasteMimeText.data(), kPasteMimeText.size()), text.toUtf8()}}, {}});
+        const TerminalPasteOffer offer{{{QByteArray(kPasteMimeText.data(), kPasteMimeText.size()), text.toUtf8()}}, {}};
+        postInput([text, offer](TerminalCoreWorker *core) { core->paste(text, offer); }, TerminalInputKind::User);
         return;
     }
     if (png.size() > kPasteImageMaxBytes) {
@@ -695,9 +722,6 @@ void TerminalSession::pasteClipboard(const QString &text, const QByteArray &png)
         return;
     }
     markActivity();
-    // The fallback is decided before the offer is queued, so the paste keeps
-    // its place among the keys typed around it; a child that takes the event
-    // leaves the staged copy to the staging prune.
     TerminalPasteOffer offer{{{QByteArray(kPasteMimePng.data(), kPasteMimePng.size()), png}}, {}};
     QString fallback;
     const PathQuoting quoting = pathQuoting();
@@ -713,7 +737,7 @@ void TerminalSession::pasteClipboard(const QString &text, const QByteArray &png)
             fallback = pastePaths({path}, quoting);
         }
     }
-    m_input.paste(fallback, offer);
+    postInput([fallback, offer](TerminalCoreWorker *core) { core->paste(fallback, offer); }, TerminalInputKind::User);
 }
 
 void TerminalSession::pasteFiles(const QStringList &paths)
@@ -739,7 +763,6 @@ PathQuoting TerminalSession::pathQuoting() const
     if (!m_commandLine.trimmed().isEmpty()) {
         return pathQuotingForCommandLine(m_commandLine);
     }
-    // "" starts the platform's default shell, the first one detected.
     const QVector<ShellCandidate> shells = detectShells();
     return shells.isEmpty() ? PathQuoting::Posix : pathQuotingForCommandLine(shells.constFirst().executable);
 }
@@ -750,8 +773,7 @@ void TerminalSession::interrupt() {
     }
     markActivity();
     m_inputEpoch->userSerial.fetch_add(1, std::memory_order_acq_rel);
-    // cancelQueued() closes an open bracketed-paste context itself.
-    m_input.cancelQueued(false);
+    postCore([](TerminalCoreWorker *core) { core->cancelQueuedInput(false); });
     if (!m_process->cancelPendingWritesAndInterrupt()) {
         emit errorOccurred(tr("Could not deliver interrupt to the terminal process."));
     }
@@ -775,12 +797,14 @@ void TerminalSession::requestViewport(int columns, int rows,
     m_columns = columns;
     m_rows = rows;
     m_viewportEpoch = viewportEpoch;
+    m_viewportSettled = true;
     TerminalViewportTrace::record(m_id, QStringLiteral("viewport-request"),
                                   {{QStringLiteral("columns"), columns},
                                    {QStringLiteral("rows"), rows},
                                    {QStringLiteral("epoch"), qint64(viewportEpoch)}});
     if (!ensureCoreReady()) return;
     postCore([columns, rows, viewportEpoch](TerminalCoreWorker *core) { core->resize(columns, rows, viewportEpoch); });
+    if (m_viewportWaitTimer.isActive()) launchProcess();
 }
 
 void TerminalSession::clearDisplay() {
@@ -861,10 +885,7 @@ void TerminalSession::setProgress(TerminalProgressState state, int value) {
 
 void TerminalSession::handleExit(quint32 exitCode, quint64 generation) {
     if (generation != m_processGeneration || (!m_running && !m_processStarting)) return;
-    // The child's last output can still be queued for the core. The host
-    // events it carries (title, progress, notifications) are only accepted
-    // under the live input epoch, so the core parses it before completeExit()
-    // ends the epoch; its signals are queued ahead of the completion.
+    // Settle queued output before ending the input epoch so trailing host events emit.
     const quint64 exitGeneration = ++m_processGeneration;
     if (!m_core || !m_coreThread || !m_coreThread->isRunning()) {
         completeExit(exitCode, exitGeneration);
@@ -883,12 +904,10 @@ void TerminalSession::handleExit(quint32 exitCode, quint64 generation) {
 
 void TerminalSession::completeExit(quint32 exitCode, quint64 generation)
 {
-    // A stop or restart while the core settled the output owns the session now.
     if (generation != m_processGeneration) return;
     m_exitCode = int(exitCode);
     transitionTo(Lifecycle::Exited);
     abandonQueuedWork();
-    // Progress belongs to the child that reported it.
     setProgress(TerminalProgressState::None, 0);
     m_process.reset();
     stopAcceptingOutput();
@@ -896,11 +915,6 @@ void TerminalSession::completeExit(quint32 exitCode, quint64 generation)
     m_needsNewTransportEpoch = true;
     clearActivity();
 }
-
-void TerminalSession::writeToPty(const QByteArray &bytes, const TerminalInputToken &token) {
-    m_input.writeFromEngine(bytes, token);
-}
-
 
 void TerminalSession::markActivity() {
     if (!m_active) {
@@ -924,7 +938,9 @@ void TerminalSession::abandonQueuedWork() {
         const std::lock_guard lock(m_inputEpoch->outputMutex);
         m_inputEpoch->active.store(false, std::memory_order_release);
     }
-    m_input.cancelQueued();
+    if (m_core && m_coreThread && m_coreThread->isRunning()) {
+        postCore([](TerminalCoreWorker *core) { core->cancelQueuedInput(true); });
+    }
 }
 
 void TerminalSession::stopAcceptingOutput() {
@@ -947,16 +963,17 @@ void TerminalSession::beginCoreTransportEpoch() {
     emit transportEpochChanged();
 }
 
-
 void TerminalSession::shutdownCore() {
     if (!m_core) {
         return;
     }
+    if (m_frameStore) {
+        m_frameStore->setDirectConsumer({});
+    }
     disconnect(m_core, nullptr, this, nullptr);
     if (m_outputQueue) {
         m_outputQueue->close();
-        // Waits for any wake callback currently executing in append(), then
-        // guarantees that future PTY callbacks cannot touch m_core.
+        // Waits for any in-flight wake callback so future PTY output cannot touch m_core.
         m_outputQueue->clearWakeCallback();
     }
     TerminalCoreWorker *core = m_core;
@@ -969,9 +986,7 @@ void TerminalSession::shutdownCore() {
         return;
     }
 
-    // Session teardown is a one-way ownership handoff. A wedged core cannot
-    // make the GUI wait; the isolated thread destroys itself after its queued
-    // shutdown reaches the event loop.
+    // One-way handoff: wedged core thread self-deletes on finish without blocking GUI.
     coreThread->setParent(nullptr);
     connect(coreThread, &QThread::finished,
             core, &QObject::deleteLater);

@@ -3,8 +3,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import SpanTui
 
-// Capsule track with a traveling sheen. Unknown or completed progress uses
-// the full-width overflow sweep so a stuck network op still reads as live.
 Item {
     id: root
 
@@ -54,8 +52,6 @@ Item {
         height: parent.height
         clip: true
         visible: width > 0
-        // Determinate steps glide to the new fill instead of jumping; the
-        // indeterminate sweep is always full width and needs no easing.
         Behavior on width {
             enabled: !root.reduceMotion && !root.indeterminate
             NumberAnimation {
@@ -94,7 +90,6 @@ Item {
         }
     }
 
-    // Sheen cadence: active overflow sweeps faster with a tighter pause.
     readonly property int sheenSweepActiveMs: 1100
     readonly property int sheenSweepIdleMs: 1400
     readonly property int sheenPauseActiveMs: 80

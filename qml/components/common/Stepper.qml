@@ -5,24 +5,15 @@ import QtQuick.Layouts
 import QtQuick.Window
 import SpanTui
 
-// Numeric stepper as one compound field on a sunken track — the same track
-// recipe as SegmentedControl: minus cell | value well | plus cell. The cells
-// are bare glyphs: hover only darkens the glyph (as on segments), a press
-// shows a track tint as action feedback; nothing is raised because nothing
-// is selected. The value well stretches when the
-// control fills a slot; editing it puts the focus ring on the track.
 Item {
     id: root
 
     property int value: 0
     property int minimumValue: 0
     property int maximumValue: 100
-    // Value well floor width — wide enough for two digits at uiMd.
     readonly property int valueW: 52
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
 
-    // Requested value from a ± click or a typed commit in the value well —
-    // already clamped to [min, max]; the caller writes it back to `value`.
     signal valueEdited(int value)
 
     implicitHeight: Theme.sizeMd
@@ -69,9 +60,7 @@ Item {
             Layout.fillHeight: true
             Layout.minimumWidth: root.valueW
 
-            // The well is a real input: click → select-all → type → Enter or
-            // blur commits (clamped); Esc reverts. No Binding on `text` — a
-            // binding would swallow typed text before the commit reads it.
+            // No Binding on text: it would overwrite typed input before commit reads it.
             TextInput {
                 id: valueEdit
                 anchors.fill: parent
@@ -89,7 +78,7 @@ Item {
                 function commitValue() {
                     const n = parseInt(text, 10)
                     if (isNaN(n)) {
-                        text = String(root.value)  // invalid rolls back
+                        text = String(root.value)
                         return
                     }
                     const clamped = root.clamp(n)
@@ -123,8 +112,6 @@ Item {
         }
     }
 
-    // One cell at the track's end: a bare glyph whose press tint is inset
-    // by thumbInset, so its radiusSm stays concentric with the radiusMd track.
     component StepperCell: Item {
         id: cell
         property string iconName: ""

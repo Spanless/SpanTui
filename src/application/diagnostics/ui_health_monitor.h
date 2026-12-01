@@ -21,9 +21,6 @@ class TerminalManager;
 
 namespace span::application::diagnostics {
 
-// A bounded, lock-free snapshot of GUI health. The watchdog thread reads only
-// atomics and precomputed paths; it never calls Qt GUI/QML objects. The
-// 250 ms heartbeat slows down 5x only while the window is minimized.
 class UiHealthMonitor final : public QObject {
     Q_OBJECT
 
@@ -61,4 +58,4 @@ private:
     std::atomic_bool m_started{false};
 };
 
-} // namespace span::application::diagnostics
+}

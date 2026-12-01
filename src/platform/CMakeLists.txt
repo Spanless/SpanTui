@@ -6,6 +6,7 @@ add_library(SpanPlatform STATIC
     directory_change_watcher.h
     font_conventions.h
     graphics_adapter.h
+    gui_thread_stack.h
     instance_lock.h
     keyboard_conventions.h
     local_endpoint.h
@@ -31,6 +32,7 @@ if(WIN32)
         windows/directory_change_watcher.cpp
         windows/font_conventions.cpp
         windows/graphics_adapter.cpp
+        windows/gui_thread_stack.cpp
         windows/instance_lock.cpp
         windows/keyboard_conventions.cpp
         windows/local_endpoint.cpp
@@ -50,6 +52,7 @@ else()
         macos/directory_change_watcher.cpp
         macos/font_conventions.cpp
         macos/graphics_adapter.mm
+        macos/gui_thread_stack.cpp
         macos/instance_lock.cpp
         macos/keyboard_conventions.cpp
         macos/local_endpoint.cpp
@@ -70,5 +73,4 @@ else()
         "-framework UniformTypeIdentifiers"
     )
 endif()
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanPlatform)

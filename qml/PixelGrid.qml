@@ -2,8 +2,7 @@ pragma Singleton
 
 import QtQuick
 
-// Physical-pixel geometry helpers. DPR is deliberately supplied by the caller:
-// a process-global value would be wrong as soon as a window crosses monitors.
+// Caller supplies DPR: a process-global DPR breaks when moving across monitors.
 QtObject {
     function safeDpr(value) {
         return Math.max(1, Number.isFinite(value) ? value : 1)

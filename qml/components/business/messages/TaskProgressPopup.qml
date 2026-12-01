@@ -6,8 +6,6 @@ import SpanTui
 AnchorPopup {
     id: root
 
-    // Per-row height estimate for the height clamp; the list itself stays
-    // delegate-sized once opened.
     readonly property int rowEstimate: 58
 
     implicitHeight: Theme.paneHeaderH

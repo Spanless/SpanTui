@@ -3,43 +3,22 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import SpanTui
 
-// Shared action rows for context menus.
-// The owner decides when to close; this list only presents and fires.
-//
-// Hover is one shared GlideHighlight pill that glides between rows instead
-// of a per-row fill (rows keep only their pressed fill). The pill is a soft
-// tint (accentOnOverlay, dangerOnOverlay for danger rows) and labels keep
-// their colour; only the muted glyphs lift to the label tone. A pressed row
-// deepens the tint (…OnOverlayPressed). Separator and disabled rows are not
-// glide targets — the pill stays on the last row, matching
-// pointer-in-a-gap behavior.
-//
-// A row whose action carries a non-empty `submenu` array shows a trailing
-// chevron; the host opens that array as a nested list (AppContextMenu).
-//
-// implicitHeight is arithmetic, not column.implicitHeight: positioner
-// relayout runs on a deferred polish pass, so a popup auto-size snapshot
-// taken in the same turn as a model swap (AppPopup._applyAutoSize) would see
-// fresh delegates still stacked at y=0 and read one row's height.
 Item {
     id: root
 
     property var actions: []
     property real rowWidth: 210
-    // Host binds the popup's visibility here; each false→true flip plays the
-    // staggered row entrance (row contents rise and fade in top-down).
     property bool revealed: true
-    // Rows past this index enter together so long menus never feel slow.
     readonly property int staggerRows: 8
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
 
-    // `row` is the delegate, for hosts that place a submenu beside it.
     signal triggered(var action, Item row)
-    // The pointer entered an enabled action row.
     signal rowHovered(var action, Item row)
 
     readonly property real separatorHeight: Theme.spaceMd
                                             + PixelGrid.hairline(renderDpr)
+    // Arithmetic implicitHeight: positioner relayout runs on polish, so same-turn
+    // AppPopup._applyAutoSize would measure fresh delegates stacked at y=0.
     readonly property real contentHeight: {
         let total = 0
         for (let i = 0; i < actions.length; ++i)
@@ -52,22 +31,6 @@ Item {
     implicitHeight: contentHeight
     width: implicitWidth
     height: implicitHeight
-
-    // Rows climb past the column to this root for the glide context —
-    // declared, not injected: QML cannot add dynamic properties to an
-    // object at runtime.
-    property var glideContext: glide.glideEnabled ? glide : null
-
-    // Rebuilt content invalidates the pill — re-snap on the next hover
-    // instead of sliding over from a stale row rect.
-    onActionsChanged: glide.reset()
-
-    GlideHighlight {
-        id: glide
-        target: column
-        fillColor: Theme.accentOnOverlay
-        dangerFillColor: Theme.dangerOnOverlay
-    }
 
     Column {
         id: column
@@ -82,24 +45,15 @@ Item {
 
                 required property var modelData
                 required property int index
-                // Entrance progress (0 → 1). Only the row contents move — the
-                // row rect itself stays put so the glide pill never maps to a
-                // shifted frame mid-entrance.
                 property real enter: 1
                 readonly property bool separator: modelData.separator === true
                 readonly property bool itemEnabled: modelData.enabled === undefined || modelData.enabled
                 readonly property bool danger: modelData.danger === true
-                // Not Array.isArray: a nested array read through a model
-                // element arrives as a sequence wrapper, which is not an Array.
+                // Not Array.isArray: nested model arrays arrive as QML sequence wrappers.
                 readonly property bool hasSubmenu: !!modelData.submenu
                                                    && modelData.submenu.length > 0
-                // GlideHighlight row contract: enabled action rows are
-                // targets; separators and disabled rows are skipped.
-                readonly property bool glideRow: !separator && itemEnabled
-                readonly property bool glideDanger: danger
-                readonly property bool onFill: glide.currentRow === actionRow
+                readonly property bool onFill: itemMouse.containsMouse
                                                || itemMouse.pressed
-                // 0 → 1 as the pill takes the row; glyph tones mix along it.
                 property real fillMix: onFill ? 1 : 0
                 Behavior on fillMix { NumberAnimation { duration: Theme.durHover } }
                 readonly property color labelColor: danger ? Theme.danger : Theme.text
@@ -121,19 +75,22 @@ Item {
                     opacity: Theme.fadeMd * actionRow.enter
                 }
 
-                // Press feedback only — hover chrome rides the shared pill.
                 CrispSurface {
                     visible: !actionRow.separator
                     anchors.fill: parent
                     devicePixelRatio: root.renderDpr
                     radius: Theme.radiusSm
-                    fillTopColor: actionRow.danger ? Theme.dangerOnOverlayPressed
-                                                   : Theme.accentOnOverlayPressed
+                    fillEnabled: actionRow.onFill
+                    fillTopColor: itemMouse.pressed
+                                  ? (actionRow.danger ? Theme.dangerOnOverlayPressed
+                                                      : Theme.accentOnOverlayPressed)
+                                  : (actionRow.danger ? Theme.dangerOnOverlay
+                                                      : Theme.accentOnOverlay)
                     fillMiddleColor: fillTopColor
                     fillBottomColor: fillTopColor
                     strokeEnabled: false
                     shadowEnabled: false
-                    opacity: itemMouse.pressed ? 1 : 0
+                    opacity: actionRow.onFill ? 1 : 0
                 }
 
                 Row {
@@ -147,8 +104,6 @@ Item {
                              * actionRow.enter
                     transform: Translate { y: (1 - actionRow.enter) * Theme.spaceSm }
 
-                    // `programIcon`: a program's own full-color icon in
-                    // place of a catalog glyph (e.g. one entry per shell).
                     ProgramIcon {
                         visible: path.length > 0
                         anchors.verticalCenter: parent.verticalCenter

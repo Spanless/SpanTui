@@ -4,8 +4,6 @@
 
 namespace span::terminal {
 
-// Owns only the presentation-side lifecycle.  It deliberately knows nothing
-// about QML positions, animations, ConPTY, or frame contents.
 class TerminalViewportLifecycle final {
 public:
     enum class State {

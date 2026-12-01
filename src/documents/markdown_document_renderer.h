@@ -11,10 +11,6 @@
 
 class QTextDocument;
 
-// Owns the derived, read-only presentation of a Markdown source buffer.
-// DocumentManager remains the single owner of editable text; this class only
-// normalizes GitHub-flavoured presentation extensions and decorates the
-// QTextDocument created by the preview surface.
 class MarkdownDocumentRenderer : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString source READ source WRITE setSource NOTIFY sourceChanged FINAL)
@@ -25,9 +21,6 @@ class MarkdownDocumentRenderer : public QObject {
     Q_PROPERTY(int pendingRemoteImageCount READ pendingRemoteImageCount NOTIFY remoteImageProgressChanged FINAL)
     Q_PROPERTY(int remoteImageTotal READ remoteImageTotal NOTIFY remoteImageProgressChanged FINAL)
     Q_PROPERTY(int remoteImageFailedCount READ remoteImageFailedCount NOTIFY remoteImageProgressChanged FINAL)
-    // Distinct http(s) image URLs in the current document. They stay unfetched
-    // until allowRemoteImages(): a fetch exposes the user's address to the
-    // image host, so loading is a per-document opt-in.
     Q_PROPERTY(int remoteImageCount READ remoteImageCount NOTIFY remoteImagesChanged FINAL)
     Q_PROPERTY(bool remoteImagesAllowed READ remoteImagesAllowed NOTIFY remoteImagesChanged FINAL)
 
@@ -52,13 +45,9 @@ public:
     Q_INVOKABLE void attach(QObject *quickTextDocument);
     Q_INVOKABLE void setDocumentFont(const QFont &font);
     Q_INVOKABLE int anchorPosition(const QString &href) const;
-    // Lets the current source fetch its remote images. Not persisted: any
-    // source change (another document, a reopen, a reload) withdraws it.
     Q_INVOKABLE void allowRemoteImages();
 
     void attachDocument(QTextDocument *document);
-    // Tests serve images from a loopback fixture, which the product policy
-    // refuses by design.
     void setNetworkPolicyForTesting(MarkdownRemoteImageLoader::NetworkPolicy policy);
 
 signals:
@@ -67,6 +56,7 @@ signals:
     void renderingChanged();
     void renderingStarted();
     void renderingFinished();
+    void renderingCancelled();
     void darkChanged();
     void remoteImageProgressChanged();
     void remoteImageCancelled();

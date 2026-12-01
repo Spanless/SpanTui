@@ -2,8 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Terminal tiles have a different close contract from ordinary content: the
-// container may disappear while the session remains available in the sidebar.
 AppDialog {
     id: root
 

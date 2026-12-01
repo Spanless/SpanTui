@@ -1,19 +1,7 @@
 import QtQuick
 import SpanTui
 
-// 24-column grid row — the framework owns column geometry; children land in
-// GridCol cells. A cell's width is `span / columns` of the width left after
-// gutters and hugged cells; a `hug` cell instead takes its content's
-// implicitWidth. Content inside a GridCol takes whatever the cell leaves;
-// labels and controls never negotiate width with each other.
-// Named GridRow/GridCol rather than Row/Col — a `Row` type here would
-// shadow QtQuick's positioner everywhere `import SpanTui` appears.
-//
-// v1 contract: only GridCol children, no wrap — a row whose cells overflow
-// the width clips (design the spans to fit). Cells keep their own implicit
-// height; the row centers each cell vertically, so no height binding runs
-// between row and cell (that loop class is banned by design here).
-// Widths snap to whole pixels.
+// Named GridRow (not Row) to avoid shadowing QtQuick.Row in import SpanTui.
 Item {
     id: root
 

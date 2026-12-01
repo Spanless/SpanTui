@@ -21,10 +21,8 @@ namespace span::terminal {
 
 namespace {
 
-// Channel difference above which a pixel counts as coloured.
 constexpr int kColorTolerance = 8;
 
-// Whether white ink left anything but grey (r = g = b = a): a colour glyph.
 bool hasColor(const QImage &pixels)
 {
     for (int y = 0; y < pixels.height(); ++y) {
@@ -57,10 +55,8 @@ TerminalGlyphRaster TerminalGlyphRasterizer::text(const TerminalGlyphCell &cell)
 {
     const qreal dpr = m_devicePixelRatio;
     const int width = deviceWidth(cell);
-    // The cell's font may be in use on another thread.
+    // Isolate QFont before shaping on worker thread.
     QFont font = TerminalFontSet::isolatedCopy(cell.font);
-    // Decorations are drawn as lines of their own. Painted glyphs keep grey
-    // antialiasing, valid on any background.
     font.setUnderline(false);
     font.setStrikeOut(false);
     font.setStyleStrategy(QFont::StyleStrategy(font.styleStrategy() | QFont::NoSubpixelAntialias));
@@ -77,19 +73,15 @@ TerminalGlyphRaster TerminalGlyphRasterizer::text(const TerminalGlyphCell &cell)
     layout.endLayout();
     if (!line.isValid()) return {};
 
-    // Wide glyphs are centred in their cells; overhang (italics, large
-    // symbols) gets a cell height of room on every side.
     const qreal spanWidth = width / dpr;
     const qreal centre = cell.columns > 1
         ? TerminalGlyphGeometry::snap(std::max<qreal>(0.0, (spanWidth - line.naturalTextWidth()) / 2.0), dpr)
         : 0.0;
-    // The baseline sits on a device pixel, so every row draws a glyph alike.
     const qreal baseline = TerminalGlyphGeometry::snap(m_baseline, dpr);
     if (std::optional<TerminalGlyphRaster> outlines = field(layout, QPointF(centre, baseline - line.ascent()))) {
         return *outlines;
     }
 
-    // Colour fonts are painted in white.
     const int pad = int(std::ceil(m_cellHeight * dpr));
     const QSize canvas(width + 2 * pad, int(std::ceil(m_cellHeight * dpr)) + 2 * pad);
     QImage image(canvas, QImage::Format_ARGB32_Premultiplied);
@@ -116,8 +108,6 @@ std::optional<TerminalGlyphRaster> TerminalGlyphRasterizer::field(const QTextLay
         narrow = narrow && narrowOutlines(run.rawFont());
     }
 
-    // The outlines at the generator's size, all on one grid: a base glyph and
-    // its marks make one field.
     const int scale = QT_DISTANCEFIELD_SCALE(narrow);
     const qreal unitsPerPixel =
         qreal(QT_DISTANCEFIELD_BASEFONTSIZE(narrow)) * scale / runs.constFirst().rawFont().pixelSize();
@@ -134,16 +124,12 @@ std::optional<TerminalGlyphRaster> TerminalGlyphRasterizer::field(const QTextLay
     if (outline.isEmpty()) return TerminalGlyphRaster{};
     outline.setFillRule(Qt::WindingFill);
 
-    // The generator places the outline's bounds a margin inside the field;
-    // the quad maps the field back onto the cell.
     const QDistanceField distanceField(outline, 0, narrow);
     const qreal texel = scale / unitsPerPixel;
     const qreal margin = QT_DISTANCEFIELD_RADIUS(narrow) / qreal(scale) * texel;
     const QRectF bounds = outline.boundingRect();
 
-    // Empty texels around the field, as far as the subpixel shader samples
-    // past the quad (two thirds of a device pixel, and the filter's
-    // neighbour), keep other glyphs out of it.
+    // Pad around field for subpixel shader's 2/3-px neighbor sampling.
     const int padding = int(std::ceil(0.667 / (texel * m_devicePixelRatio))) + 1;
     const QImage distances = distanceField.toImage(QImage::Format_Alpha8);
     TerminalGlyphRaster raster;
@@ -162,7 +148,7 @@ std::optional<TerminalGlyphRaster> TerminalGlyphRasterizer::field(const QTextLay
 
 QRawFont TerminalGlyphRasterizer::outlineFont(const QRawFont &font, qreal pixelSize)
 {
-    // Resizing makes a font engine, which DirectWrite takes its time over.
+    // Cache resized QRawFont: DirectWrite font engine creation is slow.
     const std::pair<QRawFont, qreal> key{font, pixelSize};
     const auto found = m_outlineFonts.constFind(key);
     if (found != m_outlineFonts.cend()) return *found;
@@ -173,8 +159,6 @@ QRawFont TerminalGlyphRasterizer::outlineFont(const QRawFont &font, qreal pixelS
 
 bool TerminalGlyphRasterizer::narrowOutlines(const QRawFont &font)
 {
-    // Qt Quick's rule: fine outlines get fields of double resolution, unless
-    // the font has too many glyphs for that.
     const auto found = m_narrowOutlines.constFind(font);
     if (found != m_narrowOutlines.cend()) return *found;
     const QFontEngine *engine = QRawFontPrivate::get(font)->fontEngine;
@@ -184,7 +168,6 @@ bool TerminalGlyphRasterizer::narrowOutlines(const QRawFont &font)
 
 TerminalGlyphRaster TerminalGlyphRasterizer::inked(const QImage &canvas, QPoint origin, bool color) const
 {
-    // Coverage keeps one byte a pixel: white's alpha.
     const QImage pixels =
         color || canvas.format() == QImage::Format_Alpha8 ? canvas : canvas.convertToFormat(QImage::Format_Alpha8);
     const int depth = pixels.depth() / 8;
@@ -218,8 +201,6 @@ TerminalGlyphRaster TerminalGlyphRasterizer::inked(const QImage &canvas, QPoint 
 TerminalGlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &glyph) const
 {
     const qreal dpr = m_devicePixelRatio;
-    // Cells start on device pixels, so pixels drawn at the origin are exact
-    // anywhere once translated.
     const QRectF cell(0, 0, glyph.cell.width(), glyph.cell.height());
     QVector<TerminalCoverageMesh> meshes;
     QVector<QRectF> rects;
@@ -234,7 +215,6 @@ TerminalGlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &g
         rects = TerminalBlockElements::rectangles(glyph.text, cell, dpr);
     }
 
-    // Antialiasing fringes may reach past the cell; the canvas spans them.
     qreal left = std::numeric_limits<qreal>::max();
     qreal top = left;
     qreal right = std::numeric_limits<qreal>::lowest();
@@ -258,7 +238,6 @@ TerminalGlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &g
     const QSize size(int(std::ceil(right * dpr)) - origin.x(), int(std::ceil(bottom * dpr)) - origin.y());
     QImage canvas(size, QImage::Format_Alpha8);
     canvas.fill(0);
-    // Coverage, source-over, as the GPU blended the geometry before.
     const auto cover = [&canvas](int x, int y, float coverage) {
         if (coverage <= 0) return;
         uchar *pixel = canvas.scanLine(y) + x;
@@ -284,8 +263,6 @@ TerminalGlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &g
         }
     }
     for (const QRectF &rect : rects) {
-        // Pixels whose centres the rectangle covers: top and left edges in,
-        // bottom and right out.
         const QRectF device(rect.left() * dpr - origin.x(), rect.top() * dpr - origin.y(), rect.width() * dpr,
                             rect.height() * dpr);
         const int firstX = std::max(0, int(std::ceil(device.left() - 0.5)));

@@ -2,8 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import SpanTui
 
-// Shared file-tree row used by the workspace tree. Git status is presentation
-// only; the owning view keeps navigation.
 ListItem {
     id: root
 
@@ -13,7 +11,7 @@ ListItem {
     property bool revealed: true
     property bool animateReveal: false
     property bool revealReady: false
-    // ListView recycles delegates; skip height animation across row identity.
+    // Skip height animation when ListView recycles this delegate for another row.
     property int recycleKey: 0
     property bool loading: false
     property bool rootDirectory: false
@@ -27,27 +25,9 @@ ListItem {
     readonly property string effectiveGitStatus:
         directory ? aggregateGitStatus : gitStatus
 
-    function gitColor(status) {
-        if (status === "ignored") return Theme.gitIgnored
-        if (status === "conflict" || status === "deleted") return Theme.gitDeleted
-        if (status === "added") return Theme.gitAdded
-        if (status === "renamed" || status === "copied") return Theme.gitRenamed
-        if (String(status || "").length > 0) return Theme.gitModified
-        return Theme.text
-    }
-
-    function gitLabel(status) {
-        if (status === "ignored") return ""
-        if (status === "conflict") return "!"
-        if (status === "added") return "A"
-        if (status === "deleted") return "D"
-        if (status === "renamed") return "R"
-        if (status === "copied") return "C"
-        return String(status || "").length > 0 ? "M" : ""
-    }
+    readonly property color statusColor: Theme.gitStatusColor(effectiveGitStatus)
 
     expandable: directory
-    // The chevron below owns the toggle; single clicks stay selection.
     toggleOnPress: false
     height: revealed ? rowHeight : 0
     implicitHeight: height
@@ -106,7 +86,7 @@ ListItem {
             expanded: root.expanded
             isRoot: root.rootDirectory
             size: Theme.iconMd
-            color: root.gitColor(root.effectiveGitStatus)
+            color: root.statusColor
         }
 
         UiText {
@@ -115,19 +95,15 @@ ListItem {
             Layout.minimumWidth: 0
             size: "md"
             text: root.fileName
-            color: root.gitColor(root.effectiveGitStatus)
+            color: root.statusColor
             elide: Text.ElideRight
         }
 
-        UiText {
-            visible: root.contentVisible && root.statusVisible
-                     && (root.statusText.length > 0
-                         || (root.effectiveGitStatus.length > 0
-                             && root.effectiveGitStatus !== "ignored"))
-            text: root.statusText.length > 0
-                  ? root.statusText : root.gitLabel(root.effectiveGitStatus)
-            color: root.gitColor(root.effectiveGitStatus)
-            size: "sm"
+        GitStatusMark {
+            id: statusMark
+            status: root.effectiveGitStatus
+            text: root.statusText.length > 0 ? root.statusText : statusMark.letter
+            visible: root.contentVisible && root.statusVisible && text.length > 0
         }
     }
 }

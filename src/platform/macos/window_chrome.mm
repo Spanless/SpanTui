@@ -11,8 +11,7 @@
 
 namespace {
 
-// Only the cocoa platform backs a QWindow with an NSView; offscreen test
-// runs have no native window at all.
+// Offscreen tests have no NSView/NSWindow.
 NSWindow *nsWindowOf(const QWindow *window)
 {
     if (!window || QGuiApplication::platformName() != QLatin1String("cocoa")) return nil;
@@ -20,7 +19,6 @@ NSWindow *nsWindowOf(const QWindow *window)
     return view.window;
 }
 
-// The WM_SIZE codes WindowChrome reports in on every platform.
 int nativeStateOf(Qt::WindowStates states)
 {
     if (states & Qt::WindowMinimized) return 1;
@@ -28,8 +26,6 @@ int nativeStateOf(Qt::WindowStates states)
     return 0;
 }
 
-// What a double click on a title bar does, as chosen in System Settings
-// (Desktop & Dock > "Double-click a window's title bar to").
 enum class TitleBarDoubleClick { Zoom, Minimize, None };
 
 TitleBarDoubleClick titleBarDoubleClickAction()
@@ -40,10 +36,7 @@ TitleBarDoubleClick titleBarDoubleClickAction()
     return TitleBarDoubleClick::Zoom;
 }
 
-// The rect the traffic lights cover, in the window's top-left logical
-// coordinates (the content view spans the whole frame under the transparent
-// title bar). Null in full screen, where the buttons live in the separate
-// title bar window that slides down over the content.
+// Traffic-light rect in top-left logical coords; null in full screen (separate titlebar window).
 QRectF captionButtonsRectOf(NSWindow *window)
 {
     if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return {};
@@ -65,7 +58,6 @@ QRectF captionButtonsRectOf(NSWindow *window)
 struct WindowChrome::Native {
     __weak NSWindow *window = nil;
     NSMutableArray<id> *observers = [NSMutableArray array];
-    // Last state reported through nativeWindowStateChanged.
     int lastNativeState = 0;
 
     void removeObservers()
@@ -86,18 +78,13 @@ WindowChrome::~WindowChrome() = default;
 void WindowChrome::attach(QQuickWindow *window)
 {
     Q_ASSERT(window);
-    // Native window, content under a transparent title bar: QML draws the
-    // band, the system keeps its traffic lights, shadow, resizing, zoom and
-    // full screen. The native window is created before the content expands
-    // over the title bar, so QML's declared rect stays the frame; created
-    // expanded, it would grow upward by the title bar, above the screen.
+    // Create NSWindow before expanding content over title bar; creating it
+    // already expanded grows the frame upward above the screen.
     const QRect declared = window->geometry();
     window->create();
     window->setFlags((window->flags() & ~Qt::FramelessWindowHint) | Qt::ExpandedClientAreaHint
                      | Qt::NoTitleBarBackgroundHint);
-    // The band carries no title, as on Windows. A compact unified toolbar
-    // gives the native title-bar band ~38 pt height so the traffic lights sit
-    // centered on the unified top header row shared with the panes.
+    // Compact unified toolbar gives ~38 pt title band so traffic lights center on header row.
     NSWindow *nsWindow = nsWindowOf(window);
     if (nsWindow) {
         nsWindow.titleVisibility = NSWindowTitleHidden;
@@ -109,9 +96,6 @@ void WindowChrome::attach(QQuickWindow *window)
     }
     window->setGeometry(declared);
     observeTransitions(window);
-    // The traffic lights keep their place in a windowed window; re-read on
-    // resize and on leaving full screen in case AppKit lays the title bar
-    // out again. Full screen keeps the last windowed rect.
     QPointer<WindowChrome> self(this);
     const auto syncCaptionButtons = [self] {
         if (!self) return;
@@ -196,7 +180,6 @@ bool WindowChrome::maximized() const
 
 bool WindowChrome::effectivelyMaximized() const
 {
-    // syncMaximizedFromNative keeps the zoom state across a minimize.
     return m_maximized;
 }
 
@@ -207,8 +190,6 @@ bool WindowChrome::systemCaptionButtons() const
 
 bool WindowChrome::nativeMoveOrResizeHeld(const QWindow *window)
 {
-    // Live resize has a reliable end notification on macOS; this only
-    // answers whether one is still running.
     NSWindow *nsWindow = nsWindowOf(window);
     return nsWindow && nsWindow.inLiveResize;
 }
@@ -259,8 +240,6 @@ bool WindowChrome::nativeEventFilter(const QByteArray &, void *, qintptr *)
     return false;
 }
 
-// A press on the title band's empty area moves the window, a double click
-// acts like one on a native title bar; registered items get their input.
 bool WindowChrome::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched != m_window || m_transitionFactsOnly) {

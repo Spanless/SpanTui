@@ -1,8 +1,6 @@
 import QtQuick
 import SpanTui
 
-// Compact "+adds -dels" stat pair for git surfaces. Each side hides when its
-// count is zero; mono digits keep the pair stable as values change.
 Row {
     id: root
 

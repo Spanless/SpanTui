@@ -5,18 +5,10 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Scheme editor: name field, workspace paper and interaction state layers,
-// terminal surfaces, and the 16 ANSI slots, each opening the shared palette
-// popup, plus live sample strips (UI states and terminal) rendered with the
-// draft colors. Built-ins always save as a copy; user schemes save
-// in place and can be renamed (the active slot follows the rename). Plain
-// section content — the sheet's shared viewport scrolls it.
 ColumnLayout {
     id: root
 
-    // Map from TerminalSettings.colorScheme(name) or null for a fresh scheme.
     property var sourceScheme: null
-    // Original name when editing an existing user scheme ("" otherwise).
     property string editingName: ""
     readonly property bool isNewScheme: editingName.length === 0
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
@@ -252,8 +244,6 @@ ColumnLayout {
 
         SectionLabel { text: qsTr("Preview") }
 
-        // Interaction states on the draft panel plate, stacked exactly like
-        // Theme.stateFill (selected under hover/pressed).
         CrispSurface {
             Layout.fillWidth: true
             Layout.preferredHeight: statePreview.implicitHeight + Theme.spaceMd * 2
@@ -417,7 +407,6 @@ ColumnLayout {
         }
     }
 
-    // One swatch = framed color box + label; clicking opens the palette popup.
     component SchemeSwatch: Item {
         id: swatch
 
@@ -425,7 +414,6 @@ ColumnLayout {
         property int ansiIndex: -1
         property string label: ""
         property bool withAlpha: false
-        // State layers are translucent; show them as they land on the panels.
         property bool onPlate: false
         readonly property color value: ansiIndex >= 0
                                       ? (draft.ansi[ansiIndex] ?? "#000000")
@@ -450,8 +438,6 @@ ColumnLayout {
             fillBottomColor: swatch.shown
             strokeEnabled: true
             strokeWidthPx: 1
-            // Neutral rim that darkens with the pointer; accent strokes belong
-            // to keyboard focus only.
             strokeColor: swatch.pressed ? Theme.text
                          : swatch.raised ? Theme.muted : Theme.border
             shadowEnabled: false

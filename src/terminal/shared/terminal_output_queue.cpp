@@ -54,8 +54,7 @@ bool TerminalOutputQueue::append(const QByteArray &bytes, bool endsWrite) {
         m_pending.append(bytes.constData() + offset, count);
         offset += count;
         m_appendedBytes += quint64(count);
-        // Recorded under the same lock as the final bytes, so a consumer
-        // never takes them without seeing the boundary.
+        // Record boundary under same lock as final bytes so consumers never miss it.
         if (endsWrite && offset == bytes.size()) m_writeEnds.push_back(m_appendedBytes);
         if (!m_wakeScheduled) {
             m_wakeScheduled = true;

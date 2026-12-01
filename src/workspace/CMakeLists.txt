@@ -18,5 +18,4 @@ add_library(SpanWorkspace STATIC
 target_link_libraries(SpanWorkspace
     PUBLIC SpanCore SpanPlatform Qt6::Concurrent Qt6::Gui
 )
-# QML-facing types (src/application/runtime/qml_types.h).
 qt_extract_metatypes(SpanWorkspace)

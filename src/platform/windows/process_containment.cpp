@@ -42,7 +42,6 @@ QString windowsErrorMessage(const QString &prefix, DWORD error = GetLastError())
     return message;
 }
 
-// CommandLineToArgvW-compatible quoting so paths with spaces stay one argument.
 QString quoteArgument(const QString &argument)
 {
     if (argument.isEmpty()) {
@@ -193,8 +192,7 @@ void installApplicationContainment()
         return;
     }
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    // BREAKAWAY_OK is required so the installer can leave this job. Without it,
-    // QProcess::startDetached still inherits kill-on-close and dies with us.
+    // BREAKAWAY_OK lets the installer outlive SpanTui instead of inheriting kill-on-close.
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
@@ -318,10 +316,7 @@ quint32 startUnaffiliatedProcess(const QString &executable,
     startupInfo.cb = sizeof(startupInfo);
     PROCESS_INFORMATION processInfo{};
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP;
-    // The installer must never inherit a kill-on-close job: the UI exits right
-    // after launching it, and a job-affiliated installer would be terminated
-    // while replacing files. Request breakaway whenever this process is in
-    // any job (our own job allows it; an outer CI/IDE job may not).
+    // Request breakaway whenever in any job so unaffiliated children aren't killed on exit.
     BOOL processInAnyJob = FALSE;
     IsProcessInJob(GetCurrentProcess(), nullptr, &processInAnyJob);
     const bool detachRequested = g_applicationJobOwnsProcess || processInAnyJob;
@@ -340,8 +335,7 @@ quint32 startUnaffiliatedProcess(const QString &executable,
         &startupInfo,
         &processInfo);
     if (!created && detachRequested) {
-        // Fail closed: silently dropping CREATE_BREAKAWAY_FROM_JOB would let
-        // the installer be killed mid-write, which is worse than not updating.
+        // Fail closed: dropping breakaway would kill the installer mid-write.
         if (errorMessage) {
             *errorMessage = windowsErrorMessage(
                 QStringLiteral("Could not start the process detached from its job:"));

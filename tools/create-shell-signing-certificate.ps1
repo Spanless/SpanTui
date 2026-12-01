@@ -1,23 +1,6 @@
-# Creates (or reuses) the self-signed CN=Span code-signing certificate that
-# signs the shell identity package (docs/workflow/release.md), and backs it up.
-#
-# The certificate lives in Cert:\CurrentUser\My with an exportable key, so the
-# maintainer can package locally (dev package) and CI can release with a copy:
-#   * -BackupDir writes SpanTui-shell-signing.pfx, its password file and the
-#     public .cer to a folder outside the checkout (dev clean deletes .dev\);
-#     keep that folder somewhere safe, e.g. next to the password manager.
-#   * -Publish creates the GitHub environment `release`, admits only master to
-#     it (deployment branch policy, so no pull request run can read its
-#     secrets) and stores the PFX and password as its secrets
-#     SHELL_SIGNING_PFX and SHELL_SIGNING_PFX_PASSWORD. Needs gh auth login
-#     with admin rights on the repository.
-#   * -Replace removes an existing certificate whose key cannot be exported
-#     (created by an earlier version of this script) and creates a new one.
-#     The installer trusts a certificate by thumbprint, so after a
-#     replacement the next update of an installed copy asks for elevation
-#     once to trust the new one; afterwards updates are silent again.
-#
-# Usage:  tools\create-shell-signing-certificate.ps1 -BackupDir <folder> [-Publish] [-Replace]
+# Creates/reuses exportable self-signed CN=Span cert in Cert:\CurrentUser\My, backs up PFX/CER outside repo,
+# and optionally publishes GitHub `release` env secrets (docs/dev.md).
+# Usage: tools\create-shell-signing-certificate.ps1 -BackupDir <folder> [-Publish] [-Replace]
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$BackupDir,

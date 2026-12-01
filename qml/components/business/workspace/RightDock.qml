@@ -14,21 +14,16 @@ Item {
         ? WorkspaceController.projectContext(projectPath) : null
     readonly property FileTreeModel projectFileTree: projectContext ? projectContext.fileTree : null
     readonly property GitRepository projectGit: projectContext ? projectContext.gitRepository : null
-    // A remote session binds a saved SSH host instead: the dock then shows
-    // only that host's file browser — remote hosts have no Git pages.
     readonly property string remoteHostId: WorkspaceController.boundRemoteHostId
     readonly property bool remote: remoteHostId.length > 0
     readonly property RemoteHostContext remoteContext: remote ? WorkspaceController.remoteContext(remoteHostId)
                                                               : null
-    // Without a usable Git the Changes and History pages do not exist: the
-    // dock shows the file tree alone and drops its page rail.
     readonly property bool gitPages: Tools.gitAvailable
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
     readonly property Window hostWindow: Window.window
     readonly property real topBandHeight: hostWindow && hostWindow.topBarHeight > 0
                                           ? hostWindow.topBarHeight : Theme.paneHeaderH
 
-    // Hairlines sit above the dock surface, matching the tile seam tier.
     readonly property int layerSeam: 30
 
     Component.onCompleted: {
@@ -41,8 +36,6 @@ Item {
         color: Theme.surfaceRaised
     }
 
-    // The dock owns the zone seam on its left edge and the window-edge
-    // rails on the right/bottom — same single-hairline rule as tiles.
     PixelLine {
         z: root.layerSeam
         vertical: true
@@ -67,9 +60,6 @@ Item {
         lineColor: Theme.border
     }
 
-    // Header shares the window's unified top-band height so its bottom hairline
-    // continues the sidebar and center tiles' header line cleanly across the
-    // window, followed by the full-width page body.
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -120,13 +110,9 @@ Item {
             id: dockBody
             Layout.fillWidth: true
             Layout.fillHeight: true
-            // The dock body owns the page gutter on all sides (matching the
-            // sidebar's spaceMd list inset).
             Layout.margins: Theme.spaceMd
-            // Both bodies stay alive: a Loader swap destroys the old page and
-            // can abort in-flight delegate incubation inside its lists, which
-            // surfaces "Cannot create delegate / destroyed during incubation"
-            // warnings as message toasts.
+            // Keep bodies alive instead of swapping via Loader: destroying a ListView during
+            // delegate incubation emits "Cannot create delegate" warnings to MessageCenter.
             currentIndex: root.remote ? 2 : (root.page === "files" || !root.gitPages ? 1 : 0)
 
             GitPane {

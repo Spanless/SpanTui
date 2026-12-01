@@ -217,7 +217,7 @@ QVector<TerminalColorScheme> builtinColorSchemes() {
     // Span: warm stone neutrals with a soft denim accent and the rose cursor
     // as signature. Panels sit one visible step off the content paper;
     // list selection is a soft accent tint (hover and press stay neutral), so
-    // the selected row reads apart from the hover pill.
+    // the selected row reads apart from the hover fill.
     TerminalColorScheme spanDark = familyScheme(kDefaultDarkColorScheme.data(), true, "#131211", "#1b1a18", "#93a5d8",
                                                 "#ebe7df", "#131211", "#d86575", "#3d93a5d8");
     spanDark.uiSelection = QColor(QLatin1String("#3d93a5d8"));

@@ -13,9 +13,6 @@ namespace span::remote {
 
 class RemoteShellChannel;
 
-// One reading of a Linux host's kernel counters. CPU and network fields are
-// running totals; rates come from the difference of two readings. Fields the
-// host does not report stay -1.
 struct RemoteSystemSample {
     quint64 cpuTotal = 0;
     quint64 cpuIdle = 0;
@@ -28,17 +25,9 @@ struct RemoteSystemSample {
     QString loadAverage;
 };
 
-// The POSIX shell script that prints one reading from /proc and `df`; exits 3
-// when the host has no /proc/stat (not Linux).
 QString remoteSystemSampleScript();
-// Parses the script's output; nullopt when the CPU line is missing.
 std::optional<RemoteSystemSample> parseRemoteSystemSample(const QByteArray &payload);
 
-// Resource usage of the server behind a remote terminal: CPU, memory, the
-// root filesystem and network throughput, polled through the host's shell
-// channel (shared with the file browser). Polls only while some view shows
-// the figures (setConsumerVisible), one request in flight at a time, and
-// never reconnects a failed channel — the file browser's Reconnect does.
 class RemoteSystemMonitor final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool available READ available NOTIFY sampleChanged FINAL)

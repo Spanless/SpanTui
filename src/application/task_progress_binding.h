@@ -26,9 +26,6 @@ enum class ProgressOwner {
 QString taskProgressSource(ProgressOwner owner);
 QString taskProgressSourceForGitOperation(const QString &operation);
 
-// Adapts the shared owner progress contract to one stable task source. Keeping
-// this mapping outside workspace startup makes every source/result route
-// independently testable.
 class TaskProgressBinding final : public QObject {
     Q_OBJECT
 
@@ -37,8 +34,6 @@ public:
                         QObject *parent = nullptr);
     TaskProgressBinding(TaskProgressService *service, QString source,
                         QObject *parent = nullptr);
-    // Cancels every still-running source this binding started, so an owner
-    // destroyed mid-operation can never leave a permanently spinning task.
     ~TaskProgressBinding() override;
 
     QString source() const;
@@ -64,9 +59,6 @@ private:
     QSet<QString> m_activeSources;
 };
 
-// Routes an owner's progressStarted/progressChanged/progressFinished to one
-// task source. The binding is parented to the owner: a destroyed owner leaves
-// no running entry.
 template <typename Owner> void bindProgress(TaskProgressService *service, Owner *owner, ProgressOwner source)
 {
     auto *binding = new TaskProgressBinding(service, source, owner);
@@ -75,11 +67,8 @@ template <typename Owner> void bindProgress(TaskProgressService *service, Owner 
     QObject::connect(owner, &Owner::progressFinished, binding, &TaskProgressBinding::progressFinished);
 }
 
-// Git reports raw operation names; start and finish derive the task source
-// from the same name, so they always pair. `lifetime` scopes the entries and
-// ends the binding.
 void bindGitProgress(TaskProgressService *service, GitRepositoryService *git, QObject *lifetime);
 
-} // namespace span::application
+}
 
 Q_DECLARE_METATYPE(span::application::ProgressOwner)

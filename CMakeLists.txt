@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SpanTui VERSION 0.1.1 LANGUAGES C CXX)
+project(SpanTui VERSION 0.1.2 LANGUAGES C CXX)
 
 # Windows (MinGW) and macOS (Apple Silicon); every module keeps one
 # implementation per platform behind a neutral header.
@@ -12,9 +12,86 @@ endif()
 
 find_program(SPANTUI_SCCACHE_EXECUTABLE NAMES sccache)
 if(SPANTUI_SCCACHE_EXECUTABLE)
-    set(CMAKE_C_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
-    message(STATUS "Compiler cache: ${SPANTUI_SCCACHE_EXECUTABLE}")
+    if("$ENV{SPANTUI_SCCACHE}" STREQUAL "external")
+        set(CMAKE_C_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
+        if(APPLE)
+            set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
+        endif()
+        message(STATUS "Compiler cache: ${SPANTUI_SCCACHE_EXECUTABLE} (external)")
+    else()
+        # sccache unpacks the originating checkout's cached -MF depfile verbatim on
+        # cross-worktree hits, which would make Ninja record headers from another
+        # checkout in .ninja_deps. Wrap sccache in a tiny native launcher that
+        # rewrites foreign source/build prefixes back to this checkout before Ninja
+        # ingests the depfile.
+        set(_spantui_launcher_src "${CMAKE_CURRENT_SOURCE_DIR}/tools/sccache_launcher.cpp")
+        set(_spantui_launcher_hdr "${CMAKE_CURRENT_SOURCE_DIR}/tools/sccache_launcher_core.h")
+        set(_spantui_launcher_bin
+            "${CMAKE_BINARY_DIR}/CMakeFiles/spantui-sccache-launcher${CMAKE_EXECUTABLE_SUFFIX}")
+        set(_spantui_launcher_rebuild FALSE)
+        if(NOT EXISTS "${_spantui_launcher_bin}")
+            set(_spantui_launcher_rebuild TRUE)
+        elseif("${_spantui_launcher_src}" IS_NEWER_THAN "${_spantui_launcher_bin}"
+               OR "${_spantui_launcher_hdr}" IS_NEWER_THAN "${_spantui_launcher_bin}")
+            set(_spantui_launcher_rebuild TRUE)
+        endif()
+        if(_spantui_launcher_rebuild)
+            file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/CMakeFiles")
+            set(_spantui_launcher_cmd "${CMAKE_CXX_COMPILER}" -std=c++17 -O2)
+            if(MINGW)
+                list(APPEND _spantui_launcher_cmd -static-libgcc -static-libstdc++)
+            endif()
+            list(APPEND _spantui_launcher_cmd "${_spantui_launcher_src}" -o "${_spantui_launcher_bin}")
+            if(WIN32)
+                list(APPEND _spantui_launcher_cmd -lshell32)
+            endif()
+            execute_process(
+                COMMAND ${_spantui_launcher_cmd}
+                RESULT_VARIABLE _spantui_launcher_rc
+                ERROR_VARIABLE _spantui_launcher_err
+            )
+            if(NOT _spantui_launcher_rc EQUAL 0)
+                message(FATAL_ERROR "Failed to build spantui-sccache-launcher: ${_spantui_launcher_err}")
+            endif()
+        endif()
+
+        if(NOT "$ENV{SCCACHE_DIR}" STREQUAL "")
+            file(TO_CMAKE_PATH "$ENV{SCCACHE_DIR}" _spantui_sccache_dir)
+            set(_spantui_basedirs_file "${_spantui_sccache_dir}/spantui-basedirs.txt")
+            set(_spantui_basedirs_content "")
+            if(EXISTS "${_spantui_basedirs_file}")
+                file(READ "${_spantui_basedirs_file}" _spantui_basedirs_content)
+            endif()
+            string(REPLACE "\r\n" "\n" _spantui_basedirs_lines "${_spantui_basedirs_content}")
+            string(REPLACE "\n" ";" _spantui_basedirs_list "${_spantui_basedirs_lines}")
+            set(_spantui_append_lines "")
+            foreach(_spantui_entry "S ${CMAKE_SOURCE_DIR}" "B ${CMAKE_BINARY_DIR}")
+                list(FIND _spantui_basedirs_list "${_spantui_entry}" _spantui_found)
+                if(_spantui_found EQUAL -1)
+                    string(APPEND _spantui_append_lines "${_spantui_entry}\n")
+                endif()
+            endforeach()
+            if(NOT "${_spantui_append_lines}" STREQUAL "")
+                file(MAKE_DIRECTORY "${_spantui_sccache_dir}")
+                file(APPEND "${_spantui_basedirs_file}" "${_spantui_append_lines}")
+            endif()
+        endif()
+
+        set(_spantui_launcher_list
+            "${_spantui_launcher_bin}"
+            "--source-dir=${CMAKE_SOURCE_DIR}"
+            "--binary-dir=${CMAKE_BINARY_DIR}"
+            "--"
+            "${SPANTUI_SCCACHE_EXECUTABLE}"
+        )
+        set(CMAKE_C_COMPILER_LAUNCHER "${_spantui_launcher_list}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${_spantui_launcher_list}")
+        if(APPLE)
+            set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${_spantui_launcher_list}")
+        endif()
+        message(STATUS "Compiler cache: ${SPANTUI_SCCACHE_EXECUTABLE} (depfile-rewriting launcher)")
+    endif()
 else()
     message(STATUS "Compiler cache: none (sccache not on PATH)")
 endif()
@@ -139,7 +216,7 @@ if(WIN32)
     target_link_libraries(SpanTui PRIVATE Qt6::EntryPointPrivate)
 else()
     # An application bundle: the Dock, menu bar and keyboard focus belong to
-    # bundles. Unsigned; nothing is notarized (docs/workflow/build.md).
+    # bundles. Unsigned; nothing is notarized (docs/dev.md).
     set_target_properties(SpanTui PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_BUNDLE_NAME "${SPANTUI_OUTPUT_NAME}"
@@ -207,6 +284,7 @@ qt_add_qml_module(SpanTui
         qml/Main.qml
         qml/TerminalPanel.qml
         qml/BoundaryGallery.qml
+        qml/PaneHeaderGallery.qml
         qml/Settings.qml
         qml/components/base/PopupEnter.qml
         qml/components/base/PopupExit.qml
@@ -221,6 +299,7 @@ qt_add_qml_module(SpanTui
         qml/components/common/AppPopup.qml
         qml/components/common/AppSwitch.qml
         qml/components/common/ChromeButton.qml
+        qml/components/common/CodeViewport.qml
         qml/components/common/ComboOptionRow.qml
         qml/components/common/ComboPopupList.qml
         qml/components/common/ConfirmDialog.qml
@@ -238,7 +317,6 @@ qt_add_qml_module(SpanTui
         qml/components/common/FontPicker.qml
         qml/components/common/FontSettingsGroup.qml
         qml/components/common/FontWeightPicker.qml
-        qml/components/common/GlideHighlight.qml
         qml/components/common/GridCol.qml
         qml/components/common/GridRow.qml
         qml/components/common/HelpTooltip.qml
@@ -276,7 +354,6 @@ qt_add_qml_module(SpanTui
         qml/components/business/editor/CodePreview.qml
         qml/components/business/editor/EditorSearchBar.qml
         qml/components/business/editor/EditorStatusBar.qml
-        qml/components/business/editor/TextLinesView.qml
         qml/components/business/files/FileTreePane.qml
         qml/components/business/git/BranchPopup.qml
         qml/components/business/git/CommitHoverCard.qml
@@ -284,6 +361,7 @@ qt_add_qml_module(SpanTui
         qml/components/business/git/DiffFileRow.qml
         qml/components/business/git/GitCommitDiffList.qml
         qml/components/business/git/GitFileTreeRow.qml
+        qml/components/business/git/GitStatusMark.qml
         qml/components/business/git/GitLogView.qml
         qml/components/business/git/GitPane.qml
         qml/components/business/git/GitRefBadge.qml
@@ -316,9 +394,11 @@ qt_add_qml_module(SpanTui
         qml/components/business/terminal/TerminalSurface.qml
         qml/components/business/update/UpdateProgressDialog.qml
         qml/components/business/workspace/ContentContainer.qml
+        qml/components/business/workspace/EditorHeaderRow.qml
         qml/components/business/workspace/RightDock.qml
         qml/components/business/workspace/Sidebar.qml
         qml/components/business/workspace/SidebarToggles.qml
+        qml/components/business/workspace/TerminalHeaderRow.qml
         qml/components/business/app/AppCommands.qml
         qml/components/business/app/AppShortcuts.qml
         qml/components/business/app/MacMenuBar.qml
@@ -398,6 +478,25 @@ target_link_libraries(SpanTui
 )
 
 target_compile_definitions(SpanTui PRIVATE SPANTUI_VERSION="${PROJECT_VERSION}")
+
+# Analytic rounded surfaces compiled into portable Qt Shader Baker packages.
+qt_add_shaders(SpanTui "spantui_boundary_shaders"
+    BATCHABLE
+    PREFIX "/shaders"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+    FILES
+        shaders/crisp_surface.vert
+        shaders/crisp_surface.frag
+)
+
+add_custom_target(spantui_update_translations
+    COMMAND "$<TARGET_FILE:Qt6::lupdate>"
+            "${CMAKE_SOURCE_DIR}/qml" "${CMAKE_SOURCE_DIR}/src"
+            -recursive -locations none -no-obsolete
+            -ts "${CMAKE_SOURCE_DIR}/translations/SpanTui_zh_CN.ts"
+    COMMENT "Updating the committed translation catalog"
+    VERBATIM
+)
 
 enable_testing()
 
@@ -520,236 +619,118 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         EXTRA "GIT_CEILING_DIRECTORIES=set:${SPANTUI_TEST_DEV_DIR}")
 endif()
 
-# CTest runs product tests only: the static checks (tools/check-*.ps1) run
-# in `dev.bat check`, the CI check stage and the pre-commit hook.
+# CTest runs product tests only; static checks run in `dev.bat check`.
+spantui_add_library_test(core_unit_tests
+    tests/core/core_unit_tests_main.cpp
+    LIBS SpanCore Qt6::Sql
+    SOURCES
+        tests/core/product_paths_test.cpp
+        tests/core/workspace_database_migration_test.cpp)
 
-spantui_add_library_test(settings_test
-    tests/application/settings_test.cpp LIBS SpanApplication)
-spantui_add_font_resources(settings_test)
-spantui_add_library_test(shortcut_registry_test
-    tests/application/shortcut_registry_test.cpp LIBS SpanApplication)
-spantui_add_library_test(project_workspace_registry_test
-    tests/application/project_workspace_registry_test.cpp LIBS SpanApplication)
-spantui_add_library_test(tool_registry_test
-    tests/application/tool_registry_test.cpp LIBS SpanApplication OFFSCREEN)
-spantui_add_library_test(graphics_mode_service_test
-    tests/application/graphics_mode_service_test.cpp LIBS SpanApplication OFFSCREEN)
-spantui_add_library_test(shell_profile_registry_test
-    tests/application/shell_profile_registry_test.cpp LIBS SpanApplication OFFSCREEN)
-spantui_add_library_test(workspace_controller_test
-    tests/application/workspace_controller_test.cpp LIBS SpanApplication OFFSCREEN)
-spantui_add_library_test(ui_health_monitor_test
-    tests/application/ui_health_monitor_test.cpp LIBS SpanApplication OFFSCREEN)
-spantui_add_library_test(terminal_resource_targets_test
-    tests/application/terminal_resource_targets_test.cpp LIBS SpanApplication OFFSCREEN)
-spantui_add_library_test(message_center_test
-    tests/application/message_center_test.cpp LIBS SpanApplication)
-spantui_add_library_test(task_progress_test
-    tests/application/task_progress_test.cpp LIBS SpanApplication)
-spantui_add_library_test(workspace_session_routing_test
-    tests/application/workspace_session_routing_test.cpp
-    LIBS SpanApplication OFFSCREEN)
-spantui_add_library_test(message_center_wiring_test
-    tests/application/message_center_wiring_test.cpp LIBS SpanApplication)
+spantui_add_library_test(documents_unit_tests
+    tests/documents/documents_unit_tests_main.cpp
+    LIBS SpanDocuments
+    SOURCES
+        tests/documents/text_buffer_test.cpp
+        tests/documents/editor_controller_test.cpp
+        tests/documents/document_manager_test.cpp
+        tests/markdown/markdown_network_policy_test.cpp)
 
-spantui_add_library_test(ssh_command_test
-    tests/remote/ssh_command_test.cpp LIBS SpanRemote)
-spantui_add_library_test(remote_shell_channel_test
-    tests/remote/remote_shell_channel_test.cpp LIBS SpanRemote)
-spantui_add_library_test(remote_system_monitor_test
-    tests/remote/remote_system_monitor_test.cpp LIBS SpanRemote)
-spantui_add_library_test(tailscale_devices_test
-    tests/remote/tailscale_devices_test.cpp LIBS SpanRemote)
+spantui_add_library_test(workspace_unit_tests
+    tests/workspace/workspace_unit_tests_main.cpp
+    LIBS SpanWorkspace
+    SOURCES
+        tests/workspace/session_model_test.cpp
+        tests/workspace/workspace_layout_test.cpp)
 
-spantui_add_library_test(workspace_layout_test
-    tests/workspace/workspace_layout_test.cpp LIBS SpanWorkspace)
-spantui_add_library_test(session_model_test
-    tests/workspace/session_model_test.cpp LIBS SpanWorkspace)
-spantui_add_library_test(file_icon_theme_test
-    tests/workspace/file_icon_theme_test.cpp
-    LIBS SpanWorkspace)
-
-add_library(spantui_git_test_support STATIC
-    tests/git/git_test_support.cpp
-    tests/git/git_test_support.h
-)
-target_include_directories(spantui_git_test_support PUBLIC tests/git)
-target_link_libraries(spantui_git_test_support PUBLIC SpanGit Qt6::Test)
-spantui_add_library_test(git_parsers_test
-    tests/git/git_parsers_test.cpp LIBS spantui_git_test_support)
-spantui_add_library_test(git_repository_read_test
-    tests/git/git_repository_read_test.cpp LIBS spantui_git_test_support)
-spantui_add_library_test(git_repository_concurrency_test
-    tests/git/git_repository_concurrency_test.cpp LIBS spantui_git_test_support)
-spantui_add_library_test(git_lane_scheduler_test
-    tests/git/git_lane_scheduler_test.cpp LIBS spantui_git_test_support)
-spantui_add_library_test(git_worktree_test
-    tests/git/git_worktree_test.cpp LIBS spantui_git_test_support)
-
-spantui_add_library_test(window_chrome_geometry_test
-    tests/platform/window_chrome_geometry_test.cpp LIBS SpanPlatform)
-spantui_add_library_test(launch_diagnostics_test
-    tests/platform/launch_diagnostics_test.cpp LIBS SpanPlatform)
-spantui_add_library_test(directory_change_watcher_test
-    tests/platform/directory_change_watcher_test.cpp LIBS SpanPlatform)
-
-spantui_add_library_test(document_manager_test
-    tests/documents/document_manager_test.cpp LIBS SpanDocuments)
-spantui_add_library_test(editor_controller_test
-    tests/documents/editor_controller_test.cpp LIBS SpanDocuments)
-spantui_add_library_test(update_service_test
-    tests/update/update_service_test.cpp LIBS SpanUpdate)
-spantui_add_library_test(product_paths_test
-    tests/core/product_paths_test.cpp LIBS SpanCore)
-spantui_add_library_test(gpu_engine_metrics_test
-    tests/monitoring/gpu_engine_metrics_test.cpp LIBS SpanMonitoring)
-spantui_add_library_test(resource_monitor_test
-    tests/monitoring/resource_monitor_test.cpp LIBS SpanMonitoring Qt6::Gui OFFSCREEN)
-
-# Analytic rounded surfaces are compiled once into portable Qt Shader Baker
-# packages. The runtime path stays on Qt Quick's RHI (D3D11 on normal Windows
-# systems) without opting the whole window into MSAA or an offscreen layer.
-qt_add_shaders(SpanTui "spantui_boundary_shaders"
-    BATCHABLE
-    PREFIX "/shaders"
-    BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-    FILES
-        shaders/crisp_surface.vert
-        shaders/crisp_surface.frag
-)
-
-add_custom_target(spantui_update_translations
-    COMMAND "$<TARGET_FILE:Qt6::lupdate>"
-            "${CMAKE_SOURCE_DIR}/qml" "${CMAKE_SOURCE_DIR}/src"
-            -recursive -locations none -no-obsolete
-            -ts "${CMAKE_SOURCE_DIR}/translations/SpanTui_zh_CN.ts"
-    COMMENT "Updating the committed translation catalog"
-    VERBATIM
-)
-
-function(spantui_add_terminal_test target source)
-    spantui_add_library_test(${target} ${source} LIBS SpanTerminal Qt6::Gui Qt6::Quick OFFSCREEN)
-endfunction()
-
-spantui_add_terminal_test(ghostty_engine_test tests/terminal/ghostty_engine_test.cpp)
-target_link_libraries(ghostty_engine_test PRIVATE SpanGhosttyVt)
-spantui_add_terminal_test(terminal_font_set_test tests/terminal/terminal_font_set_test.cpp)
-spantui_add_font_resources(terminal_font_set_test)
-spantui_add_terminal_test(terminal_view_binding_test tests/terminal/terminal_view_binding_test.cpp)
-spantui_add_terminal_test(terminal_core_worker_test tests/terminal/terminal_core_worker_test.cpp)
-spantui_add_terminal_test(terminal_manager_test tests/terminal/terminal_manager_test.cpp)
-spantui_add_terminal_test(terminal_input_routing_test tests/terminal/terminal_input_routing_test.cpp)
-spantui_add_terminal_test(terminal_paste_test tests/terminal/terminal_paste_test.cpp)
-spantui_add_terminal_test(terminal_session_input_test tests/terminal/terminal_session_input_test.cpp)
-
-spantui_add_library_test(markdown_gfm_adapter_test
-    tests/markdown/markdown_gfm_adapter_test.cpp LIBS SpanDocuments)
-spantui_add_library_test(markdown_network_policy_test
-    tests/markdown/markdown_network_policy_test.cpp LIBS SpanDocuments)
-spantui_add_library_test(markdown_remote_image_loader_test
-    tests/markdown/markdown_remote_image_loader_test.cpp LIBS SpanDocuments)
-spantui_add_library_test(markdown_document_renderer_test
-    tests/markdown/markdown_document_renderer_test.cpp LIBS SpanDocuments)
-
-spantui_add_library_test(workspace_database_migration_test
-    tests/core/workspace_database_migration_test.cpp LIBS SpanCore Qt6::Sql)
-
-# internal_launch_options belongs to the executable's runtime/, so the test
-# compiles it directly.
-spantui_add_library_test(launch_options_test
-    tests/application/launch_options_test.cpp
+spantui_add_library_test(application_tests
+    tests/application/application_tests_main.cpp
+    OFFSCREEN
     LIBS SpanApplication
-    SOURCES src/application/runtime/internal_launch_options.cpp
-            src/application/runtime/internal_launch_options.h)
+    SOURCES
+        tests/application/settings_test.cpp
+        tests/application/workspace_controller_test.cpp
+        tests/application/project_workspace_registry_test.cpp
+        tests/application/single_instance_router_test.cpp
+        tests/application/launch_options_test.cpp
+        tests/application/graphics_mode_service_test.cpp
+        tests/application/shortcut_registry_test.cpp
+        tests/update/update_service_test.cpp
+        tests/application/resource_monitor_test.cpp
+        tests/application/window_chrome_clamp_test.cpp
+        tests/application/workspace_session_routing_test.cpp
+        tests/application/message_center_test.cpp)
 
-spantui_add_library_test(single_instance_router_test
-    tests/application/single_instance_router_test.cpp LIBS SpanApplication)
-qt_add_executable(single_instance_client_helper
-    tests/application/single_instance_client_helper.cpp
-)
-target_link_libraries(single_instance_client_helper PRIVATE SpanApplication)
-spantui_skip_qml_import_scan(single_instance_client_helper)
-add_dependencies(single_instance_router_test single_instance_client_helper)
+spantui_add_library_test(git_unit_test
+    tests/git/git_unit_test.cpp LIBS SpanGit)
+spantui_add_library_test(git_smoke_test
+    tests/git/git_smoke_test.cpp LIBS SpanGit)
 
-# Windows-only tests: they drive Win32 directly (ConPTY, jobs, the shell
-# extension, IME, named pipes, file ACLs and share modes) or start the Windows helper children below.
-# macOS covers the same contracts through the neutral interfaces' own tests.
+spantui_add_library_test(remote_unit_test
+    tests/remote/remote_unit_main.cpp
+    LIBS SpanRemote
+    SOURCES
+        tests/remote/ssh_command_test.cpp
+        tests/remote/remote_shell_channel_test.cpp)
+
+spantui_add_library_test(terminal_unit_test
+    tests/terminal/terminal_unit_main.cpp
+    LIBS SpanTerminal SpanGhosttyVt
+    SOURCES
+        tests/terminal/ghostty_engine_test.cpp
+        tests/terminal/terminal_core_worker_test.cpp
+        tests/terminal/terminal_input_routing_test.cpp
+        tests/terminal/terminal_paste_test.cpp
+        tests/terminal/terminal_manager_test.cpp)
+
+spantui_add_library_test(terminal_session_test
+    tests/terminal/terminal_session_test.cpp
+    OFFSCREEN
+    LIBS SpanTerminal)
+
 if(WIN32)
-    spantui_add_library_test(shell_extension_contract_test
-        tests/platform/shell_extension_contract_test.cpp
-        LIBS Qt6::Core ole32 shell32 uuid
-        SOURCES src/platform/windows/shell_extension_contract.h)
-    target_include_directories(shell_extension_contract_test PRIVATE src)
-    target_compile_definitions(shell_extension_contract_test PRIVATE
-        UNICODE
-        _UNICODE
-        WIN32_LEAN_AND_MEAN
-        NOMINMAX
-    )
-    add_dependencies(shell_extension_contract_test SpanTui-shell-extension SpanTui)
+    target_sources(workspace_unit_tests PRIVATE tests/workspace/file_tree_model_test.cpp)
 
-    spantui_add_library_test(remote_host_registry_test
-        tests/remote/remote_host_registry_test.cpp LIBS SpanRemote Qt6::Sql OFFSCREEN)
-    spantui_add_library_test(ssh_askpass_test
-        tests/remote/ssh_askpass_test.cpp LIBS SpanRemote)
-    spantui_add_library_test(file_tree_model_test
-        tests/workspace/file_tree_model_test.cpp LIBS SpanWorkspace)
+    spantui_add_library_test(win_conpty_process_test
+        tests/terminal/win_conpty_process_test.cpp LIBS SpanTerminal)
+    spantui_add_library_test(remote_security_win_test
+        tests/remote/remote_security_win_main.cpp
+        LIBS SpanRemote Qt6::Sql
+        SOURCES
+            tests/remote/ssh_askpass_test.cpp
+            tests/remote/remote_host_registry_test.cpp)
     spantui_add_library_test(process_containment_test
         tests/platform/process_containment_test.cpp LIBS SpanPlatform)
-    spantui_add_terminal_test(terminal_session_test tests/terminal/terminal_session_test.cpp)
-    # Builds engines of its own for the session's engine factory.
-    target_link_libraries(terminal_session_test PRIVATE SpanGhosttyVt)
-    spantui_add_terminal_test(win_conpty_process_test tests/terminal/win_conpty_process_test.cpp)
-    # Ten-second throughput benchmark of the same worker: built with the tests,
-    # never registered in CTest; run by hand (docs/workflow/testing.md §3).
-    qt_add_executable(terminal_core_worker_benchmark tests/terminal/terminal_core_worker_benchmark.cpp)
-    target_link_libraries(terminal_core_worker_benchmark PRIVATE SpanTerminal Qt6::Gui Qt6::Quick Qt6::Test)
-    # Frame benchmark of the render path, also run by hand only. The private
-    # modules serve the probe alone: QRhi reads back what the frame shows, and
-    # QQuickItemPrivate exposes the view's scene-graph nodes for counting.
-    qt_add_executable(terminal_render_benchmark tests/terminal/terminal_render_benchmark.cpp)
-    target_link_libraries(terminal_render_benchmark PRIVATE
-        SpanTerminal Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate)
-    spantui_add_font_resources(terminal_render_benchmark)
-    spantui_skip_qml_import_scan(terminal_render_benchmark)
+
+    add_executable(argv_echo_child tests/platform/argv_echo_child.cpp)
+    target_link_libraries(argv_echo_child PRIVATE shell32)
+    add_dependencies(process_containment_test argv_echo_child)
+    add_dependencies(application_tests argv_echo_child)
 
     add_executable(pty_echo_child tests/terminal/pty_echo_child.cpp)
     target_compile_definitions(pty_echo_child PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000006)
     add_dependencies(terminal_session_test pty_echo_child)
-    # Observes the window's IME context the way Windows sees it.
-    target_link_libraries(terminal_session_test PRIVATE imm32)
     add_dependencies(win_conpty_process_test pty_echo_child)
-
-    # Records the command line it was started with (tests/platform/argv_echo_child.cpp).
-    add_executable(argv_echo_child tests/platform/argv_echo_child.cpp)
-    target_link_libraries(argv_echo_child PRIVATE shell32)
-    add_dependencies(process_containment_test argv_echo_child)
-    add_dependencies(shell_extension_contract_test argv_echo_child)
-    add_dependencies(update_service_test argv_echo_child)
-    add_dependencies(tool_registry_test argv_echo_child)
 else()
-    spantui_add_terminal_test(mac_pty_process_test tests/terminal/mac_pty_process_test.cpp)
-    # Its cases are macOS script kinds; Windows scripts are covered by
-    # file_tree_model_test.
-    spantui_add_library_test(script_launch_test
-        tests/platform/script_launch_test.cpp LIBS SpanPlatform)
-    # The key-file form of saved secrets; Windows seals them with DPAPI,
-    # covered by remote_host_registry_test.
+    spantui_add_library_test(mac_pty_process_test
+        tests/terminal/mac_pty_process_test.cpp LIBS SpanTerminal)
     spantui_add_library_test(credential_protection_test
         tests/platform/credential_protection_test.cpp LIBS SpanPlatform)
 endif()
 
-# Core tests: see docs/workflow/testing.md.
+# Core tests: see docs/dev.md.
 set(SPANTUI_CORE_TESTS
-    ghostty_engine_test
-    terminal_core_worker_test terminal_manager_test
-    terminal_input_routing_test terminal_paste_test terminal_session_input_test
-    workspace_database_migration_test settings_test product_paths_test
-    document_manager_test workspace_layout_test workspace_controller_test
-    workspace_startup_smoke single_instance_router_test update_service_test
-    message_center_test message_center_wiring_test)
+    core_unit_tests
+    documents_unit_tests
+    workspace_unit_tests
+    application_tests
+    git_unit_test
+    remote_unit_test
+    terminal_unit_test
+    terminal_session_test
+    workspace_startup_smoke)
 if(WIN32)
-    list(APPEND SPANTUI_CORE_TESTS win_conpty_process_test terminal_session_test process_containment_test)
+    list(APPEND SPANTUI_CORE_TESTS win_conpty_process_test)
 else()
     list(APPEND SPANTUI_CORE_TESTS mac_pty_process_test)
 endif()

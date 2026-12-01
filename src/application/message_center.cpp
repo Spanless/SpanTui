@@ -23,9 +23,8 @@
 namespace span::application {
 namespace {
 
-// The log handler runs on whichever thread logs. The lock spans reading the
-// instance and queueing onto it, so the GUI thread cannot destroy the center
-// in between. Recursive: a message raised while queueing re-enters here.
+// Lock spans lookup+queueing against GUI teardown; recursive because
+// queueing itself can emit a warning.
 QRecursiveMutex g_instanceMutex;
 MessageCenter *g_instance = nullptr;
 QtMessageHandler g_previousHandler = nullptr;
@@ -47,7 +46,7 @@ void loggingHandler(QtMsgType type,
         g_instance->postFromLog(type, context, message);
 }
 
-} // namespace
+}
 
 MessageCenter::MessageCenter(QObject *parent)
     : QAbstractListModel(parent)
@@ -171,8 +170,7 @@ void MessageCenter::post(MessageKind kind,
     const QString trimmedBody = body.trimmed();
     if (trimmedBody.isEmpty())
         return;
-    // A post issued while another is mutating the model (e.g. a delegate
-    // warning raised during rowsInserted) is deferred, never dropped.
+    // Defer re-entrant posts during model mutation; never drop warnings.
     if (QThread::currentThread() != thread() || m_posting) {
         postQueued(kind, trimmedBody, title);
         return;
@@ -206,8 +204,7 @@ void MessageCenter::postFromLog(QtMsgType type,
     const MessageKind kind = type == QtCriticalMsg
         ? MessageKind::Error
         : MessageKind::Warning;
-    // Diagnostics always enter the model through the event loop: a warning
-    // emitted by the model's own consumers must not re-enter it synchronously.
+    // Always queue diagnostics so model-consumer warnings never nest recursively.
     const QString body = message.trimmed();
     if (!body.isEmpty())
         postQueued(kind, body, QString());
@@ -306,8 +303,6 @@ bool MessageCenter::initializePersistence(const QString &databasePath)
         return false;
     }
 
-    // Entries posted before storage opened keep their ids (their toast
-    // timers reference them) and are written oldest first.
     m_persistenceEnabled = true;
     for (int i = m_entries.size() - 1; i >= 0; --i)
         queueWrite({PendingWrite::Kind::Insert, m_entries.at(i), 0});
@@ -667,4 +662,4 @@ QVariantMap MessageCenter::toastMap(const Entry &entry) const
     return map;
 }
 
-} // namespace span::application
+}

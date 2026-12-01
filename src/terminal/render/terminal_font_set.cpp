@@ -17,7 +17,6 @@ namespace span::terminal {
 
 namespace {
 constexpr auto kBundledTerminalFamily = "Span Mono";
-// Nerd icons and Powerline on Span Mono's cell; a fallback only, never a pick.
 constexpr auto kBundledSymbolsFamily = "Span Symbols";
 
 qreal snapUp(qreal value, qreal ratio) {
@@ -41,20 +40,14 @@ bool isLegacyBitmapFamily(const QString &family) {
     static const QStringList legacyFamilies{
         QStringLiteral("MS Sans Serif"), QStringLiteral("MS Serif"), QStringLiteral("Fixedsys"),
         QStringLiteral("Small Fonts"), QStringLiteral("System"),
-        // Windows LOGFONT logical bitmap families. DirectWrite cannot
-        // instantiate these aliases, so probing isFixedPitch() emits one
-        // warning per advertised raster size.
+        // DirectWrite cannot instantiate Windows LOGFONT bitmap aliases; probing warns per raster size.
         QStringLiteral("Roman"), QStringLiteral("Swiss"), QStringLiteral("Modern"), QStringLiteral("Script"),
         QStringLiteral("Decorative"), QStringLiteral("Terminal"),
-        // macOS NISC18030.ttf: bitmap strikes only, no outlines and no
-        // 'hhea' table, so Qt cannot derive minimum bearings and every text
-        // layout in it (a font picker's preview row) warns.
+        // macOS GB18030 Bitmap lacks outlines/'hhea' table, causing Qt layout warnings.
         QStringLiteral("GB18030 Bitmap")};
     return hasFamily(legacyFamilies, family);
 }
 
-// Code points Qt never looks up in a font: joiners, bidi and other format
-// controls, variation selectors.
 bool isIgnorableCodePoint(uint codePoint)
 {
     return QChar::category(codePoint) == QChar::Other_Format || (codePoint >= 0xFE00 && codePoint <= 0xFE0F)
@@ -68,8 +61,6 @@ bool isMarkCodePoint(uint codePoint)
         || category == QChar::Mark_Enclosing;
 }
 
-// Whether any installed outline family maps the code point. Families load
-// once, on the first code point outside ASCII; answers are kept for the run.
 bool outlineFontHasGlyph(uint codePoint)
 {
     static QMutex mutex;
@@ -363,7 +354,6 @@ void TerminalFontSet::setFont(const QFont &font) {
     m_primaryAvailable = resolution.primaryAvailable;
     m_fallbackActive = resolution.fallbackActive;
     m_boldFaceAvailable = resolution.boldFaceAvailable;
-    // Looked up once here: fontForStyle() runs for every cell of every row.
     const NativeFontFace boldFace = m_boldFaceAvailable
         ? nearestNativeFace(m_effectivePrimary,
                             static_cast<QFont::Weight>(std::max(int(m_font.weight()), int(QFont::Bold))), true)
@@ -385,9 +375,7 @@ void TerminalFontSet::setDevicePixelRatio(qreal ratio) {
 QFont TerminalFontSet::baseFont() const { return m_font; }
 
 QFont TerminalFontSet::isolatedCopy(const QFont &font) {
-    // setStyleHint() fully detaches (the new private data starts without
-    // engine data), unlike setters that keep the shared engine data. Setting
-    // the original hint back leaves an equal font.
+    // setStyleHint() forces full QFont detach without shared engine data; restoring hint keeps font equal.
     QFont copy(font);
     const QFont::StyleHint hint = copy.styleHint();
     const QFont::StyleStrategy strategy = copy.styleStrategy();
@@ -403,18 +391,15 @@ void TerminalFontSet::isolate() {
 
 QFont TerminalFontSet::fontForStyle(const CellStyle &style) const {
     QFont styled = m_font;
-    // Preserve the user's configured base weight. ANSI bold may only advance
-    // to a heavier weight when the resolved primary family exposes a native
-    // bold face; never synthesize bold or reset a configured light/medium face.
-    if (style.bold && !m_boldStyleName.isEmpty()) {
+    // Only switch to native bold face; never synthesize bold or reset light/medium weight.
+    if (style.bold() && !m_boldStyleName.isEmpty()) {
         styled.setStyleName(m_boldStyleName);
         styled.setWeight(m_boldWeight);
     }
-    styled.setItalic(style.italic);
-    // Underline variants are painted explicitly by TerminalView so Qt does
-    // not flatten double/curly underlines into a single line.
+    styled.setItalic(style.italic());
+    // TerminalView paints underlines so double/curly variants aren't flattened.
     styled.setUnderline(false);
-    styled.setStrikeOut(style.strike);
+    styled.setStrikeOut(style.strike());
     return styled;
 }
 
@@ -435,9 +420,6 @@ void TerminalFontSet::updateMetrics() {
     const qreal advance = std::max(metrics.horizontalAdvance(QStringLiteral("M")),
                                    metrics.horizontalAdvance(QStringLiteral("0")));
     m_cellWidth = std::max<qreal>(1.0, snapUp(advance, m_devicePixelRatio));
-    // Resolve the font's own vertical metrics in physical pixels. The previous
-    // extra two logical pixels grew with DPR and stretched every multi-row TUI
-    // even when the font requested no leading.
     const qreal ascentPixels =
         std::ceil(std::max<qreal>(0.0, metrics.ascent()) * m_devicePixelRatio);
     const qreal descentPixels =

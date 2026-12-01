@@ -9,7 +9,6 @@ namespace {
 
 constexpr QLatin1StringView kPathsFile{"/etc/paths"};
 constexpr QLatin1StringView kPathsDirectory{"/etc/paths.d"};
-// Homebrew on Apple Silicon, then the Intel-era prefix.
 constexpr QLatin1StringView kHomebrewBin{"/opt/homebrew/bin"};
 constexpr QLatin1StringView kLocalBin{"/usr/local/bin"};
 constexpr QLatin1StringView kSystemBin{"/usr/bin"};
@@ -27,7 +26,7 @@ QStringList linesOf(const QString &path)
     return lines;
 }
 
-} // namespace
+}
 
 QString executableFileName(const QString &baseName)
 {
@@ -50,11 +49,10 @@ QStringList knownToolDirectories(ExternalTool tool)
     case ExternalTool::Git: return {QString(kHomebrewBin), QString(kLocalBin), QString(kSystemBin)};
     case ExternalTool::Ssh:
     case ExternalTool::Sftp:
-        // The system OpenSSH client.
         return {QString(kSystemBin)};
     case ExternalTool::Tailscale: return {QString(kTailscaleApp), QString(kHomebrewBin), QString(kLocalBin)};
     }
     return {};
 }
 
-} // namespace span::core
+}

@@ -6,8 +6,6 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Owns only view state: filter, graph index, traced path. History lives in
-// GitRepositoryService.
 Item {
     id: root
     required property GitRepository repository
@@ -20,12 +18,8 @@ Item {
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
     readonly property real hairline: PixelGrid.hairline(renderDpr)
 
-    // One pitch and one column width for the whole list: lanes of adjacent
-    // rows meet exactly and the subject column never shifts between rows.
-    // Wide histories compress the pitch down to lanePitchMin, then clip.
     readonly property real lanePitchMax: 14
     readonly property real lanePitchMin: 7
-    // Outer lane inset: clears the HEAD ring on the first/last lane.
     readonly property real graphPad: 12
     readonly property real graphMaxWidth: Math.max(graphPad * 2,
                                                    Math.min(200, width * 0.32))
@@ -34,8 +28,6 @@ Item {
     readonly property real headRingGap: 2.5
     readonly property real lineWidth: Math.max(1.5, hairline * 2)
     readonly property real pathLineWidth: lineWidth * 1.35
-    // Filtering breaks lane continuity (rows collapse), so the graph folds
-    // to a single column of nodes.
     readonly property int graphLanes: filtering ? 1 : Math.max(1, laneMax)
     readonly property real lanePitch: graphLanes <= 1 ? lanePitchMax
         : Math.max(lanePitchMin, Math.min(lanePitchMax,
@@ -46,13 +38,12 @@ Item {
     function laneX(lane: var): real {
         return PixelGrid.snap(graphPad + Number(lane) * lanePitch, renderDpr)
     }
-    // A palette entry as stored (Canvas takes it as a style value).
     function graphColor(slot: var): var {
         const palette = Theme.gitGraph
         return palette[Math.abs(Number(slot || 0)) % palette.length]
     }
 
-    // Plain JS maps mutated in place: bindings depend on indexRevision.
+    // Plain JS maps mutated in place; bindings depend on indexRevision.
     property var rowOfHash: ({})
     property var firstParentOf: ({})
     property int laneMax: 1
@@ -90,7 +81,6 @@ Item {
     Connections {
         target: root.historyModel
         function onRowsInserted(parent, first, last) {
-            // Rows inserted above others shift every row index below them.
             if (last + 1 < root.historyModel.count)
                 root.rebuildIndex()
             else
@@ -101,10 +91,6 @@ Item {
         function onModelReset(): void { root.rebuildIndex() }
     }
 
-    // The first-parent line of descent of the graph row under the pointer,
-    // else of the selected commit. Maps each commit on the path to the row
-    // of its path child (-1 for the head), so a through segment can tell it
-    // lies between the two — lanes are unique per target commit.
     property string graphHoverHash: ""
     readonly property string selectedHash: gitRepository ? gitRepository.selectedCommit : ""
     readonly property string pathHead: graphHoverHash.length > 0 ? graphHoverHash : selectedHash
@@ -122,7 +108,6 @@ Item {
             if (!parent || path[parent] !== undefined)
                 break
             path[parent] = rowOfHash[hash]
-            // A parent past the loaded rows still owns the lane below.
             if (rowOfHash[parent] === undefined)
                 break
             hash = parent
@@ -140,8 +125,6 @@ Item {
         return child !== undefined && child >= 0 && child < row
     }
 
-    // One card for the list. tipRow trails hoverRow by a grace period, so
-    // crossing a row seam swaps the card and the pointer can reach it.
     property Item hoverRow: null
     property Item tipRow: null
     readonly property var tipCommit: tipRow ? tipRow.item : null
@@ -181,9 +164,6 @@ Item {
         return date.length > 10 ? date.substring(0, 10) : date
     }
 
-    // Row decorations: a remote ref pointing where its local branch points
-    // folds into the local chip, symbolic remote HEADs drop out (the hover
-    // card keeps the full list), and anything past `limit` becomes "+N".
     function rowRefs(decorations: var, limit: int): var {
         const refs = []
         const locals = {}
@@ -213,7 +193,6 @@ Item {
             }
             refs.push(ref)
         }
-        // The checked-out branch leads.
         refs.sort((a, b) => (b.head === true) - (a.head === true))
         if (limit <= 0)
             return []
@@ -338,8 +317,6 @@ Item {
             placeholderText: qsTr("Filter commits")
             text: root.query
             onEdited: text => root.query = text
-            // Enter lands on the first match and hands the keys to the list.
-            // A selection that still matches is kept.
             onAccepted: {
                 const model = root.historyModel
                 const current = root.rowOfHash[root.selectedHash]
@@ -360,7 +337,6 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-        // Bleeds into the dock gutter so the scrollbar sits on the dock edge.
         DesktopListView {
             id: historyList
             anchors.fill: parent
@@ -369,11 +345,9 @@ Item {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             reuseItems: true
-            glideHover: true
             keyNavigationEnabled: false
             activeFocusOnTab: true
-            // Claiming the bound chord keeps the menu bar's Copy (macOS) and
-            // window shortcuts from taking it first.
+            // Claim bound chord before macOS menu bar Copy or window shortcuts.
             Keys.onShortcutOverride: event => {
                 event.accepted = root.selectedHash.length > 0
                     && Shortcuts.matches("git.copyHash", event.key, event.modifiers)
@@ -435,8 +409,7 @@ Item {
 
                 readonly property real nodeX: root.filtering
                     ? root.laneX(0) : root.laneX(commitRow.item.nodeLane || 0)
-                // HoverHandler never grabs, so the row keeps its hover, click
-                // and card.
+                // HoverHandler never grabs, so row hover/click/card keep working.
                 readonly property bool nodeHot: graphHover.hovered
                     && Math.abs(graphHover.point.position.x - nodeX)
                        <= root.nodeRadius + root.lanePitchMin
@@ -471,10 +444,6 @@ Item {
                     } else if (segment.kind === "out") {
                         curve(ctx, fromX, middle, toX, height)
                     } else {
-                        // Lanes change column only in the lower half, like
-                        // the node's own out lines: a lane joining this
-                        // node's line meets it below the node instead of
-                        // seeming to run into it.
                         curve(ctx, fromX, 0, fromX, middle)
                         curve(ctx, fromX, middle, toX, height)
                     }
@@ -495,8 +464,6 @@ Item {
                     const tracing = root.pathActive
                     ctx.lineCap = "round"
 
-                    // Off-path lines fade but stay legible: a selection is
-                    // almost always active.
                     if (!root.filtering) {
                         const segments = item.graphSegments || []
                         const pathSegments = []
@@ -579,8 +546,6 @@ Item {
                     elide: Text.ElideRight
                 }
                 Repeater {
-                    // Chips drop entirely on narrow docks — a half-clipped
-                    // chip at the row edge reads as a bug.
                     model: root.rowRefs(commitRow.item.decorations,
                                         root.width >= 600 ? 2 : root.width >= 400 ? 1 : 0)
                     delegate: GitRefBadge {

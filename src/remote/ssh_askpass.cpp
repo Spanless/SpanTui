@@ -32,20 +32,14 @@ QString randomHex(int bytes)
 SshPromptKind classifySshPrompt(const QString &prompt)
 {
     const QString lower = prompt.toLower();
-    // ssh's own host-key question; server text arrives behind "(user@host) ".
     if (!prompt.startsWith(QLatin1Char('(')) && lower.contains(QStringLiteral("(yes/no"))) {
         return SshPromptKind::HostKey;
     }
-    // Only ssh's own wording unlocks a local key. Keyboard-interactive text
-    // comes from the server and may say "passphrase" as well; answering it
-    // with the key passphrase would hand that secret to the server.
+    // Match ssh's exact local-key wording so server keyboard-interactive text can't harvest the passphrase.
     if (prompt.startsWith(QStringLiteral("Enter passphrase for key '"))) {
         return SshPromptKind::Passphrase;
     }
-    // The login password: ssh's password authentication ("user@host's
-    // password: ") or a bare keyboard-interactive "Password:", which ssh
-    // shows behind a "(user@host) " prefix. One-time passwords and other
-    // challenges that merely mention a password are never reused.
+    // Only reuse ssh password auth or bare keyboard-interactive "Password:"; never OTP/challenge prompts.
     if (!prompt.startsWith(QLatin1Char('(')) && prompt.endsWith(QStringLiteral("'s password: "))) {
         return SshPromptKind::Password;
     }
@@ -63,6 +57,7 @@ SshPromptKind classifySshPrompt(const QString &prompt)
     return SshPromptKind::Text;
 }
 
+// Verify parent is ownerPid (or sftp started by ownerPid) to exclude ProxyJump hops.
 bool isLaunchedSsh(quint32 sshPid, quint32 ownerPid)
 {
     if (sshPid == 0 || ownerPid == 0) {
@@ -75,7 +70,6 @@ bool isLaunchedSsh(quint32 sshPid, quint32 ownerPid)
     if (parent == ownerPid) {
         return true;
     }
-    // sftp runs its own ssh child for each transfer.
     quint32 launcherParent = 0;
     QString launcher;
     return askpass_platform::processParent(parent, &launcherParent, &launcher) && launcherParent == ownerPid
@@ -122,7 +116,6 @@ SshAskpassBroker::SshAskpassBroker(QObject *parent)
     : QObject(parent), m_server(new QLocalServer(this)),
       m_program(QDir::toNativeSeparators(QCoreApplication::applicationFilePath()))
 {
-    // Owner-only: other accounts on the machine cannot open the endpoint.
     m_server->setSocketOptions(QLocalServer::UserAccessOption);
     connect(m_server, &QLocalServer::newConnection, this,
             &SshAskpassBroker::acceptConnection);

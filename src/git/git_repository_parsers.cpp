@@ -9,11 +9,65 @@
 #include <algorithm>
 
 namespace {
-// Lane color slots; GitLogView.graphColor() wraps them onto Theme.gitGraph.
 constexpr int kGraphColorCount = 8;
 
 QString normalizedGitPath(QString path) {
     return path.replace('\\', '/');
+}
+
+struct LexicalPathParts {
+    QString root;
+    QStringList segments;
+    bool caseInsensitive = false;
+};
+
+LexicalPathParts splitLexicalPath(const QString &raw)
+{
+    const QString cleaned = QDir::cleanPath(normalizedGitPath(raw));
+    LexicalPathParts parts;
+    QString rest = cleaned;
+    if (cleaned.size() >= 2 && cleaned.at(0).isLetter() && cleaned.at(1) == QLatin1Char(':')
+        && (cleaned.size() == 2 || cleaned.at(2) == QLatin1Char('/'))) {
+        parts.root = cleaned.left(2).toUpper();
+        parts.caseInsensitive = true;
+        rest = cleaned.mid(cleaned.size() > 2 ? 3 : 2);
+    } else if (cleaned.startsWith(QLatin1String("//"))) {
+        const qsizetype shareEnd = cleaned.indexOf(QLatin1Char('/'), cleaned.indexOf(QLatin1Char('/'), 2) + 1);
+        parts.root = (shareEnd < 0 ? cleaned : cleaned.left(shareEnd)).toUpper();
+        parts.caseInsensitive = true;
+        rest = shareEnd < 0 ? QString() : cleaned.mid(shareEnd + 1);
+    } else if (cleaned.startsWith(QLatin1Char('/'))) {
+        parts.root = QStringLiteral("/");
+        rest = cleaned.mid(1);
+    }
+    parts.segments = rest.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    return parts;
+}
+
+// Pure lexical relative path: POSIX QDir treats Windows "D:/..." as relative.
+QString lexicalRelativePath(const QString &base, const QString &target)
+{
+    const LexicalPathParts from = splitLexicalPath(base);
+    const LexicalPathParts to = splitLexicalPath(target);
+    if (from.root != to.root) {
+        return target;
+    }
+    const Qt::CaseSensitivity sensitivity =
+        (from.caseInsensitive || to.caseInsensitive) ? Qt::CaseInsensitive : Qt::CaseSensitive;
+    qsizetype common = 0;
+    const qsizetype limit = std::min(from.segments.size(), to.segments.size());
+    while (common < limit && QString::compare(from.segments.at(common), to.segments.at(common), sensitivity) == 0) {
+        ++common;
+    }
+    QStringList relative;
+    relative.reserve((from.segments.size() - common) + (to.segments.size() - common));
+    for (qsizetype i = common; i < from.segments.size(); ++i) {
+        relative.append(QStringLiteral(".."));
+    }
+    for (qsizetype i = common; i < to.segments.size(); ++i) {
+        relative.append(to.segments.at(i));
+    }
+    return relative.isEmpty() ? QStringLiteral(".") : relative.join(QLatin1Char('/'));
 }
 
 QString decode(const QByteArray &bytes) {
@@ -122,9 +176,6 @@ QVariantMap GitRepositoryService::parseCommitPreview(const QByteArray &output)
     const QString message = decode(separator < 0 ? output : output.left(separator));
     const QString stat = separator < 0 ? QString() : decode(output.mid(separator + 1));
 
-    // The subject paragraph is already on the history row; the preview
-    // carries what follows it. Co-author trailers become structured entries
-    // instead of message text.
     static const QRegularExpression coAuthorLine(
         QStringLiteral(R"(^\s*co-authored-by:\s*(.*?)\s*(?:<([^>]*)>)?\s*$)"),
         QRegularExpression::CaseInsensitiveOption);
@@ -265,9 +316,7 @@ QVariantList GitRepositoryService::parseBranches(const QByteArray &output) {
             const int slash = name.indexOf(QLatin1Char('/'));
             if (slash > 0) group = name.left(slash);
         }
-        // `%(upstream:track)` compares with the local remote-tracking ref as
-        // of the last fetch: "[ahead N, behind M]", "[gone]" when the
-        // configured upstream ref no longer exists, or empty.
+        // Uses local remote-tracking refs from last fetch (no auto-fetch).
         int ahead = 0, behind = 0;
         const QString upstream = decode(fields.at(3));
         const QString track = decode(fields.at(4));
@@ -283,16 +332,11 @@ QVariantList GitRepositoryService::parseBranches(const QByteArray &output) {
                                      {QStringLiteral("kind"), kind},
                                      {QStringLiteral("group"), group},
                                      {QStringLiteral("objectId"), fields.size() > 6 ? decode(fields.at(6)) : QString()},
-                                     // An annotated tag's own object id is not a commit; this is the
-                                     // commit it peels to (empty for every other ref).
                                      {QStringLiteral("commitId"), fields.size() > 7 ? decode(fields.at(7)) : QString()},
                                      {QStringLiteral("remote"), remote},
                                      {QStringLiteral("local"), local},
                                      {QStringLiteral("current"), fields.at(2) == "*"},
                                      {QStringLiteral("upstream"), upstream},
-                                     // A local branch with an upstream configured; with
-                                     // upstreamGone its ref was deleted (pruned), so
-                                     // ahead/behind are 0 and mean nothing.
                                      {QStringLiteral("hasUpstream"), local && !upstream.isEmpty()},
                                      {QStringLiteral("upstreamGone"), local && upstreamGone},
                                      {QStringLiteral("ahead"), ahead},
@@ -304,10 +348,7 @@ QVariantList GitRepositoryService::parseBranches(const QByteArray &output) {
 
 QVariantList GitRepositoryService::parseWorktrees(const QByteArray &output)
 {
-    // `git worktree list --porcelain`: one block per worktree, blank-line
-    // separated, `key value` lines (`detached`, `bare`, `locked` and
-    // `prunable` may carry no value). `-z` would be safer for exotic paths
-    // but needs git 2.36; the supported floor is 2.16.
+    // Omit -z on worktree list --porcelain (needs Git 2.36; floor is 2.16).
     QVariantList result;
     QVariantMap block;
     QString mainPath;
@@ -321,10 +362,8 @@ QVariantList GitRepositoryService::parseWorktrees(const QByteArray &output)
             if (branch.startsWith(headsPrefix)) branch = branch.mid(headsPrefix.size());
             const QString leaf = QFileInfo(path).fileName();
             if (result.isEmpty()) mainPath = path;
-            // Linked worktrees read shorter from the main one (a sibling is
-            // `..\name`); the main one itself has no relative form.
             const QString relativePath =
-                result.isEmpty() ? QString() : QDir::toNativeSeparators(QDir(mainPath).relativeFilePath(path));
+                result.isEmpty() ? QString() : QDir::toNativeSeparators(lexicalRelativePath(mainPath, path));
             result.push_back(QVariantMap{
                 {QStringLiteral("path"), path},
                 {QStringLiteral("displayPath"), QDir::toNativeSeparators(path)},
@@ -339,9 +378,7 @@ QVariantList GitRepositoryService::parseWorktrees(const QByteArray &output)
                 {QStringLiteral("lockReason"), block.value(QStringLiteral("lockReason")).toString()},
                 {QStringLiteral("prunable"), block.value(QStringLiteral("prunable")).toBool()},
                 {QStringLiteral("prunableReason"), block.value(QStringLiteral("prunableReason")).toString()},
-                // git lists the main worktree first.
                 {QStringLiteral("main"), result.isEmpty()},
-                // The service marks the one it is reading.
                 {QStringLiteral("current"), false}});
         }
         block.clear();
@@ -418,8 +455,6 @@ QVariantMap decorateHistoryCommit(QVariantMap item, HistoryGraphState *state)
     }
 
     const QStringList before = state->lanes;
-    // Lanes keep the colour they arrived with in this row, even when the
-    // commit they lead to is recoloured below.
     QList<int> beforeColors;
     beforeColors.reserve(before.size());
     for (const QString &target : before)
@@ -441,10 +476,7 @@ QVariantMap decorateHistoryCommit(QVariantMap item, HistoryGraphState *state)
             }
             after.insert(target, parent);
         } else if (parentIndex == 0 && target >= nodeLane) {
-            // A branch to the right reached this first parent earlier. The
-            // first-parent line wins: it stays in this column and keeps its
-            // colour, and the side lane curves in to join it — otherwise the
-            // main line would jog sideways and turn the side branch's colour.
+            // Keep first-parent line in place and curve side lane in so main branch does not jog.
             if (target > nodeLane) {
                 after.removeAt(target);
                 after.insert(nodeLane, parent);
@@ -454,16 +486,11 @@ QVariantMap decorateHistoryCommit(QVariantMap item, HistoryGraphState *state)
         }
         insertLane = target + 1;
     }
-    // Positions settle only after every parent is placed: a later insert
-    // can shift an earlier parent's lane.
     QList<int> parentTargets;
     parentTargets.reserve(parents.size());
     for (const QString &parent : parents)
         parentTargets.push_back(int(after.indexOf(parent)));
 
-    // Every segment names the commit its lane is heading for ("target"):
-    // lanes are unique per target, so the view can trace one line of
-    // descent across rows without re-deriving the lane assignment.
     QVariantList segments;
     if (!isNewTip) {
         segments.push_back(QVariantMap{{QStringLiteral("kind"), QStringLiteral("in")},
@@ -532,7 +559,7 @@ QVariantMap decorateHistoryCommit(QVariantMap item, HistoryGraphState *state)
     state->lanes = after;
     return item;
 }
-} // namespace
+}
 
 QVariantList GitRepositoryService::parseHistoryPage(const QByteArray &output, HistoryGraph *graph)
 {
@@ -580,7 +607,7 @@ QString resolveNumstatPath(const QString &rawPath) {
     }
     return rawPath.mid(arrow + 4).trimmed();
 }
-} // namespace
+}
 
 QHash<QString, GitRepositoryService::GitNumstatEntry> GitRepositoryService::parseNumstat(const QByteArray &output)
 {
@@ -612,9 +639,7 @@ QHash<QString, GitRepositoryService::GitNumstatEntry> GitRepositoryService::pars
 }
 
 namespace {
-// Rows of one file section. Header lines ("--- a/x", "+++ b/x") only occur
-// before the first hunk, so inside hunks a leading "-"/"+" is always a
-// change — a removed "-- comment" line is not mistaken for a header.
+// "--- "/"+++ " headers appear only before hunks; inside hunks they are content lines.
 QSharedPointer<GitDiffBody> parseDiffBody(const QByteArray &section, bool binary) {
     auto body = QSharedPointer<GitDiffBody>::create();
     body->binary = binary;
@@ -658,7 +683,7 @@ QSharedPointer<GitDiffBody> parseDiffBody(const QByteArray &section, bool binary
     }
     return body;
 }
-} // namespace
+}
 
 QList<GitDiffFile> GitRepositoryService::parseUnifiedDiffFiles(const QByteArray &output) {
     QList<GitDiffFile> files;

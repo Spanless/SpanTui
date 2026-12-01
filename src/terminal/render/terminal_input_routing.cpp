@@ -10,7 +10,6 @@ namespace span::terminal {
 
 namespace {
 
-// Win32 virtual keys and set-1 scan codes.
 constexpr quint32 kLastVirtualKey = 0xFE;
 constexpr quint32 kImeProcessKey = 0xE5;
 constexpr quint32 kUnicodePacket = 0xE7;
@@ -20,18 +19,18 @@ constexpr quint16 kVirtualKeyDown = 0x28;
 constexpr quint16 kScanCodeUp = 0x48;
 constexpr quint16 kScanCodeDown = 0x50;
 
-// The macOS (cocoa) platform plugin reports Command as Ctrl and Control as
-// Meta, so that portable "Ctrl+…" shortcuts mean Command there. Strokes
-// carry the physical keys: Ctrl is Control, Meta is Command (Super). Option
-// produces text there (Option+2 is '™'), as in Terminal, rather than Alt chords.
+constexpr Qt::KeyboardModifiers kProtocolModifiers =
+    Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier;
+
+// Qt Cocoa swaps Ctrl/Meta; strokes carry physical Ctrl=Control, Meta=Command, Option=text.
 bool cocoaKeyboard()
 {
     return QGuiApplication::platformName() == QLatin1String("cocoa");
 }
 
-Qt::KeyboardModifiers physicalModifiers(Qt::KeyboardModifiers modifiers)
+Qt::KeyboardModifiers physicalModifiers(Qt::KeyboardModifiers modifiers, bool cocoa = cocoaKeyboard())
 {
-    if (!cocoaKeyboard() || QCoreApplication::testAttribute(Qt::AA_MacDontSwapCtrlAndMeta)) {
+    if (!cocoa || QCoreApplication::testAttribute(Qt::AA_MacDontSwapCtrlAndMeta)) {
         return modifiers;
     }
     const bool command = modifiers.testFlag(Qt::ControlModifier);
@@ -98,9 +97,7 @@ bool functionalKey(int qtKey, TerminalKey *key, int *functionNumber)
     }
 }
 
-// Windows delivers Ctrl/Alt chords with control characters or no text at all
-// (menu mnemonics, dead keys). Recover the key's own character so the encoder
-// sees one logical identity regardless of how Qt populated text().
+// Recover base key char when Windows delivers Ctrl/Alt chords as C0 controls or empty text.
 QString shortcutText(const QKeyEvent *event)
 {
     const int key = event->key();
@@ -148,8 +145,6 @@ TerminalTextKey textKey(const QKeyEvent *event, const QString &text)
     return result;
 }
 
-// Qt's Windows platform plugin reports these in QKeyEvent::nativeModifiers()
-// (GetKeyState at the time of the message, plus lParam's extended-key bit).
 namespace QtWindowsNativeModifier {
 constexpr quint32 ShiftLeft = 0x00000001;
 constexpr quint32 ControlLeft = 0x00000002;
@@ -170,7 +165,6 @@ quint32 controlKeyState(const QKeyEvent *event)
     const quint32 native = event->nativeModifiers();
     quint32 state = 0;
     if (native != 0) {
-        // AltGr arrives as it does on the keyboard: left Ctrl plus right Alt.
         if (native & (Native::ShiftLeft | Native::ShiftRight)) state |= State::Shift;
         if (native & Native::ControlLeft) state |= State::LeftCtrl;
         if (native & Native::ControlRight) state |= State::RightCtrl;
@@ -182,7 +176,6 @@ quint32 controlKeyState(const QKeyEvent *event)
         if (native & Native::ExtendedKey) state |= State::EnhancedKey;
         return state;
     }
-    // Synthesized events carry no native state.
     const Qt::KeyboardModifiers modifiers = event->modifiers();
     if (modifiers.testFlag(Qt::ShiftModifier)) state |= State::Shift;
     if (modifiers.testFlag(Qt::ControlModifier)) state |= State::LeftCtrl;
@@ -190,9 +183,6 @@ quint32 controlKeyState(const QKeyEvent *event)
     return state;
 }
 
-// The record a Windows console program would read for this event. A key the
-// IME consumed (VK_PROCESSKEY) or a character injected without a key
-// (VK_PACKET) has no physical identity; its text is committed text.
 TerminalNativeKey nativeKey(const QKeyEvent *event)
 {
     TerminalNativeKey native;
@@ -218,7 +208,6 @@ bool TerminalInputRouting::useLocalMouse(int mouseMode, const QInputEvent *event
 
 QVector<TerminalKeyStroke> TerminalInputRouting::alternateScrollKeys(int rows)
 {
-    // Arrows are extended keys.
     const bool up = rows > 0;
     QVector<TerminalKeyStroke> strokes;
     strokes.reserve(std::abs(rows) * 2);
@@ -246,6 +235,16 @@ TerminalMouseButton TerminalInputRouting::mouseButton(Qt::MouseButton button)
     return TerminalMouseButton::Left;
 }
 
+Qt::KeyboardModifiers TerminalInputRouting::physicalMouseModifiers(Qt::KeyboardModifiers modifiers)
+{
+    return physicalMouseModifiers(modifiers, cocoaKeyboard());
+}
+
+Qt::KeyboardModifiers TerminalInputRouting::physicalMouseModifiers(Qt::KeyboardModifiers modifiers, bool cocoa)
+{
+    return physicalModifiers(modifiers, cocoa) & kProtocolModifiers;
+}
+
 std::optional<TerminalKeyStroke> TerminalInputRouting::translateKey(const QKeyEvent *event,
                                                                    bool altGrActive,
                                                                    TerminalKeyEvent keyEvent)
@@ -256,16 +255,13 @@ std::optional<TerminalKeyStroke> TerminalInputRouting::translateKey(const QKeyEv
     TerminalKeyStroke result;
     result.event = keyEvent;
     result.native = nativeKey(event);
-    result.modifiers = physicalModifiers(event->modifiers())
-        & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+    result.modifiers = physicalModifiers(event->modifiers()) & kProtocolModifiers;
     TerminalKey key = TerminalKey::Enter;
     if (functionalKey(event->key(), &key, &result.functionNumber)) {
         if (event->key() == Qt::Key_Backtab) {
             result.modifiers |= Qt::ShiftModifier;
         }
         result.key = key;
-        // Qt names only the keypad's Enter Key_Enter. Keypad navigation keys
-        // (NumLock off) stay main-cluster keys.
         result.keypad = event->key() == Qt::Key_Enter;
         return result;
     }
@@ -274,18 +270,12 @@ std::optional<TerminalKeyStroke> TerminalInputRouting::translateKey(const QKeyEv
     const bool alt = result.modifiers.testFlag(Qt::AltModifier);
     const bool composed = (altGrActive && control && alt) || (cocoaKeyboard() && alt && !control);
     if (composed && !event->text().isEmpty()) {
-        // Windows reports AltGr as Ctrl+Alt; macOS Option is a text modifier.
-        // The produced character already carries the layout's meaning;
-        // encoding it as a Ctrl+Alt chord would turn '@' or '{' on European
-        // layouts into a shortcut.
+        // Strip Ctrl/Alt on AltGr/Option composed text so European layout chars ('@', '{') aren't shortcuts.
         result.text = event->text();
         result.modifiers &= ~(Qt::ControlModifier | Qt::AltModifier);
     } else if (control || alt) {
         result.text = shortcutText(event);
     } else if (!result.modifiers.testFlag(Qt::MetaModifier)) {
-        // Plain and Shift-produced text, including punctuation delivered by
-        // an IME as a key event. Win-key and Command chords are left to the
-        // desktop and the application.
         result.text = event->text();
     }
     if (result.text.isEmpty()) {
@@ -301,7 +291,6 @@ quint32 TerminalInputRouting::physicalKey(const QKeyEvent *event)
     if (!event) {
         return 0;
     }
-    // Synthesized events carry no scan code; their Qt key is all there is.
     return event->nativeScanCode() != 0 ? event->nativeScanCode() : quint32(event->key());
 }
 

@@ -1,9 +1,6 @@
 import QtQuick
 import SpanTui
 
-// One physical-pixel separator. Callers own its length; this component owns
-// only thickness so 125%/150% never turns a logical 1px Rectangle into a
-// two-sample gray band.
 Rectangle {
     id: root
 

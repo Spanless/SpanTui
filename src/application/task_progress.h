@@ -14,7 +14,6 @@ class TaskProgressService final : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(int count READ count NOTIFY countChanged FINAL)
     Q_PROPERTY(int activeCount READ activeCount NOTIFY activeCountChanged FINAL)
-    // The primary entry (row 0) is the newest running task, else the newest finished.
     Q_PROPERTY(QString primaryTitle READ primaryTitle NOTIFY primaryChanged FINAL)
     Q_PROPERTY(int primaryOutcome READ primaryOutcome NOTIFY primaryChanged FINAL)
     Q_PROPERTY(bool popupOpen READ popupOpen WRITE setPopupOpen NOTIFY popupOpenChanged FINAL)
@@ -52,8 +51,6 @@ public:
     bool popupOpen() const { return m_popupOpen; }
     void setPopupOpen(bool open);
 
-    // Stable source key (git, update, …). Empty source or title is ignored.
-    // When a wait belongs here: docs/services/application/messages-task-progress.md.
     Q_INVOKABLE bool start(const QString &source, const QString &title);
     Q_INVOKABLE void update(const QString &source, qreal progress,
                             const QString &detail = QString());
@@ -108,4 +105,4 @@ private:
     int m_primaryOutcome = Running;
 };
 
-} // namespace span::application
+}

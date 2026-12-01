@@ -22,8 +22,7 @@
 
 namespace {
 
-// Windows 10 before 20H1 (1809–1909) rejects DWMWA_USE_IMMERSIVE_DARK_MODE
-// (20) and only knows the same switch under its pre-release number.
+// Win10 1809-1909 rejects DWMWA_USE_IMMERSIVE_DARK_MODE (20); fallback attr is 19.
 constexpr DWORD kLegacyImmersiveDarkMode = 19;
 
 using window_chrome_geometry::HitRegion;
@@ -33,8 +32,7 @@ int resizeBandWidth(HWND hwnd) {
     return GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
 }
 
-// Maximized windows cover auto-hide taskbars; leave a one-pixel band on the
-// bar's edge so it can still slide out.
+// Leave 1px on auto-hide taskbar edges when maximized so the bar can slide out.
 unsigned int queryAutoHideTaskbarEdges(HWND hwnd) {
     unsigned int found = 0;
     HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -64,8 +62,7 @@ void reserveAutoHideTaskbar(unsigned int edges, RECT *client) {
     if (edges & (1u << ABE_BOTTOM)) client->bottom -= 1;
 }
 
-// Pin the client rect to the monitor work area. Frame-metric insets are wrong
-// for frameless + WS_THICKFRAME (often too large → visible gaps all around).
+// Pin to monitor work area: frame-metric insets leave gaps on frameless WS_THICKFRAME.
 bool maximizedClientRect(HWND hwnd, unsigned int autoHideEdges, RECT *client) {
     HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{};
@@ -128,8 +125,6 @@ QRect physicalItemRect(const QQuickWindow *window, const QQuickItem *item)
     return QRectF(scene.x() * dpr, scene.y() * dpr, scene.width() * dpr, scene.height() * dpr).toRect();
 }
 
-// Queries the auto-hide taskbar edges off the GUI thread; overlapping
-// requests collapse into one more query.
 void refreshAutoHideTaskbarEdges(HWND hwnd, const std::shared_ptr<AutoHideTaskbarCache> &cache)
 {
     if (!hwnd) {
@@ -162,7 +157,6 @@ void refreshAutoHideTaskbarEdges(HWND hwnd, const std::shared_ptr<AutoHideTaskba
 struct WindowChrome::Native {
     HWND hwnd = nullptr;
     std::shared_ptr<AutoHideTaskbarCache> autoHideTaskbarCache = std::make_shared<AutoHideTaskbarCache>();
-    // Last WM_SIZE type reported through nativeWindowStateChanged.
     unsigned int lastNativeSizeType = 0;
 };
 
@@ -190,16 +184,12 @@ void WindowChrome::attach(QQuickWindow *window) {
     refreshTaskbarEdges();
     connect(window, &QWindow::screenChanged, this, refreshTaskbarEdges);
 
-    // The filter must be in place before SWP_FRAMECHANGED below: that call
-    // sends WM_NCCALCSIZE synchronously, and if default processing answers
-    // it the window keeps a native caption (and loses that height at the
-    // bottom) until something resizes it.
+    // Install native filter before SWP_FRAMECHANGED: it sends WM_NCCALCSIZE
+    // synchronously, and default handling paints a duplicate native caption.
     qGuiApp->installNativeEventFilter(this);
 
-    // FramelessWindowHint strips system chrome; put the style bits back so
-    // SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE and DWM transitions work.
-    // WS_CAPTION stays on: WM_NCCALCSIZE still expands the client over the
-    // caption so Windows never paints a second title bar.
+    // Restore WS_CAPTION|WS_THICKFRAME for DWM transitions/min/max; WM_NCCALCSIZE
+    // absorbs the caption so Windows never draws a second title bar.
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     SetWindowLongPtrW(hwnd, GWL_STYLE,
                       style | WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU);
@@ -232,7 +222,6 @@ void WindowChrome::observeTransitions(QQuickWindow *window)
 }
 
 QRect WindowChrome::normalGeometry() const {
-    // Live geometry while restored; last tracked rect while zoomed/minimized.
     if (m_window && m_native->hwnd) {
         HWND hwnd = m_native->hwnd;
         if (!IsZoomed(hwnd) && !IsIconic(hwnd)) {
@@ -260,7 +249,6 @@ bool WindowChrome::effectivelyMaximized() const {
         if (placement.showCmd == SW_SHOWMAXIMIZED) {
             return true;
         }
-        // Minimized from a maximized window — restore should go back to max.
         if (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED)) {
             return true;
         }
@@ -283,7 +271,6 @@ void WindowChrome::toggleMaximize() {
     if (IsZoomed(hwnd)) {
         PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
     } else {
-        // Snapshot restore size before the system zooms (placement backup).
         if (m_window && !IsIconic(hwnd)) {
             m_normalGeometry = m_window->geometry();
         }
@@ -328,8 +315,6 @@ bool WindowChrome::systemCaptionButtons() const
     return false;
 }
 
-// Hit testing runs on WM_NCHITTEST (nativeEventFilter); window events need
-// nothing here.
 bool WindowChrome::eventFilter(QObject *watched, QEvent *event)
 {
     return QObject::eventFilter(watched, event);
@@ -402,14 +387,11 @@ bool WindowChrome::nativeEventFilter(const QByteArray &eventType, void *message,
         if (IsZoomed(hwnd)) {
             maximizedClientRect(hwnd, m_native->autoHideTaskbarCache->edges.load(std::memory_order_acquire), client);
         }
-        // Leaving the rect untouched otherwise removes the non-client frame;
-        // hit testing below supplies resize and drag behavior.
         *result = 0;
         return true;
     }
 
     case WM_SIZE:
-        // Keep the caption icon in sync after SC_MAXIMIZE / SC_RESTORE / min.
         if ((msg->wParam == SIZE_MAXIMIZED || msg->wParam == SIZE_RESTORED || msg->wParam == SIZE_MINIMIZED)
             && msg->wParam != m_native->lastNativeSizeType) {
             m_native->lastNativeSizeType = static_cast<unsigned int>(msg->wParam);
@@ -461,8 +443,7 @@ bool WindowChrome::nativeEventFilter(const QByteArray &eventType, void *message,
         if (region == HitRegion::Client) {
             return false;
         }
-        // HTNOWHERE lets the system route the click to whatever is under us
-        // (taskbar, desktop) instead of eating it in our maximized overhang.
+        // HTNOWHERE avoids eating taskbar/desktop clicks in maximized overhang.
         *result = hitRegionToNative(region);
         return true;
     }
@@ -475,8 +456,7 @@ bool WindowChrome::nativeEventFilter(const QByteArray &eventType, void *message,
         }
         return false;
 
-    // lParam = -1 keeps DefWindowProc from repainting a classic non-client
-    // frame on activation changes.
+    // lParam=-1 stops DefWindowProc from painting a classic non-client frame.
     case WM_NCACTIVATE:
         *result = DefWindowProcW(hwnd, WM_NCACTIVATE, msg->wParam, -1);
         return true;

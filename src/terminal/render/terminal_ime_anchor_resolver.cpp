@@ -24,13 +24,13 @@ QVector<ReverseRunCandidate> singleLogicalCellReverseRuns(const Frame &frame) {
         int column = 0;
         while (column < lineColumns) {
             const Cell &cell = cells.at(column);
-            if (cell.continuation) {
+            if (cell.continuation()) {
                 ++column;
                 continue;
             }
 
-            const int occupiedColumns = std::max(1, cell.width);
-            if (!cell.style.reverse) {
+            const int occupiedColumns = std::max(1, cell.width());
+            if (!cell.style.reverse()) {
                 column += occupiedColumns;
                 continue;
             }
@@ -39,15 +39,15 @@ QVector<ReverseRunCandidate> singleLogicalCellReverseRuns(const Frame &frame) {
             int logicalCells = 0;
             while (column < lineColumns) {
                 const Cell &runCell = cells.at(column);
-                if (runCell.continuation) {
+                if (runCell.continuation()) {
                     ++column;
                     continue;
                 }
-                if (!runCell.style.reverse) {
+                if (!runCell.style.reverse()) {
                     break;
                 }
                 ++logicalCells;
-                column += std::max(1, runCell.width);
+                column += std::max(1, runCell.width());
             }
             if (logicalCells == 1) {
                 candidates.append({row, runStart});
@@ -84,8 +84,7 @@ TerminalCursorResolution TerminalCursorResolver::resolve(const Frame &frame, qui
         return result;
     }
 
-    // A hidden protocol cursor is a parser pen, not evidence of a visible IME
-    // insertion point. Ambiguous or absent software carets must not be guessed.
+    // Never guess a visible IME anchor from a hidden protocol cursor.
     return result;
 }
 

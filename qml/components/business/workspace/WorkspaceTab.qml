@@ -1,26 +1,19 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Layouts
 import SpanTui
 
-// Shared workspace Tab for terminal sessions, documents and utility views.
-// Compact capsule, vertically centered in the header strip. The active Tab
-// is a raised thumb with a Medium label (the segmented-control selection
-// rule); inactive Tabs are flat and only tint on hover / press. Keyboard
-// focus adds the shared focus ring.
 Item {
     id: root
 
     property string text: ""
-    property string iconName: ""
-    property string fileName: ""
-    property bool useFileIcon: false
-    property color iconColor: Theme.muted
-    property color textColor: Theme.text
+    property string tip: ""
     property bool active: false
-    property bool statusVisible: false
-    property color statusColor: Theme.accent
+    property bool paneFocused: false
+    property bool missing: false
+    property string gitStatus: ""
+    property bool unsaved: false
+    property bool externalConflict: false
     property bool closeEnabled: true
     property bool middleClickCloses: true
     property string closeTip: qsTr("Close")
@@ -30,124 +23,155 @@ Item {
     signal contextMenuRequested(var source, real x, real y)
 
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
-    readonly property real chipHeight: PixelGrid.snapSize(Theme.sizeSm, renderDpr)
-    readonly property real chipInset: PixelGrid.snapSize(Theme.spaceSm, renderDpr)
-    readonly property real chipY: PixelGrid.snapSize(
-        Math.max(0, (height - chipHeight) / 2), renderDpr)
-    readonly property real contentInset: PixelGrid.snapSize(Theme.spaceMd, renderDpr)
-    readonly property real closeSlot: PixelGrid.snapSize(Theme.sizeSm, renderDpr)
-    readonly property bool hovered: hoverHandler.hovered
-    // Flat-state tint of an inactive Tab; the active Tab takes the raised
-    // recipe instead.
-    property color capsuleFill: tabMouse.pressed ? Theme.pressed
-                                : root.hovered ? Theme.hover
-                                : Theme.withAlpha(Theme.hover, 0)
-    Behavior on capsuleFill { ColorAnimation { duration: Theme.durHover } }
+    readonly property real inset: Theme.spaceMd
+    readonly property real slotSize: Theme.iconSm
+    readonly property real closeIconSize: Theme.iconSm - Theme.spaceSm
+    readonly property real statusDotSize: PixelGrid.snapSize(Theme.spaceSm + 2, renderDpr)
+    readonly property real indicatorHeight: PixelGrid.snapSize(2, renderDpr) // style-ok: active-tab bar weight
+    readonly property real maxLabelWidth: Theme.dialogSm / 2
+    readonly property real labelWidth: Math.min(Math.ceil(label.implicitWidth), maxLabelWidth)
+    readonly property bool dotShown: unsaved || externalConflict
+    readonly property bool trailingSlot: closeEnabled || dotShown
 
-    width: PixelGrid.snapSize(Theme.sizeLg * 5, renderDpr)
+    readonly property bool hovered: tabMouse.containsMouse || closeMouse.containsMouse
+    readonly property bool closeShown: closeEnabled
+                                       && (hovered || activeFocus || (active && !dotShown))
+    readonly property bool tinted: missing || gitStatus.length > 0
+    readonly property color inkColor: missing ? Theme.gitDeleted
+                                    : tinted ? Theme.gitStatusColor(gitStatus)
+                                    : active || hovered ? Theme.text : Theme.muted
+    readonly property bool struckOut: missing || gitStatus === "deleted"
+
+    implicitWidth: inset + Theme.iconSm + Theme.spaceSm + labelWidth
+                   + (statusMark.visible ? Theme.spaceSm + statusMark.implicitWidth : 0)
+                   + (trailingSlot ? Theme.spaceSm + slotSize : 0) + inset
+    width: implicitWidth
     activeFocusOnTab: true
-    z: active ? 1 : 0
 
     Keys.onReturnPressed: root.activated()
     Keys.onEnterPressed: root.activated()
     Keys.onSpacePressed: root.activated()
 
-    HoverHandler { id: hoverHandler }
+    property color fillColor: root.active ? Theme.surfaceBase
+                            : tabMouse.pressed ? Theme.pressed
+                            : root.hovered ? Theme.hover
+                            : Theme.withAlpha(Theme.hover, 0)
+    Behavior on fillColor { ColorAnimation { duration: Theme.durHover } }
 
-    CrispSurface {
-        x: root.chipInset
-        y: root.chipY
-        width: Math.max(0, root.width - root.chipInset * 2)
-        height: root.chipHeight
-        devicePixelRatio: root.renderDpr
-        radius: Theme.radiusSm
-        elevation: root.active ? "raised" : "none"
-        fillEnabled: root.active || root.capsuleFill.a > 0
-        fillTopColor: root.active ? Theme.raisedFillTop : root.capsuleFill
-        fillMiddleColor: root.active ? Theme.raisedFill : root.capsuleFill
-        focusRing: root.activeFocus
+    Rectangle {
+        anchors.fill: parent
+        color: root.fillColor
     }
 
-    RowLayout {
-        z: Theme.zRaised
-        x: root.chipInset + root.contentInset
-        y: root.chipY
-        width: Math.max(0, root.width - (root.chipInset + root.contentInset) * 2)
-        height: root.chipHeight
-        spacing: Theme.spaceSm
-        clip: true
+    CrispSurface {
+        anchors.fill: parent
+        visible: root.activeFocus
+        devicePixelRatio: root.renderDpr
+        radius: 0
+        elevation: "none"
+        fillEnabled: false
+        strokeEnabled: true
+        strokeColor: Theme.accent
+        focusRing: true
+    }
 
-        Loader {
-            visible: root.useFileIcon || root.iconName.length > 0
-            Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Theme.iconSm
-            Layout.preferredHeight: Theme.iconSm
-            sourceComponent: root.useFileIcon ? fileIconComponent : vectorIconComponent
-        }
-        Component {
-            id: fileIconComponent
-            FileIcon {
-                fileName: root.fileName
-                isDir: false
-                size: Theme.iconSm
-                color: root.active || root.hovered ? root.textColor : Theme.muted
-                Behavior on color { ColorAnimation { duration: Theme.durHover } }
-            }
-        }
-        Component {
-            id: vectorIconComponent
-            Icon { name: root.iconName; size: Theme.iconSm; color: root.iconColor }
-        }
+    FileIcon {
+        id: typeIcon
+        x: root.inset
+        anchors.verticalCenter: parent.verticalCenter
+        fileName: root.text
+        size: Theme.iconSm
+        color: root.inkColor
+    }
 
-        UiText {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.alignment: Qt.AlignVCenter
-            size: "md"
-            emphasis: root.active
-            color: root.active || root.hovered || tabMouse.pressed ? root.textColor
-                                                                  : Theme.muted
-            Behavior on color { ColorAnimation { duration: Theme.durHover } }
-            text: root.text
-            horizontalAlignment: Text.AlignLeft
-            verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideMiddle
-            maximumLineCount: 1
-            wrapMode: Text.NoWrap
-        }
+    UiText {
+        id: label
+        anchors.left: typeIcon.right
+        anchors.leftMargin: Theme.spaceSm
+        anchors.verticalCenter: parent.verticalCenter
+        width: root.labelWidth
+        size: "md"
+        text: root.text
+        color: root.inkColor
+        Behavior on color { ColorAnimation { duration: Theme.durHover } }
+        font.strikeout: root.struckOut
+        elide: Text.ElideMiddle
+        maximumLineCount: 1
+        wrapMode: Text.NoWrap
+    }
+
+    GitStatusMark {
+        id: statusMark
+        anchors.left: label.right
+        anchors.leftMargin: Theme.spaceSm
+        anchors.verticalCenter: parent.verticalCenter
+        status: root.gitStatus
+    }
+
+    Item {
+        id: trailing
+        visible: root.trailingSlot
+        anchors.left: statusMark.visible ? statusMark.right : label.right
+        anchors.leftMargin: Theme.spaceSm
+        anchors.verticalCenter: parent.verticalCenter
+        width: root.slotSize
+        height: root.slotSize
 
         CrispSurface {
-            visible: root.statusVisible
-            Layout.preferredWidth: PixelGrid.snapSize(6, root.renderDpr)
-            Layout.preferredHeight: PixelGrid.snapSize(6, root.renderDpr)
+            anchors.centerIn: parent
+            visible: root.dotShown && !root.closeShown
+            width: root.statusDotSize
+            height: root.statusDotSize
             devicePixelRatio: root.renderDpr
             radius: height / 2
-            fillTopColor: root.statusColor
+            fillTopColor: root.externalConflict ? Theme.warning : Theme.text
             fillMiddleColor: fillTopColor
             fillBottomColor: fillTopColor
             strokeEnabled: false
         }
 
-        ChromeButton {
-            Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: root.closeSlot
-            Layout.preferredHeight: root.closeSlot
-            Layout.maximumWidth: root.closeSlot
-            Layout.maximumHeight: root.closeSlot
-            size: "sm"
-            kind: "ghost"
-            iconName: "x"
-            tip: root.closeTip
-            opacity: root.closeEnabled && (root.hovered || root.active || root.activeFocus) ? 1 : 0
-            enabled: root.closeEnabled && (root.hovered || root.active || root.activeFocus)
-            onClicked: root.closeRequested()
+        CrispSurface {
+            anchors.fill: parent
+            visible: root.closeShown && closeMouse.containsMouse
+            devicePixelRatio: root.renderDpr
+            radius: Theme.radiusSm
+            elevation: "none"
+            fillTopColor: closeMouse.pressed ? Theme.pressed : Theme.hover
+            fillMiddleColor: fillTopColor
+            fillBottomColor: fillTopColor
+            strokeEnabled: false
         }
+
+        Icon {
+            anchors.centerIn: parent
+            visible: root.closeShown
+            name: "x"
+            size: root.closeIconSize
+            color: closeMouse.containsMouse ? Theme.text : Theme.muted
+        }
+    }
+
+    Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: root.indicatorHeight
+        visible: root.active && root.paneFocused
+        color: Theme.accent
+    }
+
+    PixelLine {
+        vertical: true
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: implicitWidth
+        devicePixelRatio: root.renderDpr
+        lineColor: Theme.border
     }
 
     MouseArea {
         id: tabMouse
-        // Hit layer: above the capsule face, under the content row.
-        z: Theme.zRaised - 1
         anchors.fill: parent
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
@@ -163,5 +187,27 @@ Item {
             }
             root.activated()
         }
+    }
+
+    MouseArea {
+        id: closeMouse
+        x: trailing.x
+        y: trailing.y
+        width: trailing.width
+        height: trailing.height
+        enabled: root.closeShown
+        hoverEnabled: true
+        acceptedButtons: Qt.LeftButton
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.closeRequested()
+    }
+
+    Tip {
+        visible: root.closeShown && closeMouse.containsMouse
+        text: root.closeTip
+    }
+    Tip {
+        visible: root.tip.length > 0 && tabMouse.containsMouse && !closeMouse.containsMouse
+        text: root.tip
     }
 }

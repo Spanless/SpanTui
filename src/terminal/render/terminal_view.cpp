@@ -16,21 +16,15 @@
 #include <cmath>
 #include <limits>
 
-// Input handling (keys, mouse, wheel, IME, links) is in terminal_view_input.cpp.
-
 namespace span::terminal {
 
 namespace {
 
-// Face size until the settings apply one.
 constexpr int kDefaultFontSize = 13;
 constexpr int kFrameRateSampleMs = 500;
-// SGR 5 blink phase.
 constexpr int kTextBlinkMs = 530;
-// Content at or above this rate is busy: the caret stops fading.
 constexpr int kBusyContentFps = 15;
 constexpr int kAnsiPaletteSize = 16;
-// Frames and paints traced after a session binding or grid change.
 constexpr int kViewportTraceBudget = 8;
 
 enum class SnapshotDisposition { Ignore, AwaitMatching, Apply };
@@ -40,9 +34,6 @@ struct SnapshotDecision {
     bool rebuildAll = false;
 };
 
-// Whether a prepared snapshot replaces the presented frame. While the view
-// expects a viewport generation, only a snapshot of it is applied; others
-// are acknowledged and the last frame stays.
 SnapshotDecision acceptSnapshot(const TerminalFrameSnapshot &snapshot, quint64 lastSequence, quint64 transportEpoch,
                                 quint64 viewportEpoch, const Frame &presented)
 {
@@ -51,8 +42,7 @@ SnapshotDecision acceptSnapshot(const TerminalFrameSnapshot &snapshot, quint64 l
         return decision;
     }
     if (lastSequence != 0 && snapshot.sequence < lastSequence && snapshot.transportEpoch == transportEpoch) {
-        // Never regress to an older frame within the same transport epoch
-        // (e.g. a rebuilt frame store restarting its sequence counter).
+        // Reject older sequence within the same transport epoch.
         return decision;
     }
     if (viewportEpoch != 0 && snapshot.viewportEpoch != viewportEpoch) {
@@ -70,7 +60,6 @@ SnapshotDecision acceptSnapshot(const TerminalFrameSnapshot &snapshot, quint64 l
 TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     setFlag(ItemAcceptsInputMethod, true);
-    // Files dropped from Finder or Explorer paste their paths.
     setFlag(ItemAcceptsDrops, true);
     setActiveFocusOnTab(true);
     setAcceptedMouseButtons(Qt::AllButtons);
@@ -148,9 +137,6 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
                     if (counter->pending.exchange(false, std::memory_order_acq_rel))
                         counter->frames.fetch_add(1, std::memory_order_relaxed);
                 }, Qt::DirectConnection));
-            // Emitted on the GUI thread once per frame after polishing and
-            // before the sync, so a scroll step taken here is drawn in the
-            // same frame.
             m_windowBinding.connections.push_back(
                 connect(window, &QQuickWindow::afterAnimating, this, [this, isCurrentWindow]() {
                     if (isCurrentWindow()) advanceScrollAnimation();
@@ -186,12 +172,13 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
 }
 
 TerminalView::~TerminalView() {
-    // ~QQuickItem still emits windowChanged/visibleChanged/activeFocusChanged
-    // after these members are gone; disconnect first, the session's too.
+    // 1. Stop direct delivery before destroying m_preparer.
+    updateDirectFrameConsumer(false);
+    // 2. Disconnect before ~QQuickItem emits signals against destroyed members.
     disconnect(this, nullptr, this, nullptr);
     if (m_session)
         disconnect(m_session, nullptr, this, nullptr);
-    // Waits for this view's frame in flight before anything it reads goes away.
+    // 3. Join preparer's in-flight frame before tearing down view state.
     m_preparer.reset();
     m_windowBinding.reset();
     traceViewport(QStringLiteral("view-destroy"),
@@ -222,6 +209,7 @@ void TerminalView::setSession(TerminalSession *session) {
          {QStringLiteral("width"), width()}, {QStringLiteral("height"), height()}});
     if (m_session) {
         clearImeComposition(true);
+        updateDirectFrameConsumer(false);
         m_session->detachRenderConsumer(m_renderConsumerToken);
         disconnect(m_session, nullptr, this, nullptr);
     }
@@ -257,8 +245,6 @@ void TerminalView::setSession(TerminalSession *session) {
                     }
                 });
         connect(m_session, &TerminalSession::bellRang, this, [this, isCurrentBinding]() {
-            // BEL flashes the taskbar entry while the window is in the
-            // background; in front, the child's own output is the signal.
             if (isCurrentBinding() && window() && !window()->isActive()) window()->alert(0);
         });
         connect(m_session, &TerminalSession::stateChanged, this,
@@ -268,6 +254,9 @@ void TerminalView::setSession(TerminalSession *session) {
             }
             if (m_session && !m_session->running()) {
                 clearImeComposition(true);
+            }
+            if (m_session && m_renderConsumerActive && (m_session->running() || m_session->starting())) {
+                updateDirectFrameConsumer(true);
             }
             updateInputMethodQueries(Qt::ImEnabled);
             updateCursorAnimation();
@@ -289,8 +278,7 @@ void TerminalView::setSession(TerminalSession *session) {
                 || m_sessionBindingGeneration != bindingGeneration) {
                 return;
             }
-            // Not setSession(nullptr): destroyed fires after the
-            // TerminalSession members are gone.
+            // Cannot call setSession(nullptr): destroyed fires after TerminalSession members are gone.
             m_session = nullptr;
             ++m_sessionBindingGeneration;
             ++m_sceneGeneration;
@@ -321,13 +309,10 @@ void TerminalView::setSession(TerminalSession *session) {
         });
         m_session->setDefaultCursorShape(defaultCursorShape());
     }
-    // Attach as a consumer before pulling/requesting frames so reattach
-    // publishes notify this view instead of being discarded as background.
+    // Attach as render consumer before pulling frames so reattach publishes aren't dropped.
     syncRenderConsumer();
     resetViewportForLiveSession();
     if (m_session) {
-        // Hit-testing and selection may run before the first prepared frame
-        // arrives: present the cells now and let the prepared rows follow.
         auto snapshot = m_session->latestSnapshotShared();
         if (snapshot && !snapshot->frame.lines.isEmpty()) {
             auto cellsOnly = std::make_shared<TerminalPreparedFrame>();
@@ -496,8 +481,6 @@ void TerminalView::commitViewport()
 {
     refreshViewportMetrics();
     m_viewportLifecycle.setContentSize(QSizeF(width(), height()));
-    // Only the presenting view sizes the session; a hidden one keeps its
-    // commit pending until it becomes the active consumer.
     if (!m_renderConsumerActive) {
         return;
     }
@@ -505,7 +488,6 @@ void TerminalView::commitViewport()
     if (!commit) {
         return;
     }
-    // Inline images are drawn in logical pixels, so XTWINOPS reports those.
     m_session->setCellPixelSize(QSize(qRound(cellWidth()), qRound(cellHeight())));
     if (commit.gridChanged) {
         m_viewportTraceFrames = kViewportTraceBudget;
@@ -532,7 +514,6 @@ void TerminalView::setCursorStyle(const QString &style) {
         return;
     }
     m_cursorStyle = normalized;
-    // The engine draws the user's shape until the child asks for another.
     if (m_session) m_session->setDefaultCursorShape(defaultCursorShape());
     emit cursorStyleChanged();
 }
@@ -596,7 +577,6 @@ void TerminalView::setSearch(const QString &query)
         return;
     }
     m_searchNeedle = query;
-    // Status and highlights arrive with the following frames.
     if (ownsRenderConsumer()) m_session->setSearchNeedle(m_renderConsumerToken, query);
     emit searchChanged();
 }
@@ -656,8 +636,6 @@ void TerminalView::handleScrollMoved()
     }
     requestCoreScroll();
     emit scrollChanged();
-    // The drawn rows follow the scroll position at the next sync, from the
-    // overscan of the presented frame until the core's next frame arrives.
     update();
     updateCursorAnimation();
     updateInputMethodQueries();
@@ -666,7 +644,6 @@ void TerminalView::handleScrollMoved()
 void TerminalView::requestCoreScroll()
 {
     if (!ownsRenderConsumer()) return;
-    // Whole rows: the fraction is drawn from the overscan.
     const qint64 row = m_scroll.atBottom() ? kBottomRow : qint64(std::floor(m_scroll.top()));
     if (row == m_requestedRow) return;
     m_requestedRow = row;
@@ -681,8 +658,7 @@ void TerminalView::advanceScrollAnimation()
     if (m_scroll.advance(m_scrollClock.elapsed())) {
         handleScrollMoved();
     }
-    // Asks the window, not update(): an update() during this frame's sync can
-    // be folded into it and stall the animation.
+    // Call window()->update(), not update(): update() during sync can fold into this frame and stall scroll animation.
     if (m_scroll.animating() && window()) window()->update();
 }
 
@@ -691,15 +667,10 @@ void TerminalView::syncScroll(const TerminalFrameSnapshot *previous)
     const TerminalFrameSnapshot *snapshot = m_presented ? m_presented->snapshot.get() : nullptr;
     if (!snapshot) return;
     const TerminalScrollbar &bar = snapshot->frame.scrollbar;
-    // The alternate screen has no history: its total is one screen.
     const qint64 liveTop = std::max<qint64>(0, bar.total - bar.rows);
     const qint64 previousLiveTop = m_scroll.liveTop();
     bool moved = m_scroll.setRange(0, liveTop);
 
-    // The core moved the viewport itself (a search or prompt jump, selection
-    // autoscroll, input, a resize): its position wins. Otherwise, once the
-    // core has seen the last request, a still view takes the frame's
-    // position, which moves when full history drops its oldest rows.
     const bool jumped = snapshot->viewportJump != m_viewportJump;
     m_viewportJump = snapshot->viewportJump;
     const bool caughtUp = snapshot->scrollRequest >= m_scrollRequest;
@@ -708,8 +679,6 @@ void TerminalView::syncScroll(const TerminalFrameSnapshot *previous)
         moved = false;
     }
 
-    // Output arrived below the text being read: history grew or, once full,
-    // shifted under a viewport the view did not move.
     const bool grew = liveTop > previousLiveTop
         || (previous && !jumped && previous->scrollRequest == snapshot->scrollRequest
             && bar.offset < previous->frame.scrollbar.offset);
@@ -727,7 +696,6 @@ void TerminalView::syncScroll(const TerminalFrameSnapshot *previous)
 bool TerminalView::adoptFrameViewport()
 {
     const TerminalScrollbar &bar = frame().scrollbar;
-    // Already where the core is: no request goes back.
     m_requestedRow = bar.atBottom() ? kBottomRow : bar.offset;
     const bool moved = bar.atBottom() ? m_scroll.scrollToBottom() : m_scroll.scrollTo(double(bar.offset));
     if (moved) handleScrollMoved();
@@ -749,8 +717,6 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) 
     state.liveRow = drawn.liveRow;
     state.blinkVisible = m_textBlinkLit;
     state.frame = &frame();
-    // Paint with the metrics the presented rows were shaped for. After a font
-    // or DPI change they differ from m_fontSet until the next prepared frame.
     const bool preparedMetrics = m_presented && m_presented->cellHeight > 0;
     state.cellWidth = preparedMetrics ? m_presented->cellWidth : cellWidth();
     state.cellHeight = preparedMetrics ? m_presented->cellHeight : cellHeight();
@@ -772,9 +738,7 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) 
         && visualCursor->column >= 0
         && visualCursor->column < std::max(1, frame().columns);
     state.visualCursor = visualCursor;
-    // The engine resolves the user's default against the child's DECSCUSR.
     state.cursorShape = frame().cursor.shape;
-    // OSC 12 from the child overrides the theme's cursor colour until OSC 112.
     state.cursorColor = frame().cursor.color.isValid() ? frame().cursor.color : m_cursor;
     state.cursorOpacity = m_cursorOpacity;
     state.paintPreedit = window() && m_imeComposition.active() && hasActiveFocus()
@@ -852,9 +816,6 @@ void TerminalView::updatePolish() {
             session->start();
         });
     }
-    // Rows are laid out and shaped on the preparation thread. Here the GUI
-    // thread only decides whether the newest prepared frame may replace the
-    // presented one, which is a pointer swap.
     requestPreparation();
     const std::shared_ptr<const TerminalPreparedFrame> prepared = m_preparer->latest();
     bool presentedCursorChanged = false;
@@ -865,9 +826,6 @@ void TerminalView::updatePolish() {
     if (prepared && prepared->snapshot && prepared != m_presented
         && prepared->styleGeneration == m_renderStyle.generation && m_presented
         && prepared->snapshot == m_presented->snapshot && prepared->snapshot->sequence == m_lastSnapshotSequence) {
-        // The applied snapshot re-prepared for another style: the same
-        // content, already acknowledged. (The cells shown at binding are not
-        // applied yet and take the full path.)
         m_presented = prepared;
         update();
     } else if (prepared && prepared->snapshot && prepared != m_presented
@@ -879,7 +837,6 @@ void TerminalView::updatePolish() {
             awaitingMatchingFrame = true;
             m_session->acknowledgeFrame(m_renderConsumerToken, snapshot.sequence);
         } else if (decision.disposition == SnapshotDisposition::Apply) {
-            // Keeps the previous frame alive for the cursor comparisons.
             const std::shared_ptr<const TerminalPreparedFrame> previous = m_presented;
             if (m_renderTransportEpoch != 0
                 && snapshot.transportEpoch != m_renderTransportEpoch
@@ -894,8 +851,6 @@ void TerminalView::updatePolish() {
                 previousFrame, frame());
             cursorAnimationResetNeeded = TerminalCursorAnimation::shouldReset(
                 previousFrame, frame());
-            // New terminal content counts toward the content frame rate;
-            // unchanged rows keep their prepared pointers.
             const bool contentChanged = decision.rebuildAll || !previous
                 || snapshot.graphicsRevision != m_graphicsRevision || prepared->rows != previous->rows;
             m_lastSnapshotSequence = snapshot.sequence;
@@ -944,8 +899,7 @@ void TerminalView::updatePolish() {
         updateInputMethodQueries(imeChanges);
     }
     updateCursorAnimation();
-    // Only a frame in flight needs another polish; queueing unconditionally
-    // keeps the render loop spinning while idle.
+    // Guard update() so idle views don't keep the render loop spinning.
     if (appliedSnapshot || awaitingMatchingFrame || cursorAnimationResetNeeded) {
         update();
     }
@@ -978,7 +932,6 @@ const Frame &TerminalView::frame() const {
 const Line *TerminalView::lineAt(qint64 row) const
 {
     const Frame &presented = frame();
-    // Absolute row of the frame's first line.
     const qint64 index = row - (presented.scrollbar.offset - presented.viewportRow);
     return index >= 0 && index < presented.lines.size() ? &presented.lines.at(index) : nullptr;
 }
@@ -988,9 +941,7 @@ TerminalView::DrawnRows TerminalView::drawnRows() const
     if (!m_presented || !m_presented->snapshot) return {};
     const double top = m_scroll.top();
     DrawnRows drawn = rowsFrom(top);
-    // A position past the overscan (scrollbar dragged ahead of the core)
-    // shows the nearest rows the frame has. Falling back to the frame's own
-    // viewport makes the text shake while dragging through heavy output.
+    // Clamp to overscan edge instead of jumping to frame viewport to prevent shake during fast scroll.
     if (drawn.missing == 0) return drawn;
     const Frame &presented = frame();
     const double first = double(presented.scrollbar.offset - presented.viewportRow);
@@ -1062,6 +1013,11 @@ void TerminalView::requestPreparation() {
     if (!snapshot || snapshot->sequence == 0 || snapshot == m_submittedSnapshot) {
         return;
     }
+    const std::shared_ptr<const TerminalPreparedFrame> prepared = m_preparer->latest();
+    if (prepared && prepared->snapshot == snapshot) {
+        m_submittedSnapshot = snapshot;
+        return;
+    }
     m_submittedSnapshot = snapshot;
     m_preparer->submit(std::move(snapshot));
 }
@@ -1083,8 +1039,6 @@ void TerminalView::handleFrameReady(quint64 sequence) {
     if (!ownsRenderConsumer() || sequence <= m_lastSnapshotSequence) {
         return;
     }
-    // The preparation thread lays the frame out; its prepared() signal
-    // schedules the polish that presents it.
     requestPreparation();
 }
 
@@ -1094,16 +1048,13 @@ void TerminalView::handleTransportEpochChanged() {
     }
 
     clearImeComposition(true);
-    // A new child gets a new engine: its rows, selection and viewport start
-    // over, and the view follows its screen.
     resetViewportForLiveSession();
     resetCursorAnimation();
     updateCursorAnimation();
 }
 
 void TerminalView::resetViewportForLiveSession() {
-    // A new session or a restarted process restarts row ids and revisions
-    // with its engine, so the previous QSG tree must not survive.
+    // Bump sceneGeneration so old QSG tree doesn't reuse row IDs from the previous engine.
     ++m_sceneGeneration;
     m_scroll.reset();
     m_requestedRow = kNoRow;
@@ -1127,8 +1078,6 @@ void TerminalView::resetViewportForLiveSession() {
         m_presented.reset();
         m_graphicsRevision = 0;
     }
-    // Snapshots of the previous binding or process must not be prepared or
-    // serve as the reuse baseline for the new one.
     m_submittedSnapshot.reset();
     m_preparer->reset();
     m_imeComposition.clear();
@@ -1160,11 +1109,28 @@ void TerminalView::syncRenderConsumer() {
          {QStringLiteral("lifecycle"), int(state)},
          {QStringLiteral("presentedSequence"), qint64(m_lastSnapshotSequence)}});
     if (m_session) {
+        updateDirectFrameConsumer(active);
         m_session->setRenderConsumer(m_renderConsumerToken, active, m_maximumFrameRate);
     }
     if (active) {
         commitViewport();
     }
+}
+
+void TerminalView::updateDirectFrameConsumer(bool enabled)
+{
+    if (!m_session) {
+        return;
+    }
+    if (enabled && m_preparer) {
+        TerminalFramePreparer *preparer = m_preparer.get();
+        m_session->setDirectFrameConsumer(m_renderConsumerToken,
+                                          [preparer](std::shared_ptr<const TerminalFrameSnapshot> snapshot) {
+                                              preparer->submit(std::move(snapshot));
+                                          });
+        return;
+    }
+    m_session->setDirectFrameConsumer(m_renderConsumerToken, {});
 }
 
 bool TerminalView::ownsRenderConsumer() const {
@@ -1249,8 +1215,6 @@ void TerminalView::sampleContentFrameRate() {
 
 void TerminalView::syncFrameRateSampling()
 {
-    // Frames are counted only when this view can be seen; a hidden or
-    // minimized view samples nothing and reads as idle content.
     const QWindow::Visibility visibility = window() ? window()->visibility() : QWindow::Hidden;
     const bool sampling = isVisible() && visibility != QWindow::Hidden && visibility != QWindow::Minimized;
     if (sampling == m_frameRateTimer.isActive()) {

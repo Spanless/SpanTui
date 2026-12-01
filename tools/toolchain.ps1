@@ -1,22 +1,13 @@
-﻿# Shared Qt/MinGW/CMake toolchain resolution for the devtool workers and start.bat.
-# Priority: process environment > this checkout's .env > the main checkout's
-# .env (linked worktrees only) > discovery under the Qt install root
-# (SPANTUI_QT_SDK_ROOT, else <drive>:\Qt, else the root of the Qt tools on
-# PATH) > PATH discovery.
+﻿# Shared Qt/MinGW/CMake toolchain & sccache helpers for devtool workers (see docs/dev.md).
 
 Set-StrictMode -Version Latest
 
 $script:SpanTuiRepoRoot = Split-Path -Parent $PSScriptRoot
 
-# The repository's sccache server listens on a port of its own in this range,
-# picked from the main checkout's path, so it never meets the server other
-# projects start on sccache's default port.
+# Repo-private sccache port range derived from main checkout path.
 $script:SpanTuiSccachePortBase = 42300
 $script:SpanTuiSccachePortCount = 500
 
-# A linked worktree has a .git file naming <main>\.git\worktrees\<id>, whose
-# `commondir` leads to the main .git. Name: `main` or `wt-<id>`. Anything else
-# (no .git, a submodule) is a main checkout of its own.
 function Get-SpanTuiCheckout {
     param([string]$Root = $script:SpanTuiRepoRoot)
     $checkoutRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
@@ -40,8 +31,6 @@ function Get-SpanTuiCheckout {
     return [pscustomobject]@{ Root = $checkoutRoot; MainRoot = $checkoutRoot; Name = 'main'; IsWorktree = $false }
 }
 
-# Linked worktrees of a main checkout, read from its .git\worktrees admin
-# folders without starting git: Id, Name (wt-<id>), Path, Exists.
 function Get-SpanTuiLinkedCheckouts {
     param([Parameter(Mandatory = $true)][string]$MainRoot)
     $adminRoot = Join-Path $MainRoot '.git\worktrees'
@@ -62,7 +51,6 @@ function Get-SpanTuiLinkedCheckouts {
     return $checkouts
 }
 
-# First 16 hex digits of SHA-256 over the lower-cased full path.
 function Get-SpanTuiPathKey([string]$Path) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -74,16 +62,12 @@ function Get-SpanTuiPathKey([string]$Path) {
     }
 }
 
-# Commands of one checkout share its build tree, so dev.ps1 runs them one at a
-# time under this mutex; `dev worktree remove` takes it to keep a worktree
-# that is building or testing.
 function New-SpanTuiDevMutex {
     param([Parameter(Mandatory = $true)][string]$Root)
     return New-Object System.Threading.Mutex($false, "Local\SpanTui.Dev.$(Get-SpanTuiPathKey $Root)")
 }
 
-# True while a dev command holds the checkout's mutex. Never call it for the
-# checkout this process runs in: dev.ps1 holds that mutex itself.
+# Never call for this process's own checkout (dev.ps1 already holds it).
 function Test-SpanTuiCheckoutBusy([string]$Root) {
     $mutex = New-SpanTuiDevMutex -Root $Root
     try {
@@ -95,8 +79,6 @@ function Test-SpanTuiCheckoutBusy([string]$Root) {
     }
 }
 
-# KEY=VALUE, optionally quoted. A variable already set in the process wins. A
-# worktree reads its own .env, then the main checkout's.
 function Read-SpanTuiDotEnv {
     param([Parameter(Mandatory = $true)][string]$Path)
     $values = [ordered]@{}
@@ -133,7 +115,6 @@ function Import-SpanTuiDotEnv {
     }
 }
 
-# Layout of .dev/: docs/reference/paths-configuration.md.
 function Get-SpanTuiDevPath {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -144,7 +125,6 @@ function Get-SpanTuiDevPath {
     return $path
 }
 
-# Data root argument for every development launch of the product.
 function Get-SpanTuiDevDataArgs {
     param([string]$Root = $script:SpanTuiRepoRoot)
     return @('--data-dir', (Get-SpanTuiDevPath -Name 'data' -Root $Root))
@@ -166,7 +146,6 @@ function Require-File([string]$Path, [string]$Label) {
     }
 }
 
-# First candidate that exists (blank and null candidates are skipped).
 function Get-FirstExistingPath {
     param(
         [AllowNull()][AllowEmptyCollection()][string[]]$Candidates = @(),
@@ -192,9 +171,6 @@ function Get-Sha256([string]$Path) {
     }
 }
 
-# A Ninja tree is reused while it was configured with the same arguments
-# (options and toolchain, recorded in .spantui-configure). A missing
-# build.ninja or another generator (an IDE reusing the tree) means configure.
 function Test-SpanTuiBuildTreeCurrent {
     param(
         [Parameter(Mandatory = $true)][string]$BuildDir,
@@ -213,9 +189,7 @@ function Test-SpanTuiNinjaCache([string]$BuildDir) {
         [bool](Select-String -LiteralPath $cache -Pattern '^CMAKE_GENERATOR:INTERNAL=Ninja$' -Quiet)
 }
 
-# Changing Qt6_DIR alone keeps the old kit's Qt6<Module>_DIR cache entries, so
-# one build would mix two Qt versions. True when the cache resolved Qt6Core
-# outside QtRoot.
+# Changing Qt6_DIR alone leaves stale Qt6<Module>_DIR entries in CMakeCache.txt.
 function Test-SpanTuiCacheForeignQt([string]$BuildDir, [string]$QtRoot) {
     $cache = Join-Path $BuildDir 'CMakeCache.txt'
     if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { return $false }
@@ -226,9 +200,6 @@ function Test-SpanTuiCacheForeignQt([string]$BuildDir, [string]$QtRoot) {
         (& $normalize $QtRoot), [System.StringComparison]::OrdinalIgnoreCase)
 }
 
-# CMake refuses a cache made for another source folder ("does not match the
-# source used to generate cache"), as after moving the checkout. True when the
-# cache names a source folder other than SourceDir.
 function Test-SpanTuiCacheForeignSource([string]$BuildDir, [string]$SourceDir) {
     $cache = Join-Path $BuildDir 'CMakeCache.txt'
     if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { return $false }
@@ -264,17 +235,6 @@ function Get-SpanTuiVersion([string]$CMakeListsPath) {
     return $versionMatch.Matches[0].Groups[1].Value
 }
 
-# Build trees and packages live under the git-ignored target\ of each
-# checkout. Optional variables (environment or .env) send them elsewhere; a
-# relative value is taken from the main checkout, so one .env line means the
-# same place for every worktree:
-#   SPANTUI_BUILD_ROOT     each checkout builds in <root>\main or <root>\wt-<id>
-#                          (default <checkout>\target\build)
-#   SPANTUI_ARTIFACT_ROOT  packages go to <root>\span-tui\<version>\windows-x64
-#                          (default <checkout>\target\release\<version>\windows-x64;
-#                          the folder above the versions is the app's local update source)
-#   SPANTUI_WORKTREE_ROOT  where `dev worktree add` creates worktrees
-#                          (default <main checkout>.worktrees beside it)
 function Resolve-SpanTuiRepoPath([string]$Root, [string]$Path) {
     return [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Root, $Path)).TrimEnd('\')
 }
@@ -287,8 +247,6 @@ function Resolve-SpanTuiBuildDirectory {
     )
     $checkout = Get-SpanTuiCheckout -Root $Root
     if ([string]::IsNullOrWhiteSpace($BuildRoot)) {
-        # One shared tree for every checkout was the old meaning; building in
-        # target\ instead would silently fill the checkout.
         if (-not [string]::IsNullOrWhiteSpace($RetiredBuildDir)) {
             Fail 'SPANTUI_BUILD_DIR is no longer read. Set SPANTUI_BUILD_ROOT instead (each checkout builds in <root>\main or <root>\wt-<id>), or remove it to build in target\build.'
         }
@@ -319,7 +277,6 @@ function Resolve-SpanTuiWorktreeRoot {
     return Resolve-SpanTuiRepoPath $main $WorktreeRoot
 }
 
-# Newest <version>\mingw_64 kit under a Qt install root, or $null.
 function Find-SpanTuiQtKit([string]$SdkRoot) {
     if (-not $SdkRoot -or -not (Test-Path -LiteralPath $SdkRoot -PathType Container)) { return $null }
     return Get-ChildItem -LiteralPath $SdkRoot -Directory -ErrorAction SilentlyContinue |
@@ -328,15 +285,10 @@ function Find-SpanTuiQtKit([string]$SdkRoot) {
         Where-Object { Test-Path -LiteralPath (Join-Path $_ 'bin\qmake.exe') } | Select-Object -First 1
 }
 
-# The Qt install root (the folder holding <version>\ and Tools\). A set
-# SPANTUI_QT_SDK_ROOT must exist. Otherwise the first root that holds a
-# mingw_64 kit among <drive>:\Qt on the fixed drives (the installer's default
-# is C:\Qt) and the roots of qmake.exe, qtpaths.exe (<root>\<version>\mingw_64\bin)
-# and cmake.exe (<root>\Tools\CMake_64\bin) on PATH; $null when none does.
 function Resolve-SpanTuiQtSdkRoot {
     if (-not [string]::IsNullOrWhiteSpace($env:SPANTUI_QT_SDK_ROOT)) {
         if (-not (Test-Path -LiteralPath $env:SPANTUI_QT_SDK_ROOT -PathType Container)) {
-            Fail "SPANTUI_QT_SDK_ROOT=$env:SPANTUI_QT_SDK_ROOT does not exist; point it at the Qt install root (the folder holding 6.x.y\ and Tools\). See docs/workflow/build.md."
+            Fail "SPANTUI_QT_SDK_ROOT=$env:SPANTUI_QT_SDK_ROOT does not exist; point it at the Qt install root (the folder holding 6.x.y\ and Tools\). See docs/dev.md."
         }
         return (Resolve-Path -LiteralPath $env:SPANTUI_QT_SDK_ROOT).Path
     }
@@ -359,11 +311,6 @@ function Resolve-SpanTuiQtSdkRoot {
     return $null
 }
 
-# Qt, MinGW, CMake and Ninja. Each SPANTUI_* variable (environment or .env)
-# sets one piece; the rest is discovered under the Qt install root
-# (Resolve-SpanTuiQtSdkRoot: newest <version>\mingw_64 kit, Tools\mingw*\bin,
-# Tools\CMake_64, Tools\Ninja), then on PATH. A miss names the variable that
-# fixes it.
 function Resolve-SpanTuiToolchain {
     param([switch]$RequireWindeployQt)
 
@@ -393,7 +340,7 @@ function Resolve-SpanTuiToolchain {
     if (-not $mingwBin) { $missing += 'MinGW bin directory (SPANTUI_MINGW_BIN)' }
     if (-not $ninjaDir) { $missing += 'Ninja directory (SPANTUI_NINJA_DIR, or ninja.exe on PATH)' }
     if ($missing.Count -gt 0) {
-        Fail ('Toolchain not found: ' + ($missing -join '; ') + '. Put the variables in .env (template: .env.example); dev.bat doctor shows what was found. See docs/workflow/build.md.')
+        Fail ('Toolchain not found: ' + ($missing -join '; ') + '. Put the variables in .env (template: .env.example); dev.bat doctor shows what was found. See docs/dev.md.')
     }
 
     $qtRoot = [System.IO.Path]::GetFullPath($qtRoot)
@@ -424,8 +371,6 @@ function Resolve-SpanTuiToolchain {
     return $toolchain
 }
 
-# g++ -fuse-ld looks ld.<name>.exe up on PATH; Use-SpanTuiToolchainPath puts
-# this folder first, so it is the one g++ uses.
 function Resolve-SpanTuiLinkerDirectory {
     param(
         [string]$Linker = $env:SPANTUI_LINKER,
@@ -444,7 +389,7 @@ function Resolve-SpanTuiLinkerDirectory {
     foreach ($dir in $candidates) {
         if (Test-Path -LiteralPath (Join-Path $dir $exe) -PathType Leaf) { return [System.IO.Path]::GetFullPath($dir) }
     }
-    Fail "SPANTUI_LINKER=$Linker, but $exe was not found: install it (lld comes with LLVM) or set SPANTUI_LINKER_DIR to its folder. See docs/workflow/build.md."
+    Fail "SPANTUI_LINKER=$Linker, but $exe was not found: install it (lld comes with LLVM) or set SPANTUI_LINKER_DIR to its folder. See docs/dev.md."
 }
 
 function Use-SpanTuiToolchainPath([pscustomobject]$Toolchain) {
@@ -453,14 +398,6 @@ function Use-SpanTuiToolchainPath([pscustomobject]$Toolchain) {
     Use-SpanTuiCompilerCache
 }
 
-# Compiler cache (docs/workflow/build.md, section 1). CMakeLists.txt compiles
-# through sccache when it is on PATH. All checkouts of the repository share
-# one sccache server of their own: a port derived from the main checkout, a
-# cache folder (SPANTUI_SCCACHE_DIR, default <SPANTUI_BUILD_ROOT>\sccache or
-# <main checkout>\target\sccache), and every checkout root and build tree as
-# base directories, which sccache strips from paths before hashing, so one
-# checkout reuses what another compiled. SPANTUI_SCCACHE=external leaves
-# sccache's environment alone (CI starts its own server).
 function Get-SpanTuiCompilerCacheConfig {
     param([string]$Root = $script:SpanTuiRepoRoot)
     $main = (Get-SpanTuiCheckout -Root $Root).MainRoot
@@ -481,37 +418,66 @@ function Get-SpanTuiCompilerCacheConfig {
         Checkouts = $checkouts
         Port = $port
         Directory = Resolve-SpanTuiRepoPath $main $directory
-        # Longest first, so a tree nested in another root is matched as itself.
         BaseDirs = @($baseDirs | Sort-Object -Unique | Sort-Object -Property Length -Descending)
     }
 }
 
-# sccache spells paths lower-case with forward slashes and a trailing slash.
 function ConvertTo-SpanTuiSccachePath([string]$Path) {
     return ($Path.Trim() -replace '\\', '/').TrimEnd('/').ToLowerInvariant() + '/'
 }
 
-# Points this process (and the compiles it starts) at the repository's sccache
-# server and makes sure the server knows every checkout. The server reads its
-# base directories once, at start: when the checkouts changed it is restarted,
-# unless a dev command in another checkout may be compiling through it, which
-# a restart would break; that build then runs without the new checkouts.
+# Registers checkout/build roots for tools/sccache_launcher.cpp cross-worktree depfile rewriting.
+function Update-SpanTuiSccacheBaseDirsRegistry {
+    param(
+        [Parameter(Mandatory = $true)][string]$CacheDirectory,
+        [Parameter(Mandatory = $true)][string[]]$Checkouts
+    )
+    $desired = [System.Collections.Generic.List[string]]::new()
+    foreach ($checkout in $Checkouts) {
+        $normCheckout = ($checkout -replace '\\', '/').TrimEnd('/')
+        $desired.Add("S $normCheckout")
+        $build = Resolve-SpanTuiBuildDirectory -Root $checkout
+        foreach ($tree in @($build, (Join-Path $build 'release'), (Join-Path $build 'coverage'))) {
+            $normTree = ($tree -replace '\\', '/').TrimEnd('/')
+            $desired.Add("B $normTree")
+        }
+    }
+    $registryPath = Join-Path $CacheDirectory 'spantui-basedirs.txt'
+    $existing = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $registryPath -PathType Leaf) {
+        foreach ($line in [System.IO.File]::ReadAllLines($registryPath)) {
+            $trimmed = $line.Trim()
+            if ($trimmed.Length -gt 0) { [void]$existing.Add($trimmed) }
+        }
+    }
+    $missing = @($desired | Where-Object { -not $existing.Contains($_) } | Select-Object -Unique)
+    if ($missing.Count -eq 0) { return }
+    try {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($registryPath, (($missing -join "`n") + "`n"), $utf8NoBom)
+    } catch {
+        # Best-effort under concurrent worktree runs.
+    }
+}
+
 function Use-SpanTuiCompilerCache {
     param([string]$Root = $script:SpanTuiRepoRoot)
     switch ("$env:SPANTUI_SCCACHE") {
         '' { }
         'external' { return }
-        default { Fail "SPANTUI_SCCACHE=$env:SPANTUI_SCCACHE is not a known value: leave it unset, or set external to keep sccache's own environment. See docs/workflow/build.md." }
+        default { Fail "SPANTUI_SCCACHE=$env:SPANTUI_SCCACHE is not a known value: leave it unset, or set external to keep sccache's own environment. See docs/dev.md." }
     }
     $sccache = Get-Command sccache.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $sccache) { return }
     $config = Get-SpanTuiCompilerCacheConfig -Root $Root
     New-Item -ItemType Directory -Force -Path $config.Directory | Out-Null
+    Update-SpanTuiSccacheBaseDirsRegistry -CacheDirectory $config.Directory -Checkouts $config.Checkouts
     $env:SCCACHE_SERVER_PORT = "$($config.Port)"
     $env:SCCACHE_DIR = $config.Directory
     $env:SCCACHE_BASEDIRS = $config.BaseDirs -join ';'
+    # Direct mode caches absolute header paths, causing false hits across worktrees.
+    $env:SCCACHE_DIRECT = 'false'
 
-    # Starts the server with the variables above when none listens yet.
     $server = Get-SpanTuiCompilerCacheServer $sccache.Source
     if (-not $server) {
         Write-Host 'Compiler cache: sccache did not answer; compiling through it anyway.' -ForegroundColor Yellow
@@ -525,7 +491,7 @@ function Use-SpanTuiCompilerCache {
     $actual = @($server.BaseDirs | ForEach-Object { ConvertTo-SpanTuiSccachePath $_ } | Sort-Object)
     $sameDirs = ($wanted -join "`n") -ceq ($actual -join "`n")
     $sameCache = (ConvertTo-SpanTuiSccachePath $server.Directory) -ceq (ConvertTo-SpanTuiSccachePath $config.Directory)
-    if ($sameDirs -and $sameCache) { return }
+    if ($sameDirs -and $sameCache -and -not $server.DirectMode) { return }
 
     $self = (Get-SpanTuiCheckout -Root $Root).Root
     $busy = @($config.Checkouts | Where-Object { $_ -ine $self -and (Test-SpanTuiCheckoutBusy $_) })
@@ -539,9 +505,6 @@ function Use-SpanTuiCompilerCache {
     if ($LASTEXITCODE -ne 0) { Write-Host 'Compiler cache: sccache did not restart; compiling through it anyway.' -ForegroundColor Yellow }
 }
 
-# The configuration of the server SCCACHE_SERVER_PORT names (started when
-# none listens): BaseDirs ($null when this sccache has none), Directory, Hits,
-# Misses, Version. $null when sccache fails.
 function Get-SpanTuiCompilerCacheServer([string]$Sccache) {
     $json = & $Sccache --show-stats --stats-format=json 2> $null
     if ($LASTEXITCODE -ne 0 -or -not $json) { return $null }
@@ -551,8 +514,13 @@ function Get-SpanTuiCompilerCacheServer([string]$Sccache) {
     # Assigned, not taken from an if expression, which would turn [] into $null.
     $baseDirs = $null
     if ($stats.PSObject.Properties['basedirs']) { $baseDirs = @($stats.basedirs) }
+    $directMode = $false
+    if ($stats.PSObject.Properties['use_preprocessor_cache_mode']) {
+        $directMode = [bool]$stats.use_preprocessor_cache_mode
+    }
     return [pscustomobject]@{
         BaseDirs = $baseDirs
+        DirectMode = $directMode
         Directory = $directory
         Hits = & $count $stats.stats.cache_hits
         Misses = & $count $stats.stats.cache_misses
@@ -560,9 +528,6 @@ function Get-SpanTuiCompilerCacheServer([string]$Sccache) {
     }
 }
 
-# Configures the Ninja tree unless it is current. CMake cannot switch
-# generators in place, so a tree another generator owns loses its cache first;
-# objects are recompiled through sccache.
 function Initialize-SpanTuiBuildTree {
     param(
         [Parameter(Mandatory = $true)][pscustomobject]$Toolchain,
@@ -572,9 +537,7 @@ function Initialize-SpanTuiBuildTree {
         [string[]]$ExtraArgs = @(),
         [switch]$Force
     )
-    # Always passed, so unsetting one reconfigures back to the default. The
-    # compilers are pinned: CMake would take clang.exe from the LLVM folder
-    # SPANTUI_LINKER=lld puts first on PATH.
+    # Pin MinGW compilers so LLVM on PATH (SPANTUI_LINKER=lld) cannot hijack CMake.
     $debugInfo = if ([string]::IsNullOrWhiteSpace($env:SPANTUI_DEBUG_INFO)) { 'ON' } else { $env:SPANTUI_DEBUG_INFO }
     $arguments = @('-S', $SourceDir, '-B', $BuildDir, '-G', 'Ninja', "-DCMAKE_BUILD_TYPE=$BuildType",
         "-DCMAKE_MAKE_PROGRAM=$($Toolchain.Ninja)", "-DCMAKE_C_COMPILER=$($Toolchain.CCompiler)",
@@ -634,14 +597,9 @@ function Invoke-SpanTuiBuild {
     }
 }
 
-# Run helpers and `dev diag` probes may only ever touch this workspace's
-# SpanTui-test.exe / SpanTui-pre.exe. Matching is by full image path, so an
-# installed SpanTui.exe or a foreign worktree is never selected.
-
+# Match by full image path so installed SpanTui.exe or other worktrees are untouched.
 function Get-SpanTuiTestProcesses {
     param([Parameter(Mandatory = $true)][string]$ExecutablePath)
-    # Get-Process is much cheaper than Win32_Process CIM queries on every start.
-    # Path can throw for elevated/protected processes — treat those as non-matches.
     $processName = [System.IO.Path]::GetFileNameWithoutExtension($ExecutablePath)
     @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object {
         try {
@@ -668,8 +626,6 @@ function Stop-SpanTuiTestInstances {
     }
 }
 
-# Launches an image (shell-executed, so no pipes outlive a killed GUI child),
-# waits up to $Seconds and stops it again. Alive = it was still running.
 function Test-SpanTuiStaysAlive {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutablePath,

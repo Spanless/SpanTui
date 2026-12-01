@@ -19,40 +19,31 @@ void TerminalPresentationScheduler::markDirty(qint64 nowMs) {
 void TerminalPresentationScheduler::outputConsumed(qint64 nowMs, bool endsWrite) {
     m_lastOutputMs = nowMs;
     m_atCutPoint = endsWrite;
-    // A large 2026 frame still arriving through a slow PTY is not stalled.
+    // Streaming a large 2026 frame through a slow PTY is not a stall.
     if (m_sync == Sync::Explicit) m_syncActivityMs = nowMs;
 }
 
 void TerminalPresentationScheduler::synchronizedBegin(qint64 nowMs) {
-    // DECSET is a state setter, not an opening delimiter: repeating it keeps
-    // the transaction. A new set supersedes a forced release whose reset was
-    // lost, and an implicit redraw hands over to the explicit transaction.
+    // DECSET 2026 is a state setter; supersedes forced-release and implicit redraw.
     if (m_sync == Sync::Explicit) return;
     m_sync = Sync::Explicit;
     m_syncActivityMs = nowMs;
 }
 
 void TerminalPresentationScheduler::synchronizedEnd(qint64 nowMs) {
-    // A stray reset (inbox ConPTY emits an empty 2026 pair) does not end the
-    // reprint that ED3 announced.
+    // Stray empty 2026 pair from inbox ConPTY must not end an ED3 implicit redraw.
     if (m_sync == Sync::Implicit) return;
     if (m_sync != Sync::Explicit) {
-        // DECRST is idempotent, including the late reset after a watchdog
-        // release.
         m_sync = Sync::Inactive;
         return;
     }
     m_sync = Sync::Inactive;
-    // The application declared this state complete: a cut point regardless
-    // of where the producer's write ends.
     m_atCutPoint = true;
     markDirty(nowMs);
 }
 
 void TerminalPresentationScheduler::redrawBegin(qint64 nowMs) {
-    // An explicit 2026 block is already atomic. A second ED3 during an
-    // implicit redraw keeps the original cap, so continuous reprints (a long
-    // window drag) still present periodically.
+    // Keep original cap across repeated ED3s so continuous resize drags still present.
     if (m_sync == Sync::Explicit) return;
     if (m_sync != Sync::Implicit) {
         m_sync = Sync::Implicit;
@@ -93,22 +84,17 @@ TerminalPresentationScheduler::evaluate(qint64 nowMs, bool outputPending) {
             decision.recheckAtMs = stallAt;
             return decision;
         }
-        // The application did not complete its declared transaction. Release
-        // the latest parser state on the normal cadence.
         m_sync = Sync::ForcedReleased;
         decision.released = Release::SynchronizedStall;
         markDirty(nowMs);
     } else if (m_sync == Sync::Implicit) {
         const qint64 capAt = m_redrawStartMs + kImplicitRedrawMaxHoldMs;
         const qint64 quietAt = m_lastOutputMs + kImplicitRedrawQuietMs;
-        // Queued bytes are the rest of the reprint; consuming them moves the
-        // quiet edge.
         if (nowMs < capAt && (outputPending || nowMs < quietAt)) {
             decision.recheckAtMs =
                 std::min(capAt, quietAt > nowMs ? quietAt : nowMs + kImplicitRedrawQuietMs);
             return decision;
         }
-        // The finished reprint is one frame, not another quiet period.
         m_sync = Sync::Inactive;
         decision.released = Release::ImplicitRedraw;
         markDirty(nowMs);
@@ -123,16 +109,12 @@ TerminalPresentationScheduler::evaluate(qint64 nowMs, bool outputPending) {
 
     qint64 dueAt = 0;
     if (repaintSettling(nowMs)) {
-        // Every chunk of the repaint burst moves the quiet edge; one burst is
-        // still presented after kRepaintMaxHoldMs at the latest.
         if (m_settleHoldStartMs < 0) m_settleHoldStartMs = nowMs;
         dueAt = std::min(std::max(m_lastOutputMs, m_dirtySinceMs) + kRepaintQuietMs,
                          m_settleHoldStartMs + kRepaintMaxHoldMs);
     } else {
         dueAt = m_lastPublishMs < 0 ? nowMs : m_lastPublishMs + m_frameIntervalMs;
         if (!m_atCutPoint) {
-            // The parser holds part of a producer write. Wait for its end;
-            // the next consumed chunk that ends it re-evaluates.
             dueAt = std::max(dueAt, m_dirtySinceMs + kMidWriteHoldMs);
             decision.forcedCut = true;
         }

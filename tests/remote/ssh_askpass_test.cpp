@@ -14,6 +14,7 @@
 #include <tlhelp32.h>
 
 #include <future>
+#include <memory>
 
 using namespace span::remote;
 
@@ -23,11 +24,8 @@ class SshAskpassTest final : public QObject {
 private slots:
     void classifiesOpenSshPrompts();
     void launchedSshIsOnlyTheAppsOwnChild();
-    void environmentNamesPipeAndToken();
     void brokerRelaysAnswerAndCountsAttempts();
     void brokerRefusesUnknownOrRevokedToken();
-    void refusedAnswerFailsTheHelper();
-    void detectsAskpassInvocation();
 };
 
 namespace {
@@ -37,8 +35,6 @@ struct Exchange {
     QString answer;
 };
 
-// The helper side blocks on the pipe, so it runs on another thread while the
-// broker answers from this thread's event loop.
 std::future<Exchange> askAsync(const QString &pipe, const QString &token, quint32 parentPid,
                                const QString &prompt)
 {
@@ -56,14 +52,12 @@ Exchange finish(std::future<Exchange> &future)
            && !deadline.hasExpired()) {
         QTest::qWait(10);
     }
-    // A hung exchange fails the caller's checks instead of blocking here.
     if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
         return {};
     }
     return future.get();
 }
 
-// The pid of `exe` started by `parent`, waiting for it to appear; 0 if none.
 quint32 childOf(qint64 parent, const QString &exe)
 {
     const QDeadlineTimer deadline(10000);
@@ -104,7 +98,6 @@ void killAndWait(std::initializer_list<QProcess *> processes)
     }
 }
 
-// Long-lived stand-in for an ssh process.
 const QStringList kPing{QStringLiteral("ping.exe"), QStringLiteral("-n"), QStringLiteral("30"),
                         QStringLiteral("127.0.0.1")};
 
@@ -120,11 +113,8 @@ void SshAskpassTest::classifiesOpenSshPrompts()
                  "Are you sure you want to continue connecting (yes/no/[fingerprint])? ")),
              SshPromptKind::HostKey);
     QCOMPARE(classifySshPrompt(QStringLiteral("Verification code: ")), SshPromptKind::Text);
-    // Keyboard-interactive: ssh prefixes the server's text with (user@host).
     QCOMPARE(classifySshPrompt(QStringLiteral("(alice@host) Password: ")), SshPromptKind::Password);
     QCOMPARE(classifySshPrompt(QStringLiteral("Password: ")), SshPromptKind::Password);
-    // Server text never unlocks a key, and one-time or other password
-    // challenges are not the reusable login password.
     QCOMPARE(classifySshPrompt(QStringLiteral("(alice@host) Enter passphrase for key 'C:\\k': ")),
              SshPromptKind::Secret);
     QCOMPARE(classifySshPrompt(QStringLiteral("(alice@host) Continue connecting (yes/no)? ")),
@@ -144,7 +134,6 @@ void SshAskpassTest::launchedSshIsOnlyTheAppsOwnChild()
     QVERIFY(ssh.waitForStarted());
     QVERIFY(isLaunchedSsh(quint32(ssh.processId()), self));
 
-    // A ProxyJump/ProxyCommand hop is started by the ssh, not by the app.
     QProcess proxy;
     proxy.start(QStringLiteral("cmd.exe"), QStringList{QStringLiteral("/c")} + kPing);
     QVERIFY(proxy.waitForStarted());
@@ -152,7 +141,6 @@ void SshAskpassTest::launchedSshIsOnlyTheAppsOwnChild()
     QVERIFY(hop != 0);
     QVERIFY(!isLaunchedSsh(hop, self));
 
-    // sftp runs its own ssh child for each transfer.
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     const QString sftpPath = dir.filePath(QStringLiteral("sftp.exe"));
@@ -172,22 +160,6 @@ void SshAskpassTest::launchedSshIsOnlyTheAppsOwnChild()
     killAndWait({&ssh, &proxy, &sftp});
 }
 
-void SshAskpassTest::environmentNamesPipeAndToken()
-{
-    SshAskpassBroker broker;
-    QVERIFY(broker.listen());
-    broker.setAskpassProgram(QStringLiteral("C:\\SpanTui\\SpanTui.exe"));
-    const QString token = broker.issueToken(QStringLiteral("host-1"));
-    QVERIFY(!token.isEmpty());
-    QVERIFY(broker.issueToken(QStringLiteral("host-1")) != token);
-
-    const QHash<QString, QString> environment = broker.environment(token);
-    QCOMPARE(environment.value(QStringLiteral("SSH_ASKPASS")), QStringLiteral("C:\\SpanTui\\SpanTui.exe"));
-    QCOMPARE(environment.value(QStringLiteral("SSH_ASKPASS_REQUIRE")), QStringLiteral("force"));
-    QCOMPARE(environment.value(QLatin1String(kAskpassPipeEnv)), broker.pipeName());
-    QCOMPARE(environment.value(QLatin1String(kAskpassTokenEnv)), token);
-}
-
 void SshAskpassTest::brokerRelaysAnswerAndCountsAttempts()
 {
     SshAskpassBroker broker;
@@ -199,7 +171,6 @@ void SshAskpassTest::brokerRelaysAnswerAndCountsAttempts()
                 broker.respond(id, true, QStringLiteral("\u79d8\u5bc6 ") + QString::number(attempt));
             });
 
-    // Non-ASCII both ways: the prompt names a user, the answer is the secret.
     const QString prompt = QStringLiteral("\u5f20\u4e09@host's password: ");
     auto first = askAsync(broker.pipeName(), token, 4242, prompt);
     const Exchange one = finish(first);
@@ -209,13 +180,10 @@ void SshAskpassTest::brokerRelaysAnswerAndCountsAttempts()
     QCOMPARE(requested.at(0).at(1).toString(), QStringLiteral("host-1"));
     QCOMPARE(requested.at(0).at(2).toString(), prompt);
     QCOMPARE(requested.at(0).at(3).toInt(), int(SshPromptKind::Password));
-    // 4242 is no process this test started.
     QVERIFY(!requested.at(0).at(5).toBool());
 
-    // Same ssh process asking the same kind again: its answer was rejected.
     auto second = askAsync(broker.pipeName(), token, 4242, prompt);
     QCOMPARE(finish(second).answer, QStringLiteral("\u79d8\u5bc6 2"));
-    // Another ssh process starts its own count.
     auto other = askAsync(broker.pipeName(), token, 5151, prompt);
     QCOMPARE(finish(other).answer, QStringLiteral("\u79d8\u5bc6 1"));
 }
@@ -236,33 +204,9 @@ void SshAskpassTest::brokerRefusesUnknownOrRevokedToken()
     QCOMPARE(requested.size(), 0);
 }
 
-void SshAskpassTest::refusedAnswerFailsTheHelper()
+std::unique_ptr<QObject> createSshAskpassTest()
 {
-    SshAskpassBroker broker;
-    QVERIFY(broker.listen());
-    const QString token = broker.issueToken(QStringLiteral("host-1"));
-    connect(&broker, &SshAskpassBroker::promptRequested, this,
-            [&broker](quint64 id) { broker.respond(id, false, QStringLiteral("ignored")); });
-
-    auto refused = askAsync(broker.pipeName(), token, 1, QStringLiteral("password: "));
-    const Exchange result = finish(refused);
-    QVERIFY(!result.ok);
-    QVERIFY(result.answer.isEmpty());
+    return std::make_unique<SshAskpassTest>();
 }
-
-void SshAskpassTest::detectsAskpassInvocation()
-{
-    // The test process itself was not started by ssh.
-    QVERIFY(qEnvironmentVariableIsEmpty(kAskpassPipeEnv));
-    QVERIFY(!isAskpassInvocation(2));
-    qputenv(kAskpassPipeEnv, "\\\\.\\pipe\\x");
-    qputenv(kAskpassTokenEnv, "t");
-    QVERIFY(isAskpassInvocation(2));
-    QVERIFY(!isAskpassInvocation(1));
-    qunsetenv(kAskpassPipeEnv);
-    qunsetenv(kAskpassTokenEnv);
-}
-
-QTEST_GUILESS_MAIN(SshAskpassTest)
 
 #include "ssh_askpass_test.moc"

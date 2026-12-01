@@ -17,4 +17,4 @@ QString productImageName()
     return base;
 }
 
-} // namespace span::core
+}

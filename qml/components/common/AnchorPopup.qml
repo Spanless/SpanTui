@@ -3,11 +3,6 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import SpanTui
 
-// Shared anchored popup: drop panel that opens below a trigger item, clamped
-// to the overlay. Positioning, toggle guard and surface come from AppPopup;
-// this shell owns the heading row + separator and the list/empty-state body.
-// Subclasses either drive the built-in DesktopListView (model + delegate +
-// emptyText) or replace contentItem entirely.
 AppPopup {
     id: root
 
@@ -18,8 +13,6 @@ AppPopup {
     property alias model: listView.model
     property alias delegate: listView.delegate
     property alias listView: listView
-    property alias glideHover: listView.glideHover
-    property alias glideFillColor: listView.glideFillColor
     property alias headerActions: headerSlot.data
     readonly property bool hasHeader: heading.length > 0
                                       || headerSlot.children.length > 0
@@ -76,7 +69,6 @@ AppPopup {
                 anchors.fill: parent
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
-                // Runs into the popup's rounded bottom corner.
                 scrollBarEndInset: Theme.radiusLg
             }
         }

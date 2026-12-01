@@ -8,11 +8,7 @@ namespace span::application {
 
 namespace {
 constexpr int kSettleMilliseconds = 120;
-// A drag that produces no geometry event for this long is treated as ended;
-// without this a lost WM_EXITSIZEMOVE kept active() true forever.
-// The window stays generous because a user pausing mid-gesture is
-// indistinguishable from silence at this layer — a slow recovery is harmless,
-// while a premature commit unfreezes effects during a real drag.
+// Fallback timeout for lost WM_EXITSIZEMOVE so effects never stay frozen.
 constexpr int kStallWatchdogMilliseconds = 4000;
 }
 
@@ -76,9 +72,7 @@ void WindowTransitionCoordinator::attachWindow(QQuickWindow *window)
     ++m_epoch;
     emit epochChanged();
     emit viewportPreviewed(m_pendingSize.width(), m_pendingSize.height(), m_epoch);
-    // Do not emit viewportCommitted here. QML may still be at the default
-    // window size; the first durable commit waits for canvas preview/settle
-    // so layout fill is not captured against the startup geometry.
+    // Defer initial commit until canvas preview so startup default geometry is not captured.
     if (m_pendingSize.width() > 0 && m_pendingSize.height() > 0) {
         enterSettling();
     }
@@ -164,9 +158,7 @@ void WindowTransitionCoordinator::endNativeResize()
 
 void WindowTransitionCoordinator::noteNativeStateChange(int nativeState)
 {
-    // WM_SIZE uses 0=restored, 1=minimized and 2=maximized. WindowChrome
-    // reports the native fact directly so Qt visibility propagation order
-    // cannot misclassify a fast minimize/restore transition.
+    // WM_SIZE nativeState (0=restored, 1=minimized, 2=maximized) avoids Qt visibility order races.
     if (nativeState == 1) {
         m_settleTimer.stop();
         m_nativeResizeActive = false;
@@ -219,8 +211,6 @@ void WindowTransitionCoordinator::noteGeometry()
     if (m_phase == Stable) {
         beginTransition(StateChange);
     }
-    // Canvas previewLocalViewport owns the layout viewport. Window size includes
-    // chrome and must not overwrite that pending commit or preview layout.
     if (!m_localViewportSize.isValid()) {
         const bool sizeChanged = m_pendingSize != size;
         m_pendingSize = size;
@@ -232,8 +222,6 @@ void WindowTransitionCoordinator::noteGeometry()
         && m_phase != Minimized) {
         enterSettling(m_phase == Recovering ? Recovering : Settling);
     } else if (m_phase != Minimized) {
-        // Keep the stall watchdog alive while the drag keeps moving; it only
-        // fires after a full silent interval.
         m_stallWatchdog.start();
     }
 }
@@ -265,9 +253,7 @@ void WindowTransitionCoordinator::recoverFromStalledTransition()
         }
         return;
     }
-    // While a native size/move drag runs, the OS holds the mouse capture on
-    // this window. Silence with capture still held means the user paused
-    // mid-gesture — keep watching rather than committing mid-drag.
+    // Keep watching while OS holds mouse capture so mid-drag pauses do not commit early.
     if (m_nativeResizeActive && WindowChrome::nativeMoveOrResizeHeld(m_window)) {
         m_stallWatchdog.start();
         return;
@@ -280,8 +266,6 @@ void WindowTransitionCoordinator::recoverFromStalledTransition()
         commitPendingViewport();
     }
     if (m_phase != Stable) {
-        // Commit was refused (invalid pending size); keep watching instead of
-        // freezing effects indefinitely.
         m_stallWatchdog.start();
     }
 }
@@ -311,4 +295,4 @@ void WindowTransitionCoordinator::setPhase(Phase phase)
     emit phaseChanged();
 }
 
-} // namespace span::application
+}

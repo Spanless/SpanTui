@@ -11,12 +11,10 @@ namespace {
 constexpr int kMinColumnWidth = 250;
 constexpr int kMinTerminalWidth = 440;
 constexpr int kMinEditorWidth = 320;
-// A pointer left of the first fraction of a column, or right of the second,
-// targets a new column on that side.
 constexpr qreal kLeftDropBelow = 0.18;
 constexpr qreal kRightDropAbove = 0.82;
 
-} // namespace
+}
 
 bool isProjectBoundKind(const QString &kind)
 {
@@ -131,8 +129,6 @@ QVector<int> distributeWidths(const QVector<int> &weights, const QVector<Tile> &
         minSum += mins.at(column);
     }
     if (available <= minSum) {
-        // Too narrow for every minimum: the columns share what there is in
-        // the ratio of their minimums rather than overflow past the canvas.
         if (minSum == 0 || available == minSum) {
             return mins;
         }
@@ -188,8 +184,7 @@ bool moveTile(QVector<Tile> &tiles, QVector<int> &widths, QVector<qreal> &ratios
         return false;
     }
     const int from = int(fromIt - tiles.begin());
-    // Snapshot before taking `moving`: the non-const access below detaches
-    // `tiles`, so the reference never aliases the snapshot's shared buffer.
+    // Snapshot before taking non-const ref so QVector detach cannot alias.
     const QVector<Tile> originalTiles = tiles;
     Tile &moving = tiles[from];
 
@@ -208,13 +203,10 @@ bool moveTile(QVector<Tile> &tiles, QVector<int> &widths, QVector<qreal> &ratios
 
     int dest = std::clamp(column, 0, columnCount(tiles));
 
-    // A full-height tile dropped anywhere on its own column is already where
-    // it would land; removing it first would collapse or shift its neighbours.
     if (moving.column == dest && columnOccupants(tiles, dest).size() == 1) {
         return false;
     }
 
-    // Step 1: remove the moving tile from its source column.
     const int sourceCol = moving.column;
     moving.column = -1;
     if (vacateColumn(tiles, widths, ratios, sourceCol) && sourceCol < dest) {
@@ -224,9 +216,6 @@ bool moveTile(QVector<Tile> &tiles, QVector<int> &widths, QVector<qreal> &ratios
     const int columns = columnCount(tiles);
     dest = std::min(dest, columns);
 
-    // Step 2: insert into the target column and slot. A new column beside
-    // the target splits the target's width (openColumn); past the last
-    // column it takes the mean width.
     const int neighbour = dest < columns ? dest : -1;
     if (slot == DropLeft) {
         shiftFrom(dest, 1);
@@ -249,8 +238,6 @@ bool moveTile(QVector<Tile> &tiles, QVector<int> &widths, QVector<qreal> &ratios
             moving.row = slot == DropUpper ? 0 : 1;
             moving.rowSpan = 1;
         } else {
-            // A full stack: the tile in the target slot moves to its own new
-            // column right of the destination.
             const int targetRow = (slot == DropUpper) ? 0 : 1;
             const auto victim = std::find_if(occ.cbegin(), occ.cend(), [&](int i) {
                 return tiles.at(i).row == targetRow || tiles.at(i).rowSpan == 2;
@@ -268,8 +255,7 @@ bool moveTile(QVector<Tile> &tiles, QVector<int> &widths, QVector<qreal> &ratios
         }
     }
 
-    // Re-inserting a tile at its own slot is a no-op: keep the widths the
-    // removal/insertion round trip would otherwise reset.
+    // No-op re-insert keeps existing widths instead of resetting them.
     const auto samePlacement = [](const Tile &a, const Tile &b) {
         return a.id == b.id && a.column == b.column && a.row == b.row && a.rowSpan == b.rowSpan;
     };
@@ -306,4 +292,4 @@ int dropSlotAt(qreal xRatio, qreal yRatio)
     return DropUpper;
 }
 
-} // namespace span::workspace::tile_grid
+}

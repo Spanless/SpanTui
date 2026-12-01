@@ -59,8 +59,7 @@ QString stateKey(const QString &backendState)
     if (backendState == QLatin1String("Starting")) {
         return QStringLiteral("starting");
     }
-    // Stopped, and NoState: on Windows the service idles in NoState for as
-    // long as no client has connected it, so it is not "still starting".
+    // Windows service idles in NoState before any client connects.
     return QStringLiteral("stopped");
 }
 
@@ -195,7 +194,6 @@ void TailscaleDeviceModel::refresh()
         emit devicesChanged();
         setState(QStringLiteral("unavailable"));
     } else if (!m_query) {
-        // The previous refresh's probes no longer count.
         ++m_generation;
         cancelProbes();
         auto *query = new QProcess(this);
@@ -208,7 +206,6 @@ void TailscaleDeviceModel::refresh()
                 finishQuery(query, false);
             }
         });
-        // A hung CLI (service wedged) is killed and then reports as finished.
         QTimer::singleShot(kQueryTimeoutMs, query, [query]() { query->kill(); });
         query->start(QIODevice::ReadOnly);
     }
@@ -228,8 +225,7 @@ void TailscaleDeviceModel::finishQuery(QProcess *query, bool ran)
     query->deleteLater();
     const QByteArray output = ran ? query->readAllStandardOutput() : QByteArray();
     const QByteArray errors = ran ? query->readAllStandardError() : QByteArray();
-    // The JSON comes with any exit code: a logged-out client still reports
-    // its state.
+    // tailscale prints valid status JSON even on non-zero exit (e.g. logged out).
     const std::optional<TailscaleStatus> status = parseTailscaleStatus(output);
 
     beginResetModel();
@@ -295,7 +291,6 @@ void TailscaleDeviceModel::probe(int deviceIndex)
     };
     connect(socket, &QTcpSocket::connected, this, [done]() { done(true); });
     connect(socket, &QTcpSocket::errorOccurred, this, [done]() { done(false); });
-    // Filtered ports drop the SYN instead of refusing it.
     QTimer::singleShot(kProbeTimeoutMs, socket, [done]() { done(false); });
     socket->connectToHost(address, m_probePort);
 }
@@ -318,8 +313,6 @@ void TailscaleDeviceModel::finishProbe(quint64 generation, int deviceIndex, bool
             endRemoveRows();
         }
     } else if (shown(m_devices.at(deviceIndex))) {
-        // Rows keep the device order, so the new row goes before the first
-        // later device.
         const auto later = std::find_if(m_rows.cbegin(), m_rows.cend(),
                                         [deviceIndex](int shownIndex) { return shownIndex > deviceIndex; });
         const int at = int(later - m_rows.cbegin());

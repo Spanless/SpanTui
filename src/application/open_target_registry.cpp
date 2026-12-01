@@ -26,7 +26,7 @@ QStringList probeExtensions()
     return extensions;
 }
 
-} // namespace
+}
 
 OpenTargetRegistry::OpenTargetRegistry(QObject *parent)
     : QObject(parent),
@@ -62,7 +62,7 @@ void OpenTargetRegistry::refresh()
             editors.append(QVariantMap{{QStringLiteral("name"), handler.name},
                                        {QStringLiteral("executable"), handler.executable}});
         }
-        // `guard` is only read on the GUI thread, inside the queued call.
+        // QPointer guard is only dereferenced on the GUI thread inside invokeMethod.
         QMetaObject::invokeMethod(
             QCoreApplication::instance(),
             [guard, editors]() {
@@ -111,4 +111,4 @@ bool OpenTargetRegistry::showInFileExplorer(const QString &folder)
     return QDesktopServices::openUrl(QUrl::fromLocalFile(target.absoluteFilePath()));
 }
 
-} // namespace span::application
+}

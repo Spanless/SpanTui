@@ -1,21 +1,5 @@
-# Release version gate (docs/workflow/release.md).
-#
-# The version is project(SpanTui VERSION X.Y.Z) in CMakeLists.txt. A release
-# of it requires:
-#   * format   - X.Y.Z, three numbers;
-#   * manifest - the assemblyIdentity of every application manifest in
-#                assets/brand is X.Y.Z.0 (windres embeds them as they are);
-#   * notes    - CHANGELOG.md has a `## [X.Y.Z]` section and nothing left
-#                under `## [Unreleased]`;
-#   * tag      - origin has no tag vX.Y.Z, and X.Y.Z is above every stable
-#                release tag: the update check only offers a higher version.
-# Runs on the dev -> master pull request (CI `version` job) and in
-# `dev release`. Needs git and read access to origin; no build toolchain, so
-# it also runs on the Linux runner.
-#
-# Usage:  tools\check-version.ps1 [-NotesOut <file>]
-#         -NotesOut writes the version's CHANGELOG section (the release notes).
-# Exit:   0 ready to release, 1 violations found.
+# Release version gate: CMake X.Y.Z, assets/brand/*.manifest X.Y.Z.0, CHANGELOG.md section, origin tag order.
+# Usage: tools\check-version.ps1 [-NotesOut <file>]  (0 ready, 1 violations)
 [CmdletBinding()]
 param(
     [string]$NotesOut = ''

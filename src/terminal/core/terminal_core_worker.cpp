@@ -7,11 +7,13 @@
 #include "terminal/core/terminal_viewport_trace.h"
 #include "terminal/terminal_constants.h"
 
+#include <QCoreApplication>
 #include <QLoggingCategory>
 #include <QTimer>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <stdexcept>
 
@@ -23,12 +25,18 @@ constexpr qsizetype kWorkerOutputBudgetBytes = 64 * 1024;
 constexpr qint64 kWorkerOutputBudgetMs = 2;
 constexpr qint64 kActivitySignalIntervalMs = 250;
 constexpr qsizetype kMaximumObservedCsiBytes = 256;
-// Selection drag past the viewport edge: one row per tick.
 constexpr int kAutoscrollIntervalMs = 50;
-// History pages are compressed once output has been quiet this long.
 constexpr int kCompressIdleMs = 10'000;
-// Scroll jumps this long apart count as one drag; the overscan stays narrow.
 constexpr int kOverscanSettleMs = 150;
+constexpr int kPasteUtf16UnitsPerSlice = 4096;
+constexpr qsizetype kPasteQueueResumeBytes = 768 * 1024;
+constexpr int kMaximumPendingPasteUtf16Units = 16 * 1024 * 1024;
+// Holds largest base64 OSC 5522 pasted image plus framing.
+constexpr qsizetype kMaximumPendingEngineWriteBytes = kPasteImageMaxBytes * 3 / 2;
+// Slice engine writes below backend's 1 MiB per-write cap.
+constexpr qsizetype kEngineWriteSliceBytes = 64 * 1024;
+constexpr int kEngineWriteRetryMs = 16;
+constexpr int kPasteRetryMs = 5;
 Q_LOGGING_CATEGORY(terminalProtocolLog, "span.terminal.protocol", QtWarningMsg)
 
 bool isCsiFinal(char byte) {
@@ -41,94 +49,155 @@ bool isCsiBody(char byte) {
     return value >= 0x20 && value <= 0x3f;
 }
 
-// What the worker needs to know about one complete CSI.
-void observeCsi(const QByteArray &csi, SynchronizedUpdateSegment *segment)
+bool parseUnsignedParam(QByteArrayView token, int *value) noexcept
+{
+    if (token.isEmpty()) return false;
+    int result = 0;
+    for (char ch : token) {
+        if (ch < '0' || ch > '9') return false;
+        const int digit = ch - '0';
+        if (result > (std::numeric_limits<int>::max() - digit) / 10) return false;
+        result = result * 10 + digit;
+    }
+    *value = result;
+    return true;
+}
+
+bool hasObservedEvent(const SynchronizedUpdateSpan &span) noexcept
+{
+    return span.boundaryAfter != SynchronizedUpdateBoundary::None || span.win32InputAfter.has_value()
+        || span.modifyOtherKeysAfter >= 0;
+}
+
+void observeCsi(QByteArrayView csi, SynchronizedUpdateSpan *span)
 {
     if (csi == QByteArrayView("\x1b[3J")) {
-        segment->boundaryAfter = SynchronizedUpdateBoundary::RedrawBegin;
+        span->boundaryAfter = SynchronizedUpdateBoundary::RedrawBegin;
         return;
     }
-    if (csi.size() < 4 || !csi.startsWith("\x1b[")) return;
+    if (csi.size() < 4 || csi[0] != '\x1b' || csi[1] != '[') return;
     const char final = csi.back();
-    const QByteArray body = csi.mid(2, csi.size() - 3);
-    if (body.startsWith('?') && (final == 'h' || final == 'l')) {
-        const QList<QByteArray> parameters = body.sliced(1).split(';');
+    const QByteArrayView params = csi.sliced(3, csi.size() - 4);
+    if (csi[2] == '?' && (final == 'h' || final == 'l')) {
         const bool set = final == 'h';
-        if (parameters.contains(QByteArrayLiteral("2026"))) {
-            segment->boundaryAfter = set ? SynchronizedUpdateBoundary::Begin : SynchronizedUpdateBoundary::End;
+        qsizetype start = 0;
+        while (start <= params.size()) {
+            const qsizetype sep = params.indexOf(';', start);
+            const qsizetype end = sep < 0 ? params.size() : sep;
+            int param = 0;
+            if (parseUnsignedParam(params.sliced(start, end - start), &param)) {
+                if (param == 2026) {
+                    span->boundaryAfter = set ? SynchronizedUpdateBoundary::Begin : SynchronizedUpdateBoundary::End;
+                } else if (param == 9001) {
+                    span->win32InputAfter = set;
+                }
+            }
+            if (sep < 0) break;
+            start = sep + 1;
         }
-        if (parameters.contains(QByteArrayLiteral("9001"))) segment->win32InputAfter = set;
         return;
     }
-    // XTMODKEYS: CSI > 4 ; n m sets modifyOtherKeys, CSI > 4 m and
-    // CSI > 4 n reset it.
-    if (body.startsWith('>') && (final == 'm' || final == 'n')) {
-        const QList<QByteArray> parameters = body.sliced(1).split(';');
-        if (parameters.value(0) != QByteArrayLiteral("4")) return;
-        segment->modifyOtherKeysAfter =
-            final == 'm' && parameters.size() > 1 ? std::max(0, parameters.at(1).toInt()) : 0;
+    if (csi[2] == '>' && (final == 'm' || final == 'n')) {
+        const qsizetype firstSep = params.indexOf(';');
+        const QByteArrayView firstToken = firstSep < 0 ? params : params.sliced(0, firstSep);
+        int firstParam = 0;
+        if (!parseUnsignedParam(firstToken, &firstParam) || firstParam != 4) return;
+        int level = 0;
+        if (final == 'm' && firstSep >= 0) {
+            const qsizetype secondStart = firstSep + 1;
+            const qsizetype secondSep = params.indexOf(';', secondStart);
+            const QByteArrayView secondToken =
+                secondSep < 0 ? params.sliced(secondStart) : params.sliced(secondStart, secondSep - secondStart);
+            int parsed = 0;
+            if (parseUnsignedParam(secondToken, &parsed)) level = std::max(0, parsed);
+        }
+        span->modifyOtherKeysAfter = level;
     }
 }
 
 } // namespace
 
-QVector<SynchronizedUpdateSegment> SynchronizedUpdateParser::push(QByteArrayView bytes) {
-    QVector<SynchronizedUpdateSegment> result;
-    QByteArray ordinary;
-    auto flush = [&](const SynchronizedUpdateSegment &observed) {
-        const bool event = observed.boundaryAfter != SynchronizedUpdateBoundary::None || observed.win32InputAfter
-            || observed.modifyOtherKeysAfter >= 0;
-        if (!ordinary.isEmpty() || event) {
-            SynchronizedUpdateSegment segment = observed;
-            segment.bytes = std::exchange(ordinary, {});
-            result.push_back(std::move(segment));
-        }
-    };
+void SynchronizedUpdateParser::scan(QByteArrayView bytes, const SpanCallback &callback)
+{
+    if (bytes.isEmpty()) return;
 
-    for (char byte : bytes) {
-        bool reprocess = true;
-        while (reprocess) {
-            reprocess = false;
-            if (m_candidate.isEmpty()) {
-                if (byte == '\x1b') {
-                    m_candidate.append(byte);
-                } else {
-                    ordinary.append(byte);
-                }
-                continue;
-            }
-
-            if (m_candidate.size() == 1) {
-                if (byte == '[') {
-                    m_candidate.append(byte);
-                } else {
-                    ordinary.append(m_candidate);
-                    m_candidate.clear();
-                    reprocess = true;
-                }
-                continue;
-            }
-
-            if (isCsiFinal(byte)) {
+    qsizetype pos = 0;
+    while (pos < bytes.size() && !m_candidate.isEmpty()) {
+        const char byte = bytes[pos];
+        if (m_candidate.size() == 1) {
+            if (byte == '[') {
                 m_candidate.append(byte);
-                ordinary.append(m_candidate);
-                SynchronizedUpdateSegment observed;
-                observeCsi(m_candidate, &observed);
-                m_candidate.clear();
-                flush(observed);
-            } else if (isCsiBody(byte) && m_candidate.size() < kMaximumObservedCsiBytes) {
-                m_candidate.append(byte);
+                ++pos;
             } else {
-                // Malformed or pathologically long CSI: preserve it verbatim,
-                // then reconsider this byte as a possible new ESC sequence.
-                ordinary.append(m_candidate);
-                m_candidate.clear();
-                reprocess = true;
+                const QByteArray aborted = std::exchange(m_candidate, {});
+                callback(SynchronizedUpdateSpan{aborted});
             }
+            continue;
+        }
+
+        if (isCsiFinal(byte)) {
+            m_candidate.append(byte);
+            ++pos;
+            const QByteArray completed = std::exchange(m_candidate, {});
+            SynchronizedUpdateSpan span;
+            span.bytes = completed;
+            observeCsi(completed, &span);
+            callback(span);
+        } else if (isCsiBody(byte) && m_candidate.size() < kMaximumObservedCsiBytes) {
+            m_candidate.append(byte);
+            ++pos;
+        } else {
+            // Malformed/oversized CSI: emit verbatim and re-scan terminating byte as potential ESC.
+            const QByteArray aborted = std::exchange(m_candidate, {});
+            callback(SynchronizedUpdateSpan{aborted});
         }
     }
-    flush({});
-    return result;
+
+    if (pos >= bytes.size()) return;
+
+    qsizetype spanStart = pos;
+    while (pos < bytes.size()) {
+        const qsizetype escPos = bytes.indexOf('\x1b', pos);
+        if (escPos < 0) break;
+
+        if (escPos + 1 == bytes.size()) {
+            if (escPos > spanStart) callback(SynchronizedUpdateSpan{bytes.sliced(spanStart, escPos - spanStart)});
+            m_candidate = bytes.sliced(escPos).toByteArray();
+            return;
+        }
+        if (bytes[escPos + 1] != '[') {
+            pos = escPos + 1;
+            continue;
+        }
+
+        qsizetype scanPos = escPos + 2;
+        const qsizetype maxBodyEnd = std::min(bytes.size(), escPos + kMaximumObservedCsiBytes);
+        while (scanPos < maxBodyEnd && isCsiBody(bytes[scanPos])) {
+            ++scanPos;
+        }
+        if (scanPos == bytes.size()) {
+            if (escPos > spanStart) callback(SynchronizedUpdateSpan{bytes.sliced(spanStart, escPos - spanStart)});
+            m_candidate = bytes.sliced(escPos).toByteArray();
+            return;
+        }
+        if (isCsiFinal(bytes[scanPos])) {
+            const qsizetype csiEnd = scanPos + 1;
+            SynchronizedUpdateSpan span;
+            observeCsi(bytes.sliced(escPos, csiEnd - escPos), &span);
+            if (hasObservedEvent(span)) {
+                span.bytes = bytes.sliced(spanStart, csiEnd - spanStart);
+                callback(span);
+                spanStart = csiEnd;
+            }
+            pos = csiEnd;
+        } else {
+            pos = scanPos;
+        }
+    }
+
+    if (spanStart < bytes.size()) {
+        callback(SynchronizedUpdateSpan{bytes.sliced(spanStart)});
+    }
 }
 
 QByteArray SynchronizedUpdateParser::flushPending() {
@@ -185,19 +254,22 @@ void TerminalCoreWorker::initialize() {
     m_compressTimer->setSingleShot(true);
     m_compressTimer->setInterval(kCompressIdleMs);
     connect(m_compressTimer, &QTimer::timeout, this, [this]() {
-        // A session nobody watches will not scroll back soon: compress all.
         if (m_engine) m_engine->compressHistory(!m_rendererActive);
     });
     m_overscanTimer = new QTimer(this);
     m_overscanTimer->setSingleShot(true);
     m_overscanTimer->setInterval(kOverscanSettleMs);
     connect(m_overscanTimer, &QTimer::timeout, this, [this]() {
-        // The drag stopped: the next frame brings the overscan smooth
-        // scrolling draws from.
         if (!m_engine) return;
         m_engine->setWideOverscan(true);
         requestPresentation(false);
     });
+    m_pasteTimer = new QTimer(this);
+    m_pasteTimer->setSingleShot(true);
+    connect(m_pasteTimer, &QTimer::timeout, this, &TerminalCoreWorker::drainPaste);
+    m_engineWriteTimer = new QTimer(this);
+    m_engineWriteTimer->setSingleShot(true);
+    connect(m_engineWriteTimer, &QTimer::timeout, this, &TerminalCoreWorker::drainEngineWrites);
     m_scheduler.setFrameIntervalMs(frameIntervalMs());
     markDirty();
     m_initialized = true;
@@ -216,9 +288,7 @@ void TerminalCoreWorker::createEngine() {
     engine->setAnsiPalette(m_ansiPalette);
     engine->setDefaultCursorShape(m_cursorShape);
     engine->setCellPixelSize(m_cellPixelSize);
-    engine->setOutputCallback([this](const QByteArray &bytes) {
-        if (!bytes.isEmpty()) emit outputRequested(bytes, m_inputToken);
-    });
+    engine->setOutputCallback([this](const QByteArray &bytes) { writeEngineOutput(bytes, m_inputToken); });
     engine->setTitleCallback([this](const QString &title) { emit titleChanged(title, m_inputToken); });
     engine->setClipboardCallback([this](const QString &text) { emit clipboardWriteRequested(text, m_inputToken); });
     engine->setHostEventCallback(
@@ -265,6 +335,8 @@ void TerminalCoreWorker::setDefaultCursorShape(CursorShape shape)
 void TerminalCoreWorker::shutdown() {
     m_shuttingDown = true;
     m_process.reset();
+    cancelQueuedInput(true);
+    clearSelectedTextCache();
     if (!m_initialized) return;
     m_presentTimer->stop();
     m_searchTimer->stop();
@@ -285,20 +357,21 @@ void TerminalCoreWorker::attachProcess(std::shared_ptr<TerminalProcess> process,
 {
     m_process = std::move(process);
     if (m_process && (columns != m_columns || rows != m_rows)) {
-        // The view moved on while the child started.
         m_scheduler.repaintExpected(nowMs());
         m_process->requestResize(m_columns, m_rows);
     }
+    drainEngineWrites();
+    drainPaste();
 }
 
 void TerminalCoreWorker::finishTransport() {
     m_process.reset();
+    cancelQueuedInput(true);
     if (!ensureInitialized()) {
         return;
     }
 
-    // The producer has already stopped, so this reaches a stable queue tail
-    // and also releases a wake reservation left by the final PTY callback.
+    // Producer already stopped; drains remaining tail and releases final wake reservation.
     QByteArray bytes;
     while (m_outputQueue && m_outputQueue->take(&bytes, kWorkerOutputSliceBytes)) {
         processOutput(bytes);
@@ -309,13 +382,14 @@ void TerminalCoreWorker::finishTransport() {
 
     const QByteArray incompleteControl = m_protocolParser.flushPending();
     if (!incompleteControl.isEmpty()) {
-        // Show the received bytes, then cancel the incomplete escape.
+        // Flush incomplete control bytes and cancel with CAN (0x18).
         m_engine->feed(incompleteControl);
-        m_engine->feed(QByteArrayView("\x18", 1)); // CAN
+        m_engine->feed(QByteArrayView("\x18", 1));
+        if (m_selectionCacheActive) {
+            m_selectionTextDirty = true;
+        }
     }
 
-    // A dead transport can never complete a 2026 transaction or a reprint;
-    // present its final state.
     m_scheduler.resetProtocol();
     requestPresentation(true);
 }
@@ -329,12 +403,13 @@ void TerminalCoreWorker::beginTransportEpoch() {
     m_autoscrollTimer->stop();
     m_compressTimer->stop();
     m_overscanTimer->stop();
+    cancelQueuedInput(true);
 
     std::unique_ptr<GhosttyEngine> previous = std::move(m_engine);
     try {
         createEngine();
     } catch (...) {
-        // A missing engine would look live and drop every keystroke.
+        // Restore previous engine on failure so session doesn't silently drop input.
         m_engine = std::move(previous);
         emit transportEpochFailed();
         return;
@@ -343,15 +418,16 @@ void TerminalCoreWorker::beginTransportEpoch() {
     ++m_transportEpoch;
     m_protocolParser = {};
     m_pasteActive = false;
+    m_pasteBracketed = false;
     m_scheduler.resetProtocol();
     ++m_liveFullRefreshRevision;
     ++m_viewportJump;
     markDirty();
     if (m_frameStore)
         m_frameStore->discardNotification();
+    clearSelectedTextCache();
     emit titleChanged(QString(), m_inputToken);
-    // Before returning: the old child's snapshot would pass for a ready
-    // prompt, and early input would land at its cursor.
+    // Publish blank frame immediately so stale snapshot doesn't accept early input.
     publishSnapshot();
     scheduleSearchStep();
 }
@@ -375,8 +451,7 @@ void TerminalCoreWorker::drainOutput() {
 void TerminalCoreWorker::settleOutput()
 {
     if (!ensureInitialized()) return;
-    // Unbudgeted: everything queued now is parsed before this returns. A wake
-    // reservation stays with the drainOutput() already posted for it.
+    // Unbudgeted drain so queued host events emit before later posts.
     qsizetype processed = 0;
     while (const qsizetype slice = consumeOutputSlice()) processed += slice;
     finishConsumingOutput(processed);
@@ -388,8 +463,6 @@ qsizetype TerminalCoreWorker::consumeOutputSlice()
     bool endsWrite = false;
     if (!m_outputQueue || !m_outputQueue->take(&bytes, kWorkerOutputSliceBytes, &endsWrite)) return 0;
     processOutput(bytes);
-    // Only the end of a producer write is a cut point; evaluating per chunk
-    // publishes there instead of wherever a slice or timer lands.
     m_scheduler.outputConsumed(nowMs(), endsWrite);
     schedulePresentation();
     return bytes.size();
@@ -405,17 +478,18 @@ void TerminalCoreWorker::finishConsumingOutput(qsizetype processed)
 void TerminalCoreWorker::processOutput(const QByteArray &bytes) {
     if (!m_engine || bytes.isEmpty()) return;
     m_receivedOutputBytes += quint64(bytes.size());
-    for (const SynchronizedUpdateSegment &segment : m_protocolParser.push(bytes)) {
-        if (!segment.bytes.isEmpty()) {
-            m_engine->feed(segment.bytes);
-            // Only records the change; presentation is decided at the next
-            // cut point. Rows that did not change are reused by the frame.
+    m_protocolParser.scan(bytes, [this](const SynchronizedUpdateSpan &span) {
+        if (!span.bytes.isEmpty()) {
+            m_engine->feed(span.bytes);
+            if (m_selectionCacheActive) {
+                m_selectionTextDirty = true;
+            }
             markDirty();
         }
-        if (segment.win32InputAfter) m_engine->setWin32InputMode(*segment.win32InputAfter);
-        if (segment.modifyOtherKeysAfter >= 0) m_engine->setModifyOtherKeys(segment.modifyOtherKeysAfter);
-        handleBoundary(segment.boundaryAfter);
-    }
+        if (span.win32InputAfter) m_engine->setWin32InputMode(*span.win32InputAfter);
+        if (span.modifyOtherKeysAfter >= 0) m_engine->setModifyOtherKeys(span.modifyOtherKeysAfter);
+        handleBoundary(span.boundaryAfter);
+    });
     if (!m_activityClock.isValid() || m_activityClock.elapsed() >= kActivitySignalIntervalMs) {
         m_activityClock.restart();
         emit outputActivity(m_inputToken);
@@ -427,16 +501,14 @@ void TerminalCoreWorker::handleBoundary(SynchronizedUpdateBoundary boundary) {
     case SynchronizedUpdateBoundary::None:
         return;
     case SynchronizedUpdateBoundary::RedrawBegin:
-        // ED3 starts a whole-transcript reprint (omp/pi-tui, without 2026).
+        // ED3 starts a whole-transcript reprint (e.g. omp/pi-tui without DEC 2026).
         m_scheduler.redrawBegin(nowMs());
         break;
     case SynchronizedUpdateBoundary::Begin:
         m_scheduler.synchronizedBegin(nowMs());
         break;
     case SynchronizedUpdateBoundary::End:
-        // The application's frame is complete exactly here, even when the
-        // producer's write continues with the next transaction; publish it
-        // before those bytes are parsed.
+        // Publish inline at 2026 end before parsing subsequent bytes in the same write.
         m_scheduler.synchronizedEnd(nowMs());
         schedulePresentation(true);
         return;
@@ -460,21 +532,18 @@ void TerminalCoreWorker::requestPresentation(bool immediate) {
 }
 
 void TerminalCoreWorker::schedulePresentation(bool publishInline) {
-    // Publishes without a consumer too (at a lower rate): a reattaching view
-    // must find background output in latest().
+    // Still publish at low rate without a consumer so reattaching views see background output.
     if (!m_initialized || m_shuttingDown || !m_presentTimer) return;
     const qint64 now = nowMs();
-    const TerminalPresentationScheduler::Decision decision =
-        m_scheduler.evaluate(now, m_outputQueue && m_outputQueue->size() > 0);
+    const bool outputPending = m_outputQueue && m_outputQueue->size() > 0;
+    const TerminalPresentationScheduler::Decision decision = m_scheduler.evaluate(now, outputPending);
     if (decision.released == TerminalPresentationScheduler::Release::SynchronizedStall) {
-        // ratatui apps wrap every frame in 2026; a lost end must not freeze
-        // all later redraws.
+        // Unclosed DEC 2026 must not stall later frames.
         qCWarning(terminalProtocolLog) << "PTY synchronized update received no bytes for" << kSynchronizedStallMs
                                        << "ms before its reset; releasing presentation";
     }
-    if (decision.publish && !publishInline) {
-        // Writes already queued behind this one coalesce into the frame; the
-        // timer re-evaluates, so a cut point lost meanwhile is waited for.
+    if (decision.publish && !publishInline && outputPending) {
+        // Defer via zero-timer to coalesce queued writes into one frame.
         m_presentTimer->start(0);
         return;
     }
@@ -497,11 +566,17 @@ void TerminalCoreWorker::publishSnapshot() {
         return;
     }
 
-    // The engine pairs the cursor, selection and search highlights with the
-    // exact rows of one terminal state; only a protocol-declared CSI ?2026
-    // transaction may defer that state.
     TerminalFrameSnapshot snapshot;
     snapshot.frame = m_engine->frame();
+    if (!snapshot.frame.hasSelection) {
+        if (m_selectionCacheActive) {
+            clearSelectedTextCache();
+        }
+        m_selectionTextDirty = false;
+    } else if (m_selectionTextDirty || !m_selectionCacheActive) {
+        syncSelectedText();
+        m_selectionCacheActive = true;
+    }
     snapshot.search = m_engine->searchStatus();
     snapshot.graphicsRevision = m_engine->graphicsRevision();
     snapshot.transportEpoch = m_transportEpoch;
@@ -541,9 +616,10 @@ void TerminalCoreWorker::publishSnapshot() {
         return;
     }
     if (m_rendererActive) {
-        emit frameAvailable();
+        if (!m_frameStore || !m_frameStore->deliverDirect()) {
+            emit frameAvailable();
+        }
     } else {
-        // Release the reservation so the next attach gets notified.
         if (m_frameStore) {
             m_frameStore->discardNotification();
         }
@@ -568,7 +644,6 @@ void TerminalCoreWorker::setRenderConsumer(bool active, int maximumFramesPerSeco
         return;
     }
     if (!wasActive) {
-        // A new consumer has no prepared rows to reuse.
         ++m_liveFullRefreshRevision;
         requestPresentation(true);
         return;
@@ -603,8 +678,11 @@ void TerminalCoreWorker::resize(int columns, int rows, quint64 viewportEpoch) {
         details.insert(QStringLiteral("historyLines"), m_engine->scrollbackRows());
         TerminalViewportTrace::record(m_sessionId, QStringLiteral("core-before-resize"), details);
     }
-    // Reflow moves the viewport; the view takes the new position.
+    // Resize core engine BEFORE requestResize(process) so child repaints parse on the new grid.
     m_engine->resize(columns, rows);
+    if (m_selectionCacheActive) {
+        syncSelectedText();
+    }
     ++m_liveFullRefreshRevision;
     ++m_viewportJump;
     requestPresentation(true);
@@ -615,6 +693,9 @@ void TerminalCoreWorker::resize(int columns, int rows, quint64 viewportEpoch) {
 void TerminalCoreWorker::clearDisplay() {
     if (!ensureInitialized()) return;
     m_engine->clearDisplay();
+    if (m_selectionCacheActive) {
+        syncSelectedText();
+    }
     ++m_viewportJump;
     requestPresentation(true);
     scheduleSearchStep();
@@ -622,6 +703,7 @@ void TerminalCoreWorker::clearDisplay() {
 }
 
 void TerminalCoreWorker::setInputEpoch(std::shared_ptr<TerminalInputEpoch> epoch) {
+    cancelQueuedInput(true);
     m_inputToken = {std::move(epoch), 0, TerminalInputKind::Protocol};
 }
 
@@ -645,15 +727,206 @@ void TerminalCoreWorker::followInput()
 
 void TerminalCoreWorker::sendKeyStroke(const TerminalKeyStroke &stroke) {
     if (!ensureInitialized()) return;
+    if (!m_pastes.empty()) {
+        m_deferredAfterPaste.push_back({DeferredAfterPaste::Kind::KeyStroke, stroke, {}, m_inputToken});
+        return;
+    }
     if (stroke.event != TerminalKeyEvent::Release && (stroke.key || !stroke.text.isEmpty())) {
         followInput();
     }
     m_engine->sendKeyStroke(stroke);
 }
 void TerminalCoreWorker::sendText(const QString &text) {
-    if (ensureInitialized() && !text.isEmpty()) {
-        followInput();
-        m_engine->sendText(text);
+    if (!ensureInitialized() || text.isEmpty()) return;
+    if (!m_pastes.empty()) {
+        m_deferredAfterPaste.push_back({DeferredAfterPaste::Kind::Text, {}, text, m_inputToken});
+        return;
+    }
+    followInput();
+    m_engine->sendText(text);
+}
+
+void TerminalCoreWorker::writeEngineOutput(const QByteArray &bytes, const TerminalInputToken &token)
+{
+    if (!token.valid() || bytes.isEmpty()) return;
+    if (m_pendingEngineWrites.empty() && m_process && bytes.size() <= kEngineWriteSliceBytes
+        && m_process->write(bytes, token.kind)) {
+        return;
+    }
+    if (m_pendingEngineWriteBytes + bytes.size() > kMaximumPendingEngineWriteBytes) {
+        emit inputErrorOccurred(QCoreApplication::translate("span::terminal::TerminalSession",
+                                                            "Terminal input backlog is full; input was dropped."));
+        return;
+    }
+    for (qsizetype offset = 0; offset < bytes.size(); offset += kEngineWriteSliceBytes)
+        m_pendingEngineWrites.push_back({bytes.mid(offset, kEngineWriteSliceBytes), token});
+    m_pendingEngineWriteBytes += bytes.size();
+    if (m_process && m_engineWriteTimer && !m_engineWriteTimer->isActive()) {
+        drainEngineWrites();
+    }
+}
+
+void TerminalCoreWorker::drainEngineWrites()
+{
+    if (!m_inputToken.epoch || !m_inputToken.epoch->active.load(std::memory_order_acquire)) {
+        cancelQueuedInput(true);
+        return;
+    }
+    if (!m_process) return;
+    while (!m_pendingEngineWrites.empty()) {
+        const auto &write = m_pendingEngineWrites.front();
+        if (write.token.valid()) {
+            if (m_process->pendingWriteBytes() > kPasteQueueResumeBytes
+                || !m_process->write(write.bytes, write.token.kind)) {
+                if (m_engineWriteTimer) m_engineWriteTimer->start(kEngineWriteRetryMs);
+                return;
+            }
+        }
+        m_pendingEngineWriteBytes -= write.bytes.size();
+        m_pendingEngineWrites.pop_front();
+    }
+}
+
+void TerminalCoreWorker::paste(const QString &text, const TerminalPasteOffer &offer)
+{
+    if (!ensureInitialized() || !m_inputToken.valid()) return;
+    if (m_pendingPasteUnits >= kMaximumPendingPasteUtf16Units) {
+        emit inputErrorOccurred(QCoreApplication::translate(
+            "span::terminal::TerminalSession", "Paste buffer is full; remaining clipboard text was dropped."));
+        return;
+    }
+    QString chunk = text;
+    if (m_pendingPasteUnits + chunk.size() > kMaximumPendingPasteUtf16Units) {
+        chunk.truncate(kMaximumPendingPasteUtf16Units - m_pendingPasteUnits);
+        emit inputErrorOccurred(
+            QCoreApplication::translate("span::terminal::TerminalSession", "Paste truncated to %1 characters.")
+                .arg(kMaximumPendingPasteUtf16Units));
+    }
+    if (chunk.isEmpty() && offer.representations.isEmpty()) {
+        return;
+    }
+    m_pendingPasteUnits += chunk.size();
+    m_pastes.push_back({std::move(chunk), offer, m_inputToken});
+    if (m_pasteTimer && !m_pasteTimer->isActive()) {
+        drainPaste();
+    }
+}
+
+void TerminalCoreWorker::drainPaste()
+{
+    if (!m_inputToken.epoch || !m_inputToken.epoch->active.load(std::memory_order_acquire)) {
+        cancelQueuedInput(true);
+        return;
+    }
+    while (!m_pastes.empty() && !m_pastes.front().token.valid()) {
+        if (m_pasteOpen) {
+            const TerminalInputToken closeToken{m_inputToken.epoch,
+                                                m_inputToken.epoch->userSerial.load(std::memory_order_acquire),
+                                                TerminalInputKind::PasteEnd};
+            executeInput(closeToken, [](TerminalCoreWorker *core) { core->endPaste(); });
+            m_pasteOpen = false;
+        }
+        m_pendingPasteUnits -= m_pastes.front().text.size();
+        m_pastes.pop_front();
+        m_pasteOffset = 0;
+    }
+    if (m_pastes.empty()) {
+        flushDeferredAfterPaste();
+        return;
+    }
+    if (!m_process) {
+        return;
+    }
+    if (m_process->pendingWriteBytes() > kPasteQueueResumeBytes) {
+        if (m_pasteTimer) m_pasteTimer->start(kPasteRetryMs);
+        return;
+    }
+    const PendingPaste &paste = m_pastes.front();
+    const TerminalInputToken savedToken = m_inputToken;
+    if (!m_pasteOpen) {
+        m_inputToken = paste.token;
+        m_inputToken.kind = TerminalInputKind::PasteBegin;
+        beginPaste(paste.offer, !paste.text.isEmpty());
+        m_pasteOpen = true;
+    }
+    const int remaining = int(paste.text.size()) - m_pasteOffset;
+    if (remaining > 0) {
+        int count = std::min(kPasteUtf16UnitsPerSlice, remaining);
+        if (count < remaining && paste.text.at(m_pasteOffset + count - 1).isHighSurrogate()
+            && paste.text.at(m_pasteOffset + count).isLowSurrogate()) {
+            --count;
+        }
+        const QString chunk = paste.text.mid(m_pasteOffset, count);
+        m_inputToken = paste.token;
+        m_inputToken.kind = TerminalInputKind::User;
+        sendPasteBody(chunk);
+        m_pasteOffset += count;
+    }
+    if (m_pasteOffset >= paste.text.size()) {
+        m_inputToken = paste.token;
+        m_inputToken.kind = TerminalInputKind::PasteEnd;
+        endPaste();
+        m_pendingPasteUnits -= paste.text.size();
+        m_pastes.pop_front();
+        m_pasteOffset = 0;
+        m_pasteOpen = false;
+    }
+    m_inputToken = savedToken;
+    if (m_pastes.empty()) {
+        flushDeferredAfterPaste();
+    } else if (m_pasteTimer) {
+        m_pasteTimer->start(0);
+    }
+}
+
+void TerminalCoreWorker::flushDeferredAfterPaste()
+{
+    if (!m_pastes.empty() || m_deferredAfterPaste.empty()) {
+        return;
+    }
+    const TerminalInputToken savedToken = m_inputToken;
+    while (!m_deferredAfterPaste.empty() && m_pastes.empty()) {
+        DeferredAfterPaste entry = std::move(m_deferredAfterPaste.front());
+        m_deferredAfterPaste.pop_front();
+        if (!entry.token.valid()) {
+            continue;
+        }
+        m_inputToken = entry.token;
+        if (entry.kind == DeferredAfterPaste::Kind::KeyStroke) {
+            sendKeyStroke(entry.stroke);
+        } else {
+            sendText(entry.text);
+        }
+    }
+    m_inputToken = savedToken;
+}
+
+void TerminalCoreWorker::cancelQueuedInput(bool includeProtocol)
+{
+    if (m_pasteTimer) m_pasteTimer->stop();
+    if (m_engineWriteTimer) m_engineWriteTimer->stop();
+    const bool wasPasteOpen = std::exchange(m_pasteOpen, false);
+    m_pastes.clear();
+    m_deferredAfterPaste.clear();
+    m_pendingPasteUnits = 0;
+    m_pasteOffset = 0;
+    m_pendingEngineWrites.erase(std::remove_if(m_pendingEngineWrites.begin(), m_pendingEngineWrites.end(),
+                                               [includeProtocol](const PendingEngineWrite &write) {
+                                                   return includeProtocol
+                                                       || write.token.kind != TerminalInputKind::Protocol;
+                                               }),
+                                m_pendingEngineWrites.end());
+    m_pendingEngineWriteBytes = 0;
+    for (const auto &write : m_pendingEngineWrites) m_pendingEngineWriteBytes += write.bytes.size();
+    if (wasPasteOpen) {
+        // Close bracketed paste with live userSerial so interrupt() doesn't drop the closing marker.
+        const TerminalInputToken closeToken{
+            m_inputToken.epoch, m_inputToken.epoch ? m_inputToken.epoch->userSerial.load(std::memory_order_acquire) : 0,
+            TerminalInputKind::PasteEnd};
+        executeInput(closeToken, [](TerminalCoreWorker *core) { core->endPaste(); });
+    }
+    if (!m_pendingEngineWrites.empty() && m_process && m_engineWriteTimer && !m_engineWriteTimer->isActive()) {
+        m_engineWriteTimer->start(0);
     }
 }
 void TerminalCoreWorker::beginPaste(const TerminalPasteOffer &offer, bool hasText)
@@ -663,8 +936,7 @@ void TerminalCoreWorker::beginPaste(const TerminalPasteOffer &offer, bool hasTex
     m_pasteBracketed = false;
     followInput();
     if (!offer.representations.isEmpty()) {
-        // The event is a request the child answers, not the opening of a
-        // bracket the transport must close on interrupt.
+        // Mode 5522 paste event is a request, not a bracket to close on interrupt.
         const TerminalInputKind kind = std::exchange(m_inputToken.kind, TerminalInputKind::User);
         const bool taken = m_engine->pasteEvent(offer.representations);
         m_inputToken.kind = kind;
@@ -744,6 +1016,7 @@ void TerminalCoreWorker::selectionEvent(const TerminalSelectionEvent &event)
 {
     if (!ensureInitialized()) return;
     const bool autoscroll = m_engine->selectionEvent(event);
+    syncSelectedText();
     if (autoscroll && !m_autoscrollTimer->isActive()) m_autoscrollTimer->start();
     if (!autoscroll) m_autoscrollTimer->stop();
     requestPresentation(true);
@@ -755,6 +1028,7 @@ void TerminalCoreWorker::autoscrollTick()
         m_autoscrollTimer->stop();
         return;
     }
+    syncSelectedText();
     ++m_viewportJump;
     requestPresentation(true);
 }
@@ -763,6 +1037,7 @@ void TerminalCoreWorker::selectAll()
 {
     if (!ensureInitialized()) return;
     m_engine->selectAll();
+    syncSelectedText();
     requestPresentation(true);
 }
 
@@ -771,18 +1046,33 @@ void TerminalCoreWorker::clearSelection()
     if (!ensureInitialized()) return;
     m_autoscrollTimer->stop();
     m_engine->clearSelection();
+    clearSelectedTextCache();
     requestPresentation(true);
 }
 
-QString TerminalCoreWorker::selectedText() const
+void TerminalCoreWorker::syncSelectedText()
 {
-    return m_initialized && m_engine ? m_engine->selectedText() : QString();
+    m_selectionTextDirty = false;
+    if (!m_frameStore) return;
+    QString text = m_initialized && m_engine ? m_engine->selectedText() : QString();
+    const bool hasText = !text.isEmpty();
+    if (!hasText && !m_selectionCacheActive) return;
+    m_selectionCacheActive = hasText;
+    m_frameStore->setSelectedText(std::move(text));
+}
+
+void TerminalCoreWorker::clearSelectedTextCache()
+{
+    m_selectionCacheActive = false;
+    m_selectionTextDirty = false;
+    if (m_frameStore) {
+        m_frameStore->setSelectedText(QString());
+    }
 }
 
 void TerminalCoreWorker::setSearchNeedle(const QString &needle)
 {
     m_searchNeedle = needle;
-    // A new needle scrolls to its newest match once the first one is found.
     m_searchRevealPending = !needle.isEmpty();
     if (!ensureInitialized()) return;
     m_engine->setSearchNeedle(needle);
@@ -793,10 +1083,10 @@ void TerminalCoreWorker::setSearchNeedle(const QString &needle)
 void TerminalCoreWorker::selectSearchMatch(bool newer)
 {
     if (!ensureInitialized() || m_searchNeedle.isEmpty()) return;
-    // Matches beyond what has been counted so far are not selectable yet.
     m_searchRevealPending = false;
     m_engine->advanceSearch();
     m_engine->selectSearchMatch(newer);
+    syncSelectedText();
     ++m_viewportJump;
     requestPresentation(true);
     scheduleSearchStep();
@@ -805,7 +1095,6 @@ void TerminalCoreWorker::selectSearchMatch(bool newer)
 void TerminalCoreWorker::scheduleSearchStep()
 {
     if (m_searchNeedle.isEmpty() || !m_searchTimer || m_searchTimer->isActive()) return;
-    // A zero timer lets queued output and input run between steps.
     m_searchTimer->start(0);
 }
 
@@ -816,9 +1105,9 @@ void TerminalCoreWorker::searchStep()
     if (m_searchRevealPending) {
         const TerminalSearchStatus status = m_engine->searchStatus();
         if (status.total > 0) {
-            // With nothing selected, the older-ward step selects the newest match.
             m_searchRevealPending = false;
             m_engine->selectSearchMatch(false);
+            syncSelectedText();
             ++m_viewportJump;
         } else if (!more) {
             m_searchRevealPending = false;

@@ -64,7 +64,7 @@ QList<OpenWithHandler> recommendedOpenWithHandlers(const QStringList &extensions
             handler->Release();
             handler = nullptr;
 
-            // Packaged apps report an app id, not a program path.
+            // Packaged apps report an AppUserModelID, not a file path.
             const QFileInfo info(path);
             if (!info.isAbsolute() || !info.isFile()
                 || info.suffix().compare(QLatin1String("exe"), Qt::CaseInsensitive) != 0) {
@@ -98,7 +98,6 @@ QString fileExplorerExecutable()
 
 bool openFolderWith(const QString &executable, const QString &folder, QString *error)
 {
-    // Leaves the application job: closing SpanTui must not close the editor.
     const QString directory = QDir::toNativeSeparators(folder);
     return process::startUnaffiliatedProcess(QDir::toNativeSeparators(executable), {directory}, directory, error) != 0;
 }

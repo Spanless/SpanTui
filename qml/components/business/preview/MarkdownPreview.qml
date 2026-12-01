@@ -2,28 +2,27 @@ import QtQuick
 import QtQuick.Controls
 import SpanTui
 
-// Read-only markdown surface. TextEdit+MarkdownText is expensive to reflow on
-// every width change; callers should freeze layout during live resize (see
-// PreviewPane.resizeDeferred).
 DesktopScrollView {
     id: root
     property string markdown: ""
     property url documentBaseUrl: ""
-    // A relative link resolved under the document's directory. The host opens
-    // it inside the app; it is never handed to the shell, which would run a
-    // linked script or executable.
+    // Relative links open in-app only; never hand to shell (would execute scripts/binaries).
     signal fileLinkActivated(url target)
     property bool previewActive: visible
-    // Remote images wait for a per-document opt-in; the host shows the prompt.
+    onPreviewActiveChanged: {
+        if (!previewActive) {
+            TaskProgress.finish("markdown-render", TaskProgress.Cancelled)
+            TaskProgress.finish("markdown-images", TaskProgress.Cancelled)
+        }
+    }
     readonly property int remoteImageCount: markdownRenderer.remoteImageCount
     readonly property bool remoteImagesAllowed: markdownRenderer.remoteImagesAllowed
     function allowRemoteImages() { markdownRenderer.allowRemoteImages() }
     wheelLineExtent: previewMetrics.lineSpacing
     clip: true
     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-    // The viewport is the single width owner. Binding ScrollView contentWidth
-    // back to TextEdit.contentWidth creates a loop because availableWidth also
-    // depends on scrollbar geometry.
+    // Viewport owns width: binding ScrollView.contentWidth back to TextEdit.contentWidth
+    // loops because availableWidth depends on scrollbar geometry.
     contentWidth: availableWidth
     readonly property font documentFont: Appearance.uiFont(Appearance.uiFontSize, Appearance.fontRevision)
     FontMetrics {
@@ -46,6 +45,7 @@ DesktopScrollView {
             TaskProgress.update("markdown-render", -1, qsTr("Preparing preview"))
         }
         onRenderingFinished: TaskProgress.finish("markdown-render", TaskProgress.Succeeded)
+        onRenderingCancelled: TaskProgress.finish("markdown-render", TaskProgress.Cancelled)
         onRemoteImageCancelled: {
             remoteImagesRunning = false
             TaskProgress.finish("markdown-images", TaskProgress.Cancelled, qsTr("Document changed"))
@@ -94,8 +94,6 @@ DesktopScrollView {
         wrapMode: TextEdit.Wrap
         padding: Theme.spaceLg
         color: Theme.text
-        // Text selection is the shared textSelection tint (not the neutral
-        // row-selection fill).
         selectionColor: Theme.textSelection
         selectedTextColor: Theme.text
         font: root.documentFont
@@ -117,12 +115,10 @@ DesktopScrollView {
                 }
                 return
             }
-            // Match terminal policy: only http(s) leave the process.
             if (link.startsWith("https://") || link.startsWith("http://")) {
                 Qt.openUrlExternally(link)
                 return
             }
-            // Project-relative links resolve to file:// under the document base.
             if (link.indexOf(":") >= 0 || link.startsWith("//"))
                 return
             const base = root.documentBaseUrl

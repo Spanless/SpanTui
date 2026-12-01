@@ -14,6 +14,7 @@ layout(std140, binding = 0) uniform buf {
     float qt_Opacity;
     float dpr;
     float maskSize;
+    float blinkOpacity;
 };
 
 layout(binding = 1) uniform sampler2D mask;

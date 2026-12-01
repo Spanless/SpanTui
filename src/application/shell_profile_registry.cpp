@@ -23,7 +23,7 @@ bool startable(const QString &executable)
     return QDir::isAbsolutePath(executable) && QFileInfo(executable).isFile();
 }
 
-} // namespace
+}
 
 ShellProfileRegistry::ShellProfileRegistry(TerminalSettings *settings, QObject *parent)
     : QAbstractListModel(parent),
@@ -231,7 +231,6 @@ void ShellProfileRegistry::rebuild()
     for (const terminal::ShellCandidate &shell : std::as_const(m_detected)) {
         Profile profile;
         profile.id = shell.id;
-        // Product names stay as published; only the generic one is localized.
         profile.name = shell.id == QStringLiteral("cmd") ? tr("Command Prompt") : shell.name;
         profile.executable = shell.executable;
         profile.icon = shell.icon;
@@ -318,4 +317,4 @@ const ShellProfileRegistry::Profile *ShellProfileRegistry::find(const QString &p
     return nullptr;
 }
 
-} // namespace span::application
+}

@@ -13,9 +13,7 @@ namespace span::remote {
 class RemoteShellChannel;
 class RemoteTransferQueue;
 
-// One remote directory, listed through the shell channel. Owns the channel
-// and the transfer queue. A listing for a directory already left is dropped.
-// Not final: QML type registration derives from it (application/runtime/qml_types.h).
+// Not final: QML type registration derives from it.
 class RemoteFileModel : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(QString currentPath READ currentPath NOTIFY currentPathChanged FINAL)
@@ -46,9 +44,6 @@ public:
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
 
-    // Empty askpass environment: the prompt bridge is down. A new endpoint
-    // or `keyChanged` drops the channel and listing and, if the browser was
-    // in use, reconnects at the new home.
     void configure(const SshEndpoint &endpoint, const QHash<QString, QString> &environment,
                    bool keyChanged = false);
     RemoteShellChannel *channel() const { return m_channel; }
@@ -64,7 +59,6 @@ public:
     bool showHidden() const { return m_showHidden; }
     void setShowHidden(bool show);
 
-    // Connects on first use and lists the home directory.
     Q_INVOKABLE void activate();
     Q_INVOKABLE void openPath(const QString &path);
     Q_INVOKABLE void openRow(int row);
@@ -90,7 +84,6 @@ signals:
     void countChanged();
     void sortChanged();
     void showHiddenChanged();
-    // Success notice for the message center ("Uploaded to …").
     void operationCompleted(const QString &message);
 
 private:
@@ -115,7 +108,6 @@ private:
     void setLoading(bool loading);
     void setError(const QString &message);
 
-    // Identifies the endpoint the listing below belongs to.
     QStringList m_shellArguments;
     bool m_promptBridge = false;
     RemoteShellChannel *m_channel = nullptr;

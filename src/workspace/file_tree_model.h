@@ -1,10 +1,9 @@
 #pragma once
 
 #include "core/operation_outcome.h"
+#include "platform/directory_change_watcher.h"
 
 #include <QAbstractListModel>
-#include <QFileInfo>
-#include <QFileSystemWatcher>
 #include <QHash>
 #include <QSet>
 #include <QStringList>
@@ -13,7 +12,7 @@
 
 #include <functional>
 
-// Not final: QML type registration derives from it (application/runtime/qml_types.h).
+// Not final: qml_types.h derives from this for QML registration.
 class FileTreeModel : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged FINAL)
@@ -50,22 +49,14 @@ public:
     bool busy() const;
     int nodeCount() const;
     void setTrashRootForTesting(const QString &path);
-    // Moves skip the rename and take the cross-volume copy path, which a
-    // test cannot reach on one volume.
     void setCopyMovesForTesting(bool enabled);
-    // The product coalesces watcher events for 250 ms.
     void setWatchCoalesceIntervalForTesting(int milliseconds);
     static QString defaultTrashRoot();
-    // Undo is per-process state (m_deleteStack is in memory), so entries left
-    // by earlier runs can never be restored. The workspace app purges them
-    // once at startup instead of letting the directory grow without bound.
     static bool purgeTrash(const QString &trashRoot);
 
     Q_INVOKABLE void setRootPath(const QString &path);
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void toggleExpanded(int row);
-    // Mutations address items by path; an empty or file parent path creates
-    // under the project root or beside that file.
     Q_INVOKABLE void createFile(const QString &parentPath, const QString &name);
     Q_INVOKABLE void createFolder(const QString &parentPath, const QString &name);
     Q_INVOKABLE void renamePath(const QString &path, const QString &newName);
@@ -79,6 +70,7 @@ public:
     QStringList independentTerminalArguments(int row) const;
     Q_INVOKABLE bool runInIndependentTerminal(int row);
     Q_INVOKABLE void setGitStatusMap(const QVariantMap &statuses, const QString &repositoryRoot);
+    QString gitStatusForPath(const QString &path) const;
 
 signals:
     void errorMessageChanged();
@@ -99,6 +91,7 @@ private:
     struct Node {
         QString name;
         QString path;
+        QString category;
         bool isDir = false;
         bool expanded = false;
         bool loaded = false;
@@ -125,7 +118,6 @@ private:
     void setError(const QString &message);
     void setBusy(bool value);
     bool validateName(const QString &name) const;
-    // Validated destination for a new item, or empty after reporting why.
     QString newChildPath(const QString &parentPath, const QString &name);
     void movePathAsync(const QString &from, const QString &to,
                        std::function<void(bool)> completion);
@@ -144,11 +136,8 @@ private:
     void applyRebuiltTree(QVector<Node> nodes);
     void scheduleWatchedRefresh();
     void flushWatchedRefresh();
-    void onWatchedPathChanged(const QString &path);
-    void syncWatchedDirectories();
-    bool shouldIgnoreWatchPath(const QString &path) const;
+    void onWatchedPathsChanged(const QStringList &relativePaths);
     QString relativeRepositoryPath(const QString &path) const;
-    QString directGitStatus(const QString &path) const;
     QString aggregateGitStatus(const QString &path) const;
     void rebuildAggregateGitStatuses();
     static QString categoryForPath(const QString &path, bool directory);
@@ -170,6 +159,6 @@ private:
     quint64 m_watchGeneration = 0;
     int m_pendingAsyncLoads = 0;
     bool m_silentRebuild = false;
-    QFileSystemWatcher m_watcher;
+    span::platform::DirectoryChangeWatcher m_watcher;
     QTimer m_watchCoalesce;
 };

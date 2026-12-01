@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QSaveFile>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -19,7 +20,6 @@ namespace {
 constexpr qint64 kMaximumTextBytes = 8 * 1024 * 1024;
 constexpr qint64 kProgressReportBytes = 1024 * 1024;
 constexpr int kPersistDelayMs = 250;
-// Editors save in several writes; one reload after they stop.
 constexpr int kExternalChangeSettleMs = 80;
 }
 
@@ -103,6 +103,17 @@ void DocumentManager::setOwnerScope(const QString &projectPath,
     m_ownerTileId = tileId;
 }
 
+void DocumentManager::setGitStatusResolver(GitStatusResolver resolver)
+{
+    m_gitStatusResolver = std::move(resolver);
+    refreshGitStatuses();
+}
+
+void DocumentManager::refreshGitStatuses()
+{
+    if (!m_documents.isEmpty()) emit dataChanged(index(0), index(int(m_documents.size()) - 1), {GitStatusRole});
+}
+
 DocumentManager::~DocumentManager() {
     flush();
     if (!m_connectionName.isEmpty()) {
@@ -125,12 +136,20 @@ QVariant DocumentManager::data(const QModelIndex &index, int role) const {
     case PathRole: return document.path;
     case NameRole: return document.name;
     case MissingRole: return document.missing;
+    case ModifiedRole: return document.modified;
+    case ConflictRole: return document.externalConflict;
+    case GitStatusRole: return m_gitStatusResolver ? m_gitStatusResolver(document.path) : QString();
     default: return {};
     }
 }
 
 QHash<int, QByteArray> DocumentManager::roleNames() const {
-    return {{PathRole, "path"}, {NameRole, "name"}, {MissingRole, "missing"}};
+    return {{PathRole, "path"},
+            {NameRole, "name"},
+            {MissingRole, "missing"},
+            {ModifiedRole, "modified"},
+            {ConflictRole, "externalConflict"},
+            {GitStatusRole, "gitStatus"}};
 }
 
 bool DocumentManager::initialize(const QString &databasePath) {
@@ -139,8 +158,7 @@ bool DocumentManager::initialize(const QString &databasePath) {
     auto db = QSqlDatabase::addDatabase(span::core::kSqliteDriver, m_connectionName);
     db.setDatabaseName(databasePath);
     if (!db.open()) {
-        // Drop the half-open connection so a later initialize() retries
-        // instead of returning true without a database.
+        // Drop half-open connection so a later initialize() retries.
         emit errorOccurred(db.lastError().text());
         db = QSqlDatabase();
         QSqlDatabase::removeDatabase(m_connectionName);
@@ -162,9 +180,51 @@ DocumentManager::Document *DocumentManager::activeDocument() {
     return m_activeIndex >= 0 && m_activeIndex < m_documents.size() ? &m_documents[m_activeIndex] : nullptr;
 }
 QString DocumentManager::activeName() const { const auto *d = activeDocument(); return d ? d->name : QString(); }
+QString DocumentManager::activePath() const
+{
+    const auto *d = activeDocument();
+    return d ? d->path : QString();
+}
+QString DocumentManager::activeRelativePath() const
+{
+    const auto *d = activeDocument();
+    if (!d) return {};
+    if (!m_ownerProjectPath.isEmpty()) {
+        const QString relative = QDir::fromNativeSeparators(QDir(m_ownerProjectPath).relativeFilePath(d->path));
+        if (!relative.isEmpty() && relative != QLatin1String("..") && !relative.startsWith(QStringLiteral("../"))) {
+            return relative;
+        }
+    }
+    return d->name;
+}
 QString DocumentManager::activeText() const { const auto *d = activeDocument(); return d ? d->text : QString(); }
 bool DocumentManager::activeMarkdown() const { const auto *d = activeDocument(); return d && d->markdown; }
 bool DocumentManager::activeMissing() const { const auto *d = activeDocument(); return d && d->missing; }
+bool DocumentManager::activeModified() const
+{
+    const auto *d = activeDocument();
+    return d && d->modified;
+}
+bool DocumentManager::activeConflict() const
+{
+    const auto *d = activeDocument();
+    return d && d->externalConflict;
+}
+QString DocumentManager::activeLineEnding() const
+{
+    const auto *d = activeDocument();
+    return (d && d->crlf) ? QStringLiteral("CRLF") : QStringLiteral("LF");
+}
+QString DocumentManager::activeEncoding() const
+{
+    const auto *d = activeDocument();
+    return (d && d->utf8Bom) ? QStringLiteral("UTF-8 BOM") : QStringLiteral("UTF-8");
+}
+int DocumentManager::activeContentRevision() const
+{
+    const auto *d = activeDocument();
+    return d ? d->contentRevision : 0;
+}
 
 int DocumentManager::indexForCanonicalPath(const QString &path) const
 {
@@ -189,6 +249,24 @@ QString DocumentManager::pathAt(int index) const {
 }
 int DocumentManager::cursorAt(int index) const {
     return index >= 0 && index < m_documents.size() ? m_documents.at(index).cursor : 0;
+}
+bool DocumentManager::modifiedAt(int index) const
+{
+    return index >= 0 && index < m_documents.size() ? m_documents.at(index).modified : false;
+}
+bool DocumentManager::conflictAt(int index) const
+{
+    return index >= 0 && index < m_documents.size() ? m_documents.at(index).externalConflict : false;
+}
+int DocumentManager::contentRevisionAt(int index) const
+{
+    return index >= 0 && index < m_documents.size() ? m_documents.at(index).contentRevision : 0;
+}
+
+QString DocumentManager::gitStatusAt(int index) const
+{
+    if (index < 0 || index >= m_documents.size() || !m_gitStatusResolver) return {};
+    return m_gitStatusResolver(m_documents.at(index).path);
 }
 QUrl DocumentManager::activeBaseUrl() const {
     const auto *d = activeDocument();
@@ -216,8 +294,15 @@ bool DocumentManager::isMarkdownPath(const QString &path) {
 
 void DocumentManager::applyRead(Document &document, const ReadResult &read) {
     document.text = read.text;
+    document.diskText = read.text;
+    document.pendingExternalText.clear();
     document.diskMtime = read.mtime;
+    document.pendingExternalMtime = 0;
     document.utf8Bom = read.bom;
+    document.crlf = read.crlf;
+    document.modified = false;
+    document.externalConflict = false;
+    ++document.contentRevision;
 }
 
 DocumentManager::ReadResult DocumentManager::readTextFile(const QString &path) {
@@ -240,6 +325,7 @@ DocumentManager::ReadResult DocumentManager::readTextFile(const QString &path) {
     if (bytes.contains('\0')) { result.error = tr("Binary files cannot be opened: %1").arg(info.fileName()); return result; }
     result.bom = bytes.startsWith("\xEF\xBB\xBF");
     if (result.bom) bytes.remove(0, 3);
+    result.crlf = bytes.contains("\r\n");
     QStringDecoder decoder(QStringDecoder::Utf8);
     result.text = decoder.decode(bytes);
     if (decoder.hasError()) { result.text.clear(); result.error = tr("File is not valid UTF-8: %1").arg(info.fileName()); return result; }
@@ -254,8 +340,7 @@ void DocumentManager::readDocumentAsync(qulonglong documentId, const QString &pa
 {
     beginLoading(title);
     markDocumentLoading(documentId, true);
-    // An external change of the path while the read runs starts its own
-    // read; that newer result wins and this one is dropped.
+    // Drop stale async read if an external change superseded it.
     const quint64 generation = m_externalChangeGenerations.value(normalizedPath(path));
     auto *watcher = new QFutureWatcher<ReadResult>(this);
     connect(watcher, &QFutureWatcher<ReadResult>::finished, this,
@@ -337,8 +422,7 @@ bool DocumentManager::openFile(const QString &path) {
                     position + std::max(0, location.second - 1));
             }
             watchPath(normalized);
-            // The preview rebuilds on activeDocumentChanged, so announce both
-            // once the text arrives, as restore does.
+            // Emit activeDocumentChanged once text arrives so preview rebuilds.
             if (row == m_activeIndex) {
                 emit activeTextChanged();
                 emit activeDocumentChanged();
@@ -400,6 +484,7 @@ void DocumentManager::activate(int index) {
     m_activeIndex = index;
     emit activeDocumentChanged();
     emit activeTextChanged();
+    emit activeStateChanged();
     emit documentActivated();
     schedulePersist();
 }
@@ -409,6 +494,174 @@ void DocumentManager::setDocumentCursor(int index, int position) {
     Document &document = m_documents[index];
     document.cursor = std::clamp(position, 0, int(document.text.size()));
     schedulePersist();
+}
+
+void DocumentManager::setDocumentText(int index, const QString &text, int cursorPosition)
+{
+    if (index < 0 || index >= m_documents.size()) {
+        return;
+    }
+    Document &document = m_documents[index];
+    QString normalized = text;
+    normalizeLineEndings(normalized);
+
+    const bool textChanged = (document.text != normalized);
+    if (textChanged) {
+        document.text = normalized;
+    }
+    if (cursorPosition >= 0) {
+        document.cursor = std::clamp(cursorPosition, 0, int(document.text.size()));
+    } else {
+        document.cursor = std::clamp(document.cursor, 0, int(document.text.size()));
+    }
+
+    const bool prevModified = document.modified;
+    const bool prevConflict = document.externalConflict;
+    if (document.externalConflict && document.text == document.pendingExternalText) {
+        document.diskText = document.pendingExternalText;
+        document.diskMtime = document.pendingExternalMtime;
+        document.utf8Bom = document.pendingExternalBom;
+        document.crlf = document.pendingExternalCrlf;
+        document.pendingExternalText.clear();
+        document.externalConflict = false;
+    }
+    document.modified = (document.text != document.diskText);
+
+    QVector<int> roles;
+    if (document.modified != prevModified) {
+        roles.push_back(ModifiedRole);
+    }
+    if (document.externalConflict != prevConflict) {
+        roles.push_back(ConflictRole);
+    }
+    if (!roles.isEmpty()) {
+        notifyDocument(index, roles);
+    }
+    if (index == m_activeIndex) {
+        if (textChanged) {
+            emit activeTextChanged();
+        }
+        if (!roles.isEmpty()) {
+            emit activeStateChanged();
+        }
+    }
+    schedulePersist();
+}
+
+bool DocumentManager::saveDocument(int index)
+{
+    if (index < 0 || index >= m_documents.size()) {
+        return false;
+    }
+    Document &document = m_documents[index];
+    if (document.path.isEmpty()) {
+        return false;
+    }
+
+    QString serialized = document.text;
+    if (document.crlf) {
+        serialized.replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
+    }
+    QByteArray payload;
+    const QByteArray utf8 = serialized.toUtf8();
+    payload.reserve(utf8.size() + (document.utf8Bom ? 3 : 0));
+    if (document.utf8Bom) {
+        payload.append("\xEF\xBB\xBF", 3);
+    }
+    payload.append(utf8);
+
+    QSaveFile file(document.path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        emit errorOccurred(tr("Could not save %1: %2").arg(document.name, file.errorString()));
+        return false;
+    }
+    if (file.write(payload) != payload.size()) {
+        file.cancelWriting();
+        emit errorOccurred(tr("Could not save %1: %2").arg(document.name, file.errorString()));
+        return false;
+    }
+    if (!file.commit()) {
+        emit errorOccurred(tr("Could not save %1: %2").arg(document.name, file.errorString()));
+        return false;
+    }
+
+    document.diskText = document.text;
+    document.pendingExternalText.clear();
+    document.pendingExternalMtime = 0;
+    document.diskMtime = QFileInfo(document.path).lastModified().toMSecsSinceEpoch();
+    document.modified = false;
+    document.missing = false;
+    document.externalConflict = false;
+    rewatchPath(document.path);
+
+    notifyDocument(index, {MissingRole, ModifiedRole, ConflictRole});
+    if (index == m_activeIndex) {
+        emit activeStateChanged();
+        emit activeDocumentChanged();
+    }
+    schedulePersist();
+    return true;
+}
+
+bool DocumentManager::saveActiveDocument()
+{
+    return saveDocument(m_activeIndex);
+}
+
+void DocumentManager::keepLocalChanges(int index)
+{
+    if (index < 0 || index >= m_documents.size()) {
+        return;
+    }
+    Document &document = m_documents[index];
+    if (!document.externalConflict) {
+        return;
+    }
+    document.diskText = document.pendingExternalText;
+    document.diskMtime = document.pendingExternalMtime;
+    document.utf8Bom = document.pendingExternalBom;
+    document.crlf = document.pendingExternalCrlf;
+    document.pendingExternalText.clear();
+    document.pendingExternalMtime = 0;
+    document.externalConflict = false;
+    document.modified = (document.text != document.diskText);
+
+    notifyDocument(index, {ModifiedRole, ConflictRole});
+    if (index == m_activeIndex) {
+        emit activeStateChanged();
+        emit activeDocumentChanged();
+    }
+    schedulePersist();
+}
+
+bool DocumentManager::reloadFromDisk(int index)
+{
+    if (index < 0 || index >= m_documents.size()) {
+        return false;
+    }
+    Document &document = m_documents[index];
+    const ReadResult read = readTextFile(document.path);
+    if (!read.ok) {
+        document.missing = !QFileInfo::exists(document.path);
+        notifyDocument(index, {MissingRole});
+        if (index == m_activeIndex) {
+            emit activeDocumentChanged();
+        }
+        emit errorOccurred(read.error);
+        return false;
+    }
+    applyRead(document, read);
+    document.missing = false;
+    document.cursor = std::clamp(document.cursor, 0, int(document.text.size()));
+    rewatchPath(document.path);
+    notifyDocument(index, {MissingRole, ModifiedRole, ConflictRole});
+    if (index == m_activeIndex) {
+        emit activeStateChanged();
+        emit activeTextChanged();
+        emit activeDocumentChanged();
+    }
+    schedulePersist();
+    return true;
 }
 
 bool DocumentManager::closeDocument(int index) {
@@ -426,9 +679,70 @@ bool DocumentManager::closeDocument(int index) {
     emit countChanged();
     emit activeDocumentChanged();
     emit activeTextChanged();
+    emit activeStateChanged();
     if (m_activeIndex >= 0) emit documentActivated();
     schedulePersist();
     return true;
+}
+
+void DocumentManager::closeOthers(int keepIndex)
+{
+    if (keepIndex < 0 || keepIndex >= m_documents.size() || m_documents.size() <= 1) {
+        return;
+    }
+    const QString keepPath = m_documents.at(keepIndex).path;
+    const auto cleanupRow = [this, &keepPath](int row) {
+        const Document &doc = m_documents.at(row);
+        markDocumentLoading(doc.id, false);
+        if (doc.path != keepPath && m_watcher.files().contains(doc.path)) {
+            m_watcher.removePath(doc.path);
+        }
+    };
+    if (keepIndex + 1 < m_documents.size()) {
+        for (int row = keepIndex + 1; row < m_documents.size(); ++row) {
+            cleanupRow(row);
+        }
+        beginRemoveRows({}, keepIndex + 1, int(m_documents.size()) - 1);
+        m_documents.erase(m_documents.begin() + keepIndex + 1, m_documents.end());
+        endRemoveRows();
+    }
+    if (keepIndex > 0) {
+        for (int row = 0; row < keepIndex; ++row) {
+            cleanupRow(row);
+        }
+        beginRemoveRows({}, 0, keepIndex - 1);
+        m_documents.erase(m_documents.begin(), m_documents.begin() + keepIndex);
+        endRemoveRows();
+    }
+    m_activeIndex = 0;
+    emit countChanged();
+    emit activeDocumentChanged();
+    emit activeTextChanged();
+    emit activeStateChanged();
+    emit documentActivated();
+    schedulePersist();
+}
+
+void DocumentManager::closeAll()
+{
+    if (m_documents.isEmpty()) {
+        return;
+    }
+    for (const Document &doc : m_documents) {
+        markDocumentLoading(doc.id, false);
+        if (m_watcher.files().contains(doc.path)) {
+            m_watcher.removePath(doc.path);
+        }
+    }
+    beginRemoveRows({}, 0, int(m_documents.size()) - 1);
+    m_documents.clear();
+    endRemoveRows();
+    m_activeIndex = -1;
+    emit countChanged();
+    emit activeDocumentChanged();
+    emit activeTextChanged();
+    emit activeStateChanged();
+    schedulePersist();
 }
 
 void DocumentManager::updatePath(const QString &oldPath, const QString &newPath) {

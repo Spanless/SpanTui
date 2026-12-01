@@ -1,14 +1,9 @@
 import QtQuick
 import SpanTui
 
-// Tile drag-and-drop for WorkspaceCanvas: tracks the dragged tile and the
-// pointer in canvas coordinates, previews the landing rect without touching
-// the model, and inserts the tile into the center grid on release. Drops over
-// the side zones are ignored.
 QtObject {
     id: drag
 
-    // Owning WorkspaceCanvas (mapFromGlobal, width).
     required property Item canvas
     required property QtObject geometry
 

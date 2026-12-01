@@ -5,17 +5,13 @@
 #include <QVariantList>
 #include <QVector>
 
-// One stored entry of the session catalog, as records() returns it and
-// load() takes it.
 struct SessionRecord {
     QString id;
     QString name;
     QString cwd;
-    // Scope key: a project path or "remote:<host id>" (workspace/scope.h).
     QString projectPath;
     QString shellProfile;
     bool active = false;
-    // The session its scope focused last.
     bool projectActive = false;
 
     friend bool operator==(const SessionRecord &a, const SessionRecord &b)
@@ -47,14 +43,9 @@ public:
     Q_INVOKABLE QString nameForSessionId(const QString &id) const;
     Q_INVOKABLE int indexForSessionId(const QString &id) const;
     int count() const;
-    // The catalog as persisted: stored names, one "active" row, and one
-    // "projectActive" row per scope.
     QVector<SessionRecord> records() const;
-    // Replaces the catalog; missing ids, names, directories and scopes are
-    // filled in.
     void load(const QVector<SessionRecord> &records);
     QString takeInitialCommandLine(const QString &id);
-    // Shell profile the session starts; "" follows the default profile.
     QString shellProfileForSession(const QString &id) const;
 
     Q_INVOKABLE QString addSession(const QString &name = QString(), const QString &cwd = QString(),
@@ -97,8 +88,6 @@ private:
     void setActiveIndex(int row);
 
     QVector<Session> m_sessions;
-    // Last focused session id per project. Project switches restore this instead
-    // of always jumping to the first catalog entry of the destination project.
     QHash<QString, QString> m_lastActiveIdByProject;
     int m_activeIndex = -1;
 };
