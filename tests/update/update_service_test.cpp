@@ -195,24 +195,43 @@ void UpdateServiceTest::classifiesTheRunningImage()
     QTemporaryDir installed;
     QTemporaryDir portable;
     QTemporaryDir build;
-    QVERIFY(installed.isValid() && portable.isValid() && build.isValid());
+    QTemporaryDir bundles;
+    QVERIFY(installed.isValid() && portable.isValid() && build.isValid() && bundles.isValid());
     QVERIFY(writeInstalledImage(installed.path()));
     QVERIFY(writeFile(portable.filePath(QStringLiteral("portable.txt")), "portable"));
     QVERIFY(writeFile(portable.filePath(QStringLiteral("unins000.exe")), "uninstaller"));
+    const QString release = bundles.filePath(QStringLiteral("SpanTui.app/Contents/MacOS"));
+    const QString devBundle = bundles.filePath(QStringLiteral("dev/SpanTui-test.app/Contents/MacOS"));
+    QVERIFY(writeFile(QDir(release).filePath(QStringLiteral("SpanTui")), "app"));
+    QVERIFY(writeFile(QDir(devBundle).filePath(QStringLiteral("SpanTui-test")), "app"));
     QCOMPARE(InstallerSource::imageKind(installed.path()), InstallerSource::ImageKind::Installed);
     QCOMPARE(InstallerSource::imageKind(portable.path()), InstallerSource::ImageKind::Portable);
     QCOMPARE(InstallerSource::imageKind(build.path()), InstallerSource::ImageKind::Development);
+    QCOMPARE(InstallerSource::imageKind(release), InstallerSource::ImageKind::ReleaseBundle);
+    QCOMPARE(InstallerSource::imageKind(devBundle), InstallerSource::ImageKind::Development);
 
     UpdateService service;
-    QVERIFY(!service.canInstall());
-    QVERIFY(!service.portable());
     QSignalSpy status(&service, &UpdateService::statusChanged);
+    service.setImageDirectory(build.path());
+    QVERIFY(!service.canInstall());
+    const QString developmentReason = service.cannotInstallReason();
+    QVERIFY(!developmentReason.isEmpty());
     service.setImageDirectory(installed.path());
     QVERIFY(service.canInstall());
+    QVERIFY(service.cannotInstallReason().isEmpty());
     service.setImageDirectory(portable.path());
     QVERIFY(!service.canInstall());
-    QVERIFY(service.portable());
-    QCOMPARE(status.count(), 2);
+    QVERIFY(service.cannotInstallReason().contains(QStringLiteral("Portable")));
+    service.setImageDirectory(release);
+    QVERIFY(!service.canInstall());
+    const QString bundleReason = service.cannotInstallReason();
+    QVERIFY2(bundleReason.contains(QStringLiteral("-macos-arm64.zip")), qPrintable(bundleReason));
+    QVERIFY2(bundleReason.contains(QDir::toNativeSeparators(span::core::ProductPaths::root())),
+             qPrintable(bundleReason));
+    QVERIFY(service.downloadPageUrl().toString().contains(QStringLiteral("/releases/")));
+    service.setImageDirectory(devBundle);
+    QCOMPARE(service.cannotInstallReason(), developmentReason);
+    QCOMPARE(status.count(), 5);
 }
 
 void UpdateServiceTest::remoteApplyRefusesDigestMismatch()

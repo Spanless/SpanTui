@@ -27,6 +27,7 @@ constexpr int kApiTimeoutMs = 15000;
 constexpr int kDownloadTimeoutMs = 60000;
 constexpr qint64 kChunkBytes = 1024 * 1024;
 constexpr qint64 kProgressUnitBytes = 1024;
+constexpr auto kMacArchivePattern = "SpanTui-%1-macos-arm64.zip";
 
 int progressUnits(qint64 bytes)
 {
@@ -153,10 +154,6 @@ bool UpdateService::canInstall() const
 {
     return m_imageKind == InstallerSource::ImageKind::Installed;
 }
-bool UpdateService::portable() const
-{
-    return m_imageKind == InstallerSource::ImageKind::Portable;
-}
 bool UpdateService::updateAvailable() const { return m_updateAvailable; }
 bool UpdateService::busy() const { return m_busy; }
 QString UpdateService::statusMessage() const { return m_statusMessage; }
@@ -223,8 +220,19 @@ QString UpdateService::idleStatus() const {
 
 QString UpdateService::cannotInstallReason() const
 {
-    return portable() ? tr("Portable copies update by hand: unpack the new package and move the data folder into it.")
-                      : tr("A development build does not install updates.");
+    switch (m_imageKind) {
+    case InstallerSource::ImageKind::Installed: return {};
+    case InstallerSource::ImageKind::Portable:
+        return tr("Portable copies update by hand: unpack the new package and move the data folder into it.");
+    case InstallerSource::ImageKind::ReleaseBundle:
+        return tr("macOS copies update by hand: download %1 from the release page and replace SpanTui.app with the "
+                  "app inside it. Your data stays in %2.")
+            .arg(QString::fromLatin1(kMacArchivePattern)
+                     .arg(m_availableVersion.isEmpty() ? QStringLiteral("<version>") : m_availableVersion),
+                 QDir::toNativeSeparators(span::core::ProductPaths::root()));
+    case InstallerSource::ImageKind::Development: break;
+    }
+    return tr("A development build does not install updates.");
 }
 
 void UpdateService::retranslate() {
