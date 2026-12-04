@@ -10,8 +10,10 @@ Item {
     required property DocumentManager documentManager
     required property GitRepository gitRepository
     property bool editingMarkdown: false
+    property string diffMode: "split"
     signal documentActivated()
     signal fileLinkActivated(url target)
+    signal openFileRequested(string path, int line, int column)
 
     // Freeze width during splitter drag so TextEdit Markdown reflow does not run per frame.
     property bool resizeDeferred: false
@@ -26,7 +28,9 @@ Item {
     readonly property real layoutHeight: layoutFrozen && frozenLayoutHeight > 0
                                          ? frozenLayoutHeight : documentBody.height
     readonly property bool hasDocument: documentManager && documentManager.activeIndex >= 0
-    readonly property bool showingMarkdownPreview: hasDocument && documentManager.activeMarkdown && !editingMarkdown
+    readonly property bool showingDiff: hasDocument && documentManager.activeIsDiff
+    readonly property bool showingMarkdownPreview: hasDocument && !showingDiff
+                                                   && documentManager.activeMarkdown && !editingMarkdown
 
     function openFind(): void {
         if (editorSurface.visible)
@@ -36,12 +40,14 @@ Item {
     function saveDocument(): void {
         if (editorSurface.visible)
             editorSurface.saveDocument()
-        else if (root.documentManager)
+        else if (root.documentManager && !root.showingDiff)
             root.documentManager.saveActiveDocument()
     }
 
     function focusEditor(): void {
-        if (editorSurface.visible)
+        if (diffSurface.visible)
+            diffSurface.focusPreview()
+        else if (editorSurface.visible)
             editorSurface.focusPreview()
     }
 
@@ -79,13 +85,13 @@ Item {
 
         InlineBanner {
             Layout.fillWidth: true
-            active: root.hasDocument && root.documentManager.activeMissing
+            active: root.hasDocument && !root.showingDiff && root.documentManager.activeMissing
             text: qsTr("The file is missing on disk.")
         }
 
         InlineBanner {
             Layout.fillWidth: true
-            active: root.hasDocument && root.documentManager.activeConflict
+            active: root.hasDocument && !root.showingDiff && root.documentManager.activeConflict
             tone: "warning"
             text: qsTr("This file changed on disk while you have unsaved edits.")
             secondaryActionText: qsTr("Keep edits")
@@ -96,7 +102,7 @@ Item {
 
         InlineBanner {
             Layout.fillWidth: true
-            active: root.hasDocument && markdownPreview.visible
+            active: root.hasDocument && !root.showingDiff && markdownPreview.visible
                     && markdownPreview.remoteImageCount > 0
                     && !markdownPreview.remoteImagesAllowed
             tone: "info"
@@ -122,12 +128,23 @@ Item {
 
                 CodePreview {
                     id: editorSurface
-                    documentIndex: root.documentManager ? root.documentManager.activeIndex : -1
+                    documentIndex: root.documentManager && !root.showingDiff ? root.documentManager.activeIndex : -1
                     manager: root.documentManager
                     repository: root.gitRepository
                     documentActive: root.hasDocument && visible
                     anchors.fill: parent
-                    visible: root.hasDocument && !root.showingMarkdownPreview
+                    visible: root.hasDocument && !root.showingMarkdownPreview && !root.showingDiff
+                }
+
+                DiffPreview {
+                    id: diffSurface
+                    anchors.fill: parent
+                    manager: root.documentManager
+                    repository: root.gitRepository
+                    mode: root.diffMode
+                    diffActive: root.showingDiff
+                    visible: root.showingDiff
+                    onOpenFileRequested: (path, line, column) => root.openFileRequested(path, line, column)
                 }
 
                 MarkdownPreview {
@@ -156,9 +173,7 @@ Item {
         target: root.documentManager
         function onDocumentActivated(): void {
             root.documentActivated()
-            if (editorSurface.visible) {
-                editorSurface.focusPreview()
-            }
+            root.focusEditor()
         }
     }
 }

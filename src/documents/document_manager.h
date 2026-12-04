@@ -10,6 +10,7 @@
 #include <QUrl>
 
 #include <functional>
+#include <optional>
 
 // Not final: qml_types.h derives from this for QML registration.
 class DocumentManager : public QAbstractListModel {
@@ -28,11 +29,31 @@ class DocumentManager : public QAbstractListModel {
     Q_PROPERTY(QString activeLineEnding READ activeLineEnding NOTIFY activeDocumentChanged FINAL)
     Q_PROPERTY(QString activeEncoding READ activeEncoding NOTIFY activeDocumentChanged FINAL)
     Q_PROPERTY(int activeContentRevision READ activeContentRevision NOTIFY activeTextChanged FINAL)
+    Q_PROPERTY(bool activeIsDiff READ activeIsDiff NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activeDiffScope READ activeDiffScope NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activeDiffCommit READ activeDiffCommit NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activeDiffFilePath READ activeDiffFilePath NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activeDiffOldPath READ activeDiffOldPath NOTIFY activeDocumentChanged FINAL)
+    Q_PROPERTY(QString activeDiffStatus READ activeDiffStatus NOTIFY activeDocumentChanged FINAL)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged FINAL)
 
 public:
-    enum Role { PathRole = Qt::UserRole + 1, NameRole, MissingRole, ModifiedRole, ConflictRole, GitStatusRole };
+    enum Role {
+        PathRole = Qt::UserRole + 1,
+        NameRole,
+        MissingRole,
+        ModifiedRole,
+        ConflictRole,
+        GitStatusRole,
+        IsDiffRole,
+        DiffScopeRole,
+        DiffCommitRole,
+        DiffFilePathRole,
+        DiffOldPathRole,
+        DiffStatusRole
+    };
     using GitStatusResolver = std::function<QString(const QString &path)>;
+    using DiffGitStatusResolver = std::function<std::optional<QString>(const QString &relativePath)>;
 
     explicit DocumentManager(QObject *parent = nullptr);
     ~DocumentManager() override;
@@ -55,6 +76,12 @@ public:
     QString activeLineEnding() const;
     QString activeEncoding() const;
     int activeContentRevision() const;
+    bool activeIsDiff() const;
+    QString activeDiffScope() const;
+    QString activeDiffCommit() const;
+    QString activeDiffFilePath() const;
+    QString activeDiffOldPath() const;
+    QString activeDiffStatus() const;
     bool loading() const;
     Q_INVOKABLE bool loadingAt(int index) const;
     Q_INVOKABLE QString textAt(int index) const;
@@ -65,9 +92,12 @@ public:
     Q_INVOKABLE int contentRevisionAt(int index) const;
     Q_INVOKABLE QString gitStatusAt(int index) const;
     Q_INVOKABLE int indexForCanonicalPath(const QString &path) const;
+    Q_INVOKABLE int indexForDiff(const QString &scope, const QString &commitHash, const QString &filePath) const;
 
     Q_INVOKABLE bool openFile(const QString &path);
     Q_INVOKABLE bool openFileAt(const QString &path, int oneBasedLine, int oneBasedColumn = 1);
+    Q_INVOKABLE bool openDiff(const QString &scope, const QString &commitHash, const QString &filePath,
+                              const QString &oldPath = {}, const QString &status = {});
     Q_INVOKABLE void activate(int index);
     Q_INVOKABLE void setDocumentCursor(int index, int position);
     Q_INVOKABLE void setDocumentText(int index, const QString &text, int cursorPosition = -1);
@@ -84,6 +114,7 @@ public:
     Q_INVOKABLE void flush();
     void setOwnerScope(const QString &projectPath, const QString &tileId);
     void setGitStatusResolver(GitStatusResolver resolver);
+    void setDiffGitStatusResolver(DiffGitStatusResolver resolver);
     void refreshGitStatuses();
     void beginLoading(const QString &title);
     void endLoading();
@@ -122,6 +153,12 @@ private:
         bool crlf = false;
         bool pendingExternalBom = false;
         bool pendingExternalCrlf = false;
+        bool isDiff = false;
+        QString diffScope;
+        QString diffCommit;
+        QString diffFilePath;
+        QString diffOldPath;
+        QString diffStatus;
     };
 
     struct ReadResult {
@@ -138,6 +175,9 @@ private:
     static void applyRead(Document &document, const ReadResult &read);
 
     static QString normalizedPath(const QString &path);
+    static QString normalizedRelativeDiffPath(const QString &path);
+    static bool isSafeCommitId(const QString &hash);
+    QString resolvedGitStatus(const Document &document) const;
     static ReadResult readTextFile(const QString &path);
     int indexForPath(const QString &path) const;
     Document *activeDocument();
@@ -164,6 +204,7 @@ private:
     QString m_ownerTileId = QStringLiteral("");
     QSet<qulonglong> m_loadingDocumentIds;
     GitStatusResolver m_gitStatusResolver;
+    DiffGitStatusResolver m_diffGitStatusResolver;
     int m_progressDepth = 0;
     QString m_progressError;
 };

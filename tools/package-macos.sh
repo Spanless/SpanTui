@@ -54,6 +54,7 @@ cmake -S "$root" -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$qt" \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$min_macos" \
+  -DCMAKE_EXE_LINKER_FLAGS=-Wl,-dead_strip \
   -DSPANTUI_LIBGHOSTTY_VT_LIBRARY="$ghostty" \
   -DSPANTUI_OUTPUT_NAME=SpanTui
 cmake --build "$build" --target SpanTui
@@ -116,6 +117,12 @@ wait "$pid" 2>/dev/null || true
 if grep -E 'is not installed|Cannot load library|could not be loaded' "$smoke/output.log" >&2; then
   die "the packaged app is missing a module or library"
 fi
+
+# The offscreen platform served the smoke run only; prune again for what it alone needed.
+rm "$offscreen"
+python3 -I "$root/tools/prune_macos_bundle.py" "$app" "$work/qml-imports.json"
+codesign --force --deep --sign - "$app"
+codesign --verify --deep --strict "$app"
 
 ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 echo "macOS $min_macos or later"

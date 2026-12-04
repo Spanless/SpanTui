@@ -333,6 +333,11 @@ QString GitRepositoryService::diffScopeName(DiffScope scope)
     return scope == DiffScope::Commit ? QStringLiteral("commit") : QStringLiteral("changes");
 }
 
+QString GitRepositoryService::pinnedDiffKey(const QString &commitHash, const QString &path)
+{
+    return commitHash + QChar(QLatin1Char('\0')) + path;
+}
+
 GitItemModel &GitRepositoryService::diffScopeModel(DiffScope scope)
 {
     return scope == DiffScope::Commit ? m_commitDiffFiles : m_commitChanges;
@@ -349,6 +354,70 @@ void GitRepositoryService::resetDiffBodies(DiffScope scope)
         return;
     bodies.store.clear();
     emit diffLinesChanged(diffScopeName(scope), {});
+}
+
+void GitRepositoryService::resetPinnedCommitDiffs()
+{
+    ++m_pinnedCommitDiffEpoch;
+    m_pinnedCommitDiffQueue.clear();
+    m_pinnedCommitDiffWaiting.clear();
+    if (m_pinnedCommitDiffs.size() == 0) return;
+    m_pinnedCommitDiffs.clear();
+    emit commitFileDiffChanged({}, {});
+}
+
+bool GitRepositoryService::hasWorkingChange(const QString &path) const
+{
+    QString relative;
+    if (!m_available || !resolveWorktreePath(path, nullptr, &relative)) return false;
+    for (const QVariant &value : m_commitChanges.items()) {
+        if (value.toMap().value(QStringLiteral("path")).toString() == relative) return true;
+    }
+    return false;
+}
+
+QVariant GitRepositoryService::commitFileDiff(const QString &commitHash, const QString &path)
+{
+    QString relative;
+    if (!m_available || !isSafeGitObjectId(commitHash) || !resolveWorktreePath(path, nullptr, &relative)) return {};
+    const QString key = pinnedDiffKey(commitHash, relative);
+    if (const GitDiffBodyPtr cached = m_pinnedCommitDiffs.find(key)) return QVariant(cached->toVariant());
+    if (commitHash == m_selectedCommit) {
+        if (const GitDiffBodyPtr selected = m_diffBodies[int(DiffScope::Commit)].store.find(relative)) {
+            m_pinnedCommitDiffs.insert(key, selected);
+            return QVariant(selected->toVariant());
+        }
+    }
+    return {};
+}
+
+void GitRepositoryService::requestCommitFileDiff(const QString &commitHash, const QString &path, const QString &oldPath)
+{
+    QString relative;
+    if (!m_available || !isSafeGitObjectId(commitHash) || !resolveWorktreePath(path, nullptr, &relative)) return;
+    const QString key = pinnedDiffKey(commitHash, relative);
+    if (m_pinnedCommitDiffs.contains(key)) return;
+    if (commitHash == m_selectedCommit) {
+        if (const GitDiffBodyPtr selected = m_diffBodies[int(DiffScope::Commit)].store.find(relative)) {
+            m_pinnedCommitDiffs.insert(key, selected);
+            emit commitFileDiffChanged(commitHash, relative);
+            return;
+        }
+    }
+    if (m_pinnedCommitDiffWaiting.contains(key)) return;
+    QString relativeOld;
+    if (!oldPath.isEmpty() && resolveWorktreePath(oldPath, nullptr, &relativeOld) && relativeOld == relative)
+        relativeOld.clear();
+    m_pinnedCommitDiffWaiting.insert(key);
+    m_pinnedCommitDiffQueue.append(PinnedDiffRequest{key, commitHash, relative, relativeOld});
+    QList<PinnedDiffRequest> dropped;
+    while (m_pinnedCommitDiffQueue.size() > kDiffBodyQueueLimit) {
+        const PinnedDiffRequest evicted = m_pinnedCommitDiffQueue.takeFirst();
+        m_pinnedCommitDiffWaiting.remove(evicted.key);
+        dropped.append(evicted);
+    }
+    pumpDiffBodies();
+    for (const PinnedDiffRequest &evicted : dropped) emit commitFileDiffChanged(evicted.commitHash, evicted.path);
 }
 
 void GitRepositoryService::requestDiffLines(const QString &scopeName, const QStringList &paths)
@@ -401,6 +470,11 @@ void GitRepositoryService::pumpDiffBodies()
 {
     if (m_diffBodyInFlight || !m_available)
         return;
+    if (!m_pinnedCommitDiffQueue.isEmpty()) {
+        const PinnedDiffRequest request = m_pinnedCommitDiffQueue.takeLast();
+        startPinnedCommitDiffFetch(request);
+        return;
+    }
     for (int step = 0; step < int(DiffScope::Count); ++step) {
         const int index = (m_diffBodyNextScope + step) % int(DiffScope::Count);
         DiffBodyQueue &bodies = m_diffBodies[index];
@@ -605,6 +679,87 @@ void GitRepositoryService::failDiffBodies(DiffScope scope, const QStringList &pa
     }
     if (!changed.isEmpty())
         emit diffLinesChanged(diffScopeName(scope), changed);
+}
+
+void GitRepositoryService::startPinnedCommitDiffFetch(const PinnedDiffRequest &request)
+{
+    QStringList args{QStringLiteral("show"), QStringLiteral("--format="), QStringLiteral("-m"),
+                     QStringLiteral("--first-parent")};
+    args += diffBodyOptions();
+    args.append(request.commitHash);
+    args.append(QStringLiteral("--"));
+    args.append(request.path);
+    if (!request.oldPath.isEmpty()) args.append(request.oldPath);
+
+    const quint64 serial = ++m_diffBodyRequest;
+    const quint64 epoch = m_pinnedCommitDiffEpoch;
+    m_diffBodyInFlight = true;
+    const bool started = runGit(
+        args, QStringLiteral("diff-body"),
+        [this, request, serial, epoch](bool ok, const QByteArray &out, const QByteArray &err) {
+            finishPinnedCommitDiffFetch(request, serial, epoch, ok, out, err);
+        },
+        false);
+    if (!started) {
+        m_diffBodyInFlight = false;
+        m_pinnedCommitDiffWaiting.remove(request.key);
+        auto body = QSharedPointer<GitDiffBody>::create();
+        body->error = tr("Git could not produce this diff.");
+        m_pinnedCommitDiffs.insert(request.key, body);
+        emit commitFileDiffChanged(request.commitHash, request.path);
+    }
+}
+
+void GitRepositoryService::finishPinnedCommitDiffFetch(const PinnedDiffRequest &request, quint64 serial, quint64 epoch,
+                                                       bool ok, const QByteArray &out, const QByteArray &err)
+{
+    if (serial != m_diffBodyRequest) return;
+    if (ok && epoch == m_pinnedCommitDiffEpoch) {
+        parsePinnedCommitDiff(request, serial, epoch, out);
+        return;
+    }
+    m_diffBodyInFlight = false;
+    if (epoch == m_pinnedCommitDiffEpoch) {
+        m_pinnedCommitDiffWaiting.remove(request.key);
+        auto body = QSharedPointer<GitDiffBody>::create();
+        body->tooLarge = m_git.outputLimitExceeded(GitLane::DiffBody);
+        if (!body->tooLarge) {
+            const QString message = cleanError(err);
+            body->error = message.isEmpty() ? tr("Git could not produce this diff.") : message;
+        }
+        m_pinnedCommitDiffs.insert(request.key, body);
+        emit commitFileDiffChanged(request.commitHash, request.path);
+    }
+    pumpDiffBodies();
+}
+
+void GitRepositoryService::parsePinnedCommitDiff(const PinnedDiffRequest &request, quint64 serial, quint64 epoch,
+                                                 const QByteArray &out)
+{
+    auto *watcher = new QFutureWatcher<QList<GitDiffFile>>(this);
+    connect(watcher, &QFutureWatcher<QList<GitDiffFile>>::finished, this, [this, watcher, request, serial, epoch]() {
+        const QList<GitDiffFile> files = watcher->result();
+        watcher->deleteLater();
+        if (serial != m_diffBodyRequest) return;
+        m_diffBodyInFlight = false;
+        if (epoch == m_pinnedCommitDiffEpoch) {
+            m_pinnedCommitDiffWaiting.remove(request.key);
+            GitDiffBodyPtr body;
+            for (const GitDiffFile &file : files) {
+                if (file.item.value(QStringLiteral("path")).toString() == request.path) {
+                    body = file.body;
+                    break;
+                }
+            }
+            if (!body && files.size() == 1) body = files.first().body;
+            if (!body) body = GitDiffBodyPtr(QSharedPointer<GitDiffBody>::create());
+            m_pinnedCommitDiffs.insert(request.key, body);
+            emit commitFileDiffChanged(request.commitHash, request.path);
+        }
+        pumpDiffBodies();
+    });
+    watcher->setFuture(
+        QtConcurrent::run([out]() { return out.isEmpty() ? QList<GitDiffFile>{} : parseUnifiedDiffFiles(out); }));
 }
 
 void GitRepositoryService::countUntrackedStats(int additions, int deletions,

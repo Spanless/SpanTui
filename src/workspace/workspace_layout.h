@@ -1,16 +1,19 @@
 #pragma once
 
-#include "workspace/tile_grid.h"
+#include "workspace/layout_tree.h"
 #include "workspace/workspace_constants.h"
 #include "workspace/workspace_layout_json.h"
 
 #include <QAbstractListModel>
 #include <QHash>
+#include <QRectF>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector>
 
+#include <limits>
 #include <optional>
 
 namespace span {
@@ -31,31 +34,27 @@ class WorkspaceLayout final : public QAbstractListModel {
     Q_PROPERTY(bool leftShown READ leftShown NOTIFY sidesChanged FINAL)
     Q_PROPERTY(bool rightShown READ rightShown NOTIFY sidesChanged FINAL)
     Q_PROPERTY(QString rightPage READ rightPage NOTIFY geometryChanged FINAL)
-    Q_PROPERTY(QVariantList centerRowRatios READ centerRowRatios NOTIFY geometryChanged FINAL)
-    Q_PROPERTY(QVariantList centerColumnWidths READ centerColumnWidths NOTIFY geometryChanged FINAL)
+    Q_PROPERTY(QVariantList centerSeams READ centerSeams NOTIFY centerSeamsChanged FINAL)
     Q_PROPERTY(QString focusedTileId READ focusedTileId NOTIFY focusedTileIdChanged FINAL)
     Q_PROPERTY(int tilesRevision READ tilesRevision NOTIFY tilesChanged FINAL)
 
 public:
-
-    enum Role {
-        IdRole = Qt::UserRole + 1,
-        KindRole,
-        ZoneRole,
-        RowRole,
-        RowSpanRole,
-        ColumnRole,
-        SessionIdRole,
-        ProjectPathRole
-    };
+    enum Role { IdRole = Qt::UserRole + 1, KindRole, ZoneRole, CellRole, EdgesRole, SessionIdRole, ProjectPathRole };
     enum DropSlot {
-        DropColumn = tile_grid::DropColumn,
-        DropUpper = tile_grid::DropUpper,
-        DropLower = tile_grid::DropLower,
-        DropLeft = tile_grid::DropLeft,
-        DropRight = tile_grid::DropRight
+        DropUpper = layout_tree::DropUpper,
+        DropLower = layout_tree::DropLower,
+        DropLeft = layout_tree::DropLeft,
+        DropRight = layout_tree::DropRight,
+        DropSwap = layout_tree::DropSwap
     };
     Q_ENUM(DropSlot)
+    enum TileEdge {
+        EdgeTop = layout_tree::EdgeTop,
+        EdgeLeft = layout_tree::EdgeLeft,
+        EdgeRight = layout_tree::EdgeRight,
+        EdgeBottom = layout_tree::EdgeBottom
+    };
+    Q_ENUM(TileEdge)
 
     using Tile = span::workspace::Tile;
 
@@ -78,17 +77,21 @@ public:
     bool leftShown() const;
     bool rightShown() const;
     QString rightPage() const { return m_rightPage; }
-    QVariantList centerRowRatios() const;
-    qreal centerRowRatio(int column) const;
-    QVariantList centerColumnWidths() const;
+    QVariantList centerSeams() const { return m_seams; }
+    const LayoutNode &centerTree() const { return m_center; }
+    QRectF centerArea() const;
+    QRectF tileCell(const QString &id) const { return m_cells.value(id); }
     QString focusedTileId() const { return m_focusedTileId; }
     int tilesRevision() const { return m_tilesRevision; }
 
     QString showProjectsTile();
     QString addProjectTile(const QString &kind, const QString &projectPath);
-    Q_INVOKABLE bool insertCenterTile(const QString &id, int column, int slot);
-    Q_INVOKABLE QVariantMap previewCenterInsert(const QString &id, int column, int slot) const;
-    Q_INVOKABLE int dropSlotAt(qreal xRatio, qreal yRatio) const;
+    Q_INVOKABLE bool applyCenterDrop(const QString &id, const QString &targetTileId, int slot);
+    Q_INVOKABLE QVariantMap resolveCenterDrop(const QString &id, qreal x, qreal y, const QString &prevTargetTileId = {},
+                                              int prevSlot = -1,
+                                              qreal originX = std::numeric_limits<qreal>::quiet_NaN(),
+                                              qreal originY = std::numeric_limits<qreal>::quiet_NaN(),
+                                              bool guardOriginBand = false) const;
     bool closeTile(const QString &id);
     Q_INVOKABLE bool setLeftWidth(int px, int windowInnerWidth);
     Q_INVOKABLE bool setRightWidth(int px, int windowInnerWidth);
@@ -98,10 +101,7 @@ public:
     Q_INVOKABLE void closeOverlays();
     Q_INVOKABLE int clampedSideWidth(const QString &zone, int px, int windowInnerWidth) const;
     Q_INVOKABLE bool setRightPage(const QString &page);
-    Q_INVOKABLE bool setCenterRowRatio(int column, qreal ratio);
-    Q_INVOKABLE bool setCenterColumnWidth(int column, int width);
-    Q_INVOKABLE int clampedCenterColumnWidth(int column, int width) const;
-    Q_INVOKABLE qreal clampedCenterRowRatio(qreal ratio) const { return clampedRowRatio(ratio); }
+    Q_INVOKABLE bool setCenterSeam(const QString &path, int index, qreal position);
     void beginViewportTransaction();
     bool previewViewport(int width, int height);
     void commitViewport();
@@ -116,7 +116,6 @@ public:
 
     const QVector<Tile> &tiles() const { return m_tiles; }
     std::optional<Tile> tile(const QString &id) const;
-    Q_INVOKABLE bool centerColumnStacked(int column) const;
     Q_INVOKABLE QVariantMap tileById(const QString &id) const;
 signals:
     void tilesChanged();
@@ -124,6 +123,7 @@ signals:
     void layoutCommitted();
     void focusedTileIdChanged();
     void sidesChanged();
+    void centerSeamsChanged();
 
 private:
     static bool isLegalRightPage(const QString &page);
@@ -134,12 +134,18 @@ private:
     QString allocateId();
     void rememberId(const QString &id);
     QString insertNewTile(const Tile &tile);
-    void placeInCenter(Tile &tile);
     bool setSideWidth(int px, int windowInnerWidth, int &stored, bool &collapsed,
                       int minWidth, int otherWidth);
-    void compactCenterColumn(int column);
-    void growColumnCount(int count);
-    bool fillCenterColumns();
+    struct CenterDelta {
+        QStringList cells;
+        bool seams = false;
+    };
+    CenterDelta relayoutCenter();
+    void announceCenter(const CenterDelta &delta, const QString &skipId = {});
+    bool refreshCenter();
+    layout_tree::MinSizes centerMinSizes() const;
+    int centerMinWidthFor(const LayoutNode &tree) const;
+    QRectF centerAreaFor(const LayoutNode &tree) const;
     bool updateFloating();
     struct SidePlan {
         bool leftFloats = false;
@@ -147,8 +153,8 @@ private:
         int left = 0;
         int right = 0;
     };
-    SidePlan planSides(const QVector<Tile> &tiles, int columns) const;
-    SidePlan sideWidths(const QVector<Tile> &tiles, int columns, bool leftFloats, bool rightFloats) const;
+    SidePlan planSides(int centerMin) const;
+    SidePlan sideWidths(int centerMin, bool leftFloats, bool rightFloats) const;
     int centerMinWidth() const;
     int sideMaxWidth(int otherWidth) const;
     int sideState() const;
@@ -157,16 +163,15 @@ private:
     LayoutGeometry currentGeometry() const;
     void captureCommittedGeometry();
     void notifyTilesChanged();
-    void notifyAllTilesChanged();
     int centerPixelWidth() const;
-    qreal clampedRowRatio(qreal ratio) const;
-    void ensureRowRatioCount();
     void resetToDefault();
     void setFocused(const QString &id);
 
     QVector<Tile> m_tiles;
-    QVector<int> m_columnWidths;
-    QVector<qreal> m_rowRatios;
+    LayoutNode m_center;
+    QHash<QString, QRectF> m_cells;
+    QRectF m_cellArea;
+    QVariantList m_seams;
     int m_leftWidthStored = kMinLeftWidth;
     bool m_leftCollapsed = false;
     int m_rightWidthStored = kDefaultRightWidth;

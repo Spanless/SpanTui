@@ -7,13 +7,18 @@ tools/package-macos.sh runs it after macdeployqt, before signing:
 
     prune_macos_bundle.py <SpanTui.app> <qmlimportscanner output.json>
 
-1. Resources/qml drops the modules the scanner did not report.
+1. Resources/qml drops the modules the scanner did not report, the Controls
+   styles other than Basic (main.cpp pins it), and tooling-only type info.
 2. PlugIns/quick keeps the dylibs a kept module links to.
-3. platforminputcontexts goes (Qt Virtual Keyboard; Windows skips it too).
+3. platforminputcontexts, qmltooling and Widgets styles go; so does the GLib
+   reachability backend that Homebrew's Qt adds beside the Apple one.
 4. Any other plugin stays only if every Qt framework it needs is already
    needed by the app, the QML plugins or the platform plugins.
 5. Frameworks and dylibs nothing references go.
+6. Universal binaries keep only the executable's architecture.
 Finally every Mach-O left must resolve its bundle-relative dependencies.
+Running it again after removing a plugin (package-macos.sh drops the smoke
+run's offscreen platform) prunes what only that plugin needed.
 """
 
 import json
@@ -23,7 +28,11 @@ import shutil
 import subprocess
 import sys
 
-DROPPED_PLUGIN_TYPES = ("platforminputcontexts", "qmltooling")
+DROPPED_PLUGIN_TYPES = ("platforminputcontexts", "qmltooling", "styles")
+DROPPED_PLUGIN_FILES = ("networkinformation/libqglib.dylib",)
+UNUSED_QML = tuple(f"QtQuick/Controls/{style}" for style in (
+    "designer", "FluentWinUI3", "Fusion", "Imagine", "Material", "Universal", "Windows", "iOS", "macOS"
+)) + ("QtQuick/NativeStyle",)
 ROOT_PLUGIN_TYPES = ("platforms", "quick")
 BUNDLE_PREFIXES = ("@rpath/", "@executable_path/", "@loader_path/")
 
@@ -71,6 +80,45 @@ def prune_qml(qml_root, modules):
                 subdirs.remove(sub)
                 shutil.rmtree(path)
                 print(f"pruned qml/{sub_relative}")
+
+
+def prune_unused_qml(qml_root):
+    for relative in UNUSED_QML:
+        path = os.path.join(qml_root, relative)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+            print(f"pruned qml/{relative}")
+    for directory, subdirs, files in os.walk(qml_root, topdown=True):
+        if "designer" in subdirs:
+            subdirs.remove("designer")
+            shutil.rmtree(os.path.join(directory, "designer"))
+        for name in files:
+            if name.endswith(".qmltypes"):
+                os.unlink(os.path.join(directory, name))
+
+
+def architectures(path):
+    out = subprocess.run(["lipo", "-archs", path], capture_output=True, text=True, check=True).stdout
+    return out.split()
+
+
+def thin_universal(contents, executable):
+    target = architectures(executable)
+    if len(target) != 1:
+        return
+    for path in walk_files(contents):
+        if os.path.islink(path) or not is_macho(path):
+            continue
+        archs = architectures(path)
+        if len(archs) < 2:
+            continue
+        if target[0] not in archs:
+            sys.exit(f"{os.path.relpath(path, contents)} has no {target[0]} slice")
+        thin = path + ".thin"
+        subprocess.run(["lipo", path, "-thin", target[0], "-output", thin], check=True)
+        shutil.copymode(path, thin)
+        os.replace(thin, path)
+        print(f"thinned {os.path.relpath(path, contents)} to {target[0]}")
 
 
 def prune_quick_plugins(qml_root, plugins):
@@ -121,12 +169,18 @@ def main(app, scan_json):
     with open(scan_json, encoding="utf-8") as file:
         modules = {m["relativePath"] for m in json.load(file) if m.get("type") == "module" and m.get("relativePath")}
     prune_qml(qml_root, modules)
+    prune_unused_qml(qml_root)
     prune_quick_plugins(qml_root, plugins)
     for kind in DROPPED_PLUGIN_TYPES:
         path = os.path.join(plugins, kind)
         if os.path.isdir(path):
             shutil.rmtree(path)
             print(f"pruned PlugIns/{kind}")
+    for relative in DROPPED_PLUGIN_FILES:
+        path = os.path.join(plugins, relative)
+        if os.path.exists(path):
+            os.unlink(path)
+            print(f"pruned PlugIns/{relative}")
 
     roots = [executable]
     optional = []
@@ -153,6 +207,7 @@ def main(app, scan_json):
             shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
             print(f"pruned Frameworks/{name}")
 
+    thin_universal(contents, executable)
     missing = []
     for path in walk_files(contents):
         if os.path.islink(path) or not is_macho(path):

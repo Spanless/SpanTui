@@ -4,6 +4,7 @@
 #include <QCursor>
 #include <QFocusEvent>
 #include <QFontMetricsF>
+#include <QGlyphRun>
 #include <QGuiApplication>
 #include <QHoverEvent>
 #include <QInputMethodEvent>
@@ -11,8 +12,10 @@
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPolygonF>
 #include <QQuickWindow>
+#include <QRawFont>
 #include <QTextLayout>
 #include <QTextOption>
 
@@ -69,7 +72,96 @@ bool isDarkSurface(const QColor &color)
     return (0.2126 * color.redF() + 0.7152 * color.greenF() + 0.0722 * color.blueF()) < 0.5;
 }
 
+void buildOutlines(const QTextLayout &layout, QPainterPath &outline, QVector<QGlyphRun> &bitmapRuns)
+{
+    outline = QPainterPath();
+    outline.setFillRule(Qt::WindingFill);
+    bitmapRuns.clear();
+    for (const QGlyphRun &run : layout.glyphRuns()) {
+        const QRawFont raw = run.rawFont();
+        const QList<quint32> glyphs = run.glyphIndexes();
+        const QList<QPointF> positions = run.positions();
+        QList<quint32> fallbackGlyphs;
+        QList<QPointF> fallbackPositions;
+        for (qsizetype i = 0; i < glyphs.size(); ++i) {
+            QPainterPath gp = raw.pathForGlyph(glyphs.at(i));
+            if (gp.isEmpty()) {
+                if (!raw.boundingRect(glyphs.at(i)).isEmpty()) {
+                    fallbackGlyphs.push_back(glyphs.at(i));
+                    fallbackPositions.push_back(positions.at(i));
+                }
+                continue;
+            }
+            gp.translate(positions.at(i));
+            outline.addPath(gp);
+        }
+        if (!fallbackGlyphs.isEmpty()) {
+            QGlyphRun fallback;
+            fallback.setRawFont(raw);
+            fallback.setGlyphIndexes(fallbackGlyphs);
+            fallback.setPositions(fallbackPositions);
+            bitmapRuns.push_back(std::move(fallback));
+        }
+    }
 }
+
+void drawOutlines(QPainter *painter, const QPainterPath &outline, const QVector<QGlyphRun> &bitmapRuns,
+                  const QPointF &pos, const QColor &color)
+{
+    if (!outline.isEmpty()) {
+        painter->save();
+        painter->translate(pos);
+        painter->fillPath(outline, color);
+        painter->restore();
+    }
+    if (!bitmapRuns.isEmpty()) {
+        painter->setPen(color);
+        for (const QGlyphRun &run : bitmapRuns) {
+            painter->drawGlyphRun(pos, run);
+        }
+    }
+}
+
+void drawLayoutText(QPainter *painter, const QTextLayout &layout, const QPointF &pos, const QColor &color, qreal dpr)
+{
+    if (dpr <= 1.0) {
+        painter->setPen(color);
+        layout.draw(painter, pos);
+        return;
+    }
+    QPainterPath outline;
+    QVector<QGlyphRun> bitmapRuns;
+    buildOutlines(layout, outline, bitmapRuns);
+    drawOutlines(painter, outline, bitmapRuns, pos, color);
+}
+
+void drawGutterNumber(QPainter *painter, const QFont &font, const QPointF &baselinePos, const QString &text,
+                      const QColor &color, qreal dpr)
+{
+    if (dpr <= 1.0) {
+        painter->setFont(font);
+        painter->setPen(color);
+        painter->drawText(baselinePos, text);
+        return;
+    }
+    QTextLayout layout(text, font);
+    layout.beginLayout();
+    const QTextLine line = layout.createLine();
+    layout.endLayout();
+    if (!line.isValid()) {
+        return;
+    }
+    drawLayoutText(painter, layout, QPointF(baselinePos.x(), baselinePos.y() - line.ascent()), color, dpr);
+}
+
+}
+
+struct CodeViewportItem::CachedLine {
+    std::shared_ptr<QTextLayout> layout;
+    QPainterPath outline;
+    QVector<QGlyphRun> bitmapRuns;
+    bool outlinesBuilt = false;
+};
 
 CodeViewportItem::CodeViewportItem(QQuickItem *parent) : QQuickPaintedItem(parent)
 {
@@ -525,7 +617,7 @@ void CodeViewportItem::invalidateLayoutCache()
     m_layoutCache.clear();
 }
 
-std::shared_ptr<QTextLayout> CodeViewportItem::layoutForLine(int row, int side, const QString &text) const
+std::shared_ptr<CodeViewportItem::CachedLine> CodeViewportItem::cachedLine(int row, int side, const QString &text) const
 {
     const quint64 key = (quint64(std::max(0, row)) << 1) | quint64(side & 1);
     const auto it = m_layoutCache.constFind(key);
@@ -535,16 +627,37 @@ std::shared_ptr<QTextLayout> CodeViewportItem::layoutForLine(int row, int side, 
     if (m_layoutCache.size() >= kMaxLayoutCacheEntries) {
         m_layoutCache.clear();
     }
-    auto layout = std::make_shared<QTextLayout>(text, m_codeFont);
+    auto entry = std::make_shared<CachedLine>();
+    entry->layout = std::make_shared<QTextLayout>(text, m_codeFont);
     QTextOption option;
     option.setWrapMode(QTextOption::NoWrap);
     option.setTabStopDistance(effectiveTabWidth() * m_spaceAdvance);
-    layout->setTextOption(option);
-    layout->beginLayout();
-    layout->createLine();
-    layout->endLayout();
-    m_layoutCache.insert(key, layout);
-    return layout;
+    entry->layout->setTextOption(option);
+    entry->layout->beginLayout();
+    entry->layout->createLine();
+    entry->layout->endLayout();
+    m_layoutCache.insert(key, entry);
+    return entry;
+}
+
+std::shared_ptr<QTextLayout> CodeViewportItem::layoutForLine(int row, int side, const QString &text) const
+{
+    return cachedLine(row, side, text)->layout;
+}
+
+void CodeViewportItem::drawCachedLine(QPainter *painter, CachedLine &entry, const QPointF &pos, const QColor &color,
+                                      qreal dpr)
+{
+    if (dpr <= 1.0) {
+        painter->setPen(color);
+        entry.layout->draw(painter, pos);
+        return;
+    }
+    if (!entry.outlinesBuilt) {
+        buildOutlines(*entry.layout, entry.outline, entry.bitmapRuns);
+        entry.outlinesBuilt = true;
+    }
+    drawOutlines(painter, entry.outline, entry.bitmapRuns, pos, color);
 }
 
 void CodeViewportItem::positionAtLine(int oneBasedLine)
@@ -1412,6 +1525,7 @@ void CodeViewportItem::paintEditor(QPainter *painter, qreal dpr, qreal hairline)
         const int lineStartOff = m_controller->offsetForLine(ln);
         const int lineEndOff = lineStartOff + int(lineStr.size());
 
+        std::shared_ptr<CachedLine> lineEntry;
         std::shared_ptr<QTextLayout> layout;
         const bool hasPreeditHere = isCurrent && !m_preeditText.isEmpty();
         if (hasPreeditHere) {
@@ -1426,7 +1540,8 @@ void CodeViewportItem::paintEditor(QPainter *painter, qreal dpr, qreal hairline)
             layout->createLine();
             layout->endLayout();
         } else {
-            layout = layoutForLine(row, 0, lineStr);
+            lineEntry = cachedLine(row, 0, lineStr);
+            layout = lineEntry->layout;
         }
 
         const QTextLine textLine = layout->lineCount() > 0 ? layout->lineAt(0) : QTextLine();
@@ -1461,8 +1576,12 @@ void CodeViewportItem::paintEditor(QPainter *painter, qreal dpr, qreal hairline)
             }
         }
 
-        painter->setPen(m_textColor);
-        layout->draw(painter, QPointF(codeOriginX, rowY + textTopOffset));
+        const QPointF textPos(codeOriginX, rowY + textTopOffset);
+        if (lineEntry) {
+            drawCachedLine(painter, *lineEntry, textPos, m_textColor, dpr);
+        } else {
+            drawLayoutText(painter, *layout, textPos, m_textColor, dpr);
+        }
 
         if (hasPreeditHere && textLine.isValid()) {
             const int preStart = std::clamp(cursorCol - 1, 0, int(lineStr.size()));
@@ -1533,9 +1652,9 @@ void CodeViewportItem::paintEditor(QPainter *painter, qreal dpr, qreal hairline)
         const QString numStr = QString::number(ln);
         const qreal baselineY = snapToPixel(rowY + textTopOffset + codeAscent, dpr);
         const qreal advance = (isCurrent ? activeGutterFm : normalGutterFm).horizontalAdvance(numStr);
-        painter->setFont(isCurrent ? activeGutterFont : normalGutterFont);
-        painter->setPen(isCurrent ? m_gutterActiveTextColor : m_gutterTextColor);
-        painter->drawText(QPointF(snapToPixel(gutterRightEdge - advance, dpr), baselineY), numStr);
+        drawGutterNumber(painter, isCurrent ? activeGutterFont : normalGutterFont,
+                         QPointF(snapToPixel(gutterRightEdge - advance, dpr), baselineY), numStr,
+                         isCurrent ? m_gutterActiveTextColor : m_gutterTextColor, dpr);
     }
 
     paintGutterShadow(painter, gutterW, 0.0, height(), hairline);
@@ -1578,7 +1697,8 @@ void CodeViewportItem::paintUnifiedDiff(QPainter *painter, qreal dpr, qreal hair
         paintIndentGuides(painter, codeOriginX, rowY, TextBuffer::leadingIndentColumns(item.text, tab), 0, false,
                           hairline);
 
-        const auto layout = layoutForLine(row, 0, item.text);
+        const auto lineEntry = cachedLine(row, 0, item.text);
+        const auto &layout = lineEntry->layout;
         if (hasSel && row >= selR1 && row <= selR2 && layout->lineCount() > 0) {
             const QTextLine tl = layout->lineAt(0);
             const int s = (row == selR1) ? std::clamp(selC1, 0, int(item.text.size())) : 0;
@@ -1594,8 +1714,7 @@ void CodeViewportItem::paintUnifiedDiff(QPainter *painter, qreal dpr, qreal hair
         const QColor linePen = item.kind == QLatin1String("add") ? m_gitAddedColor
             : item.kind == QLatin1String("delete")               ? m_gitDeletedColor
                                                                  : m_textColor;
-        painter->setPen(linePen);
-        layout->draw(painter, QPointF(codeOriginX, rowY + textTopOffset));
+        drawCachedLine(painter, *lineEntry, QPointF(codeOriginX, rowY + textTopOffset), linePen, dpr);
     }
     painter->restore();
 
@@ -1626,15 +1745,15 @@ void CodeViewportItem::paintUnifiedDiff(QPainter *painter, qreal dpr, qreal hair
 
         if (item.oldLine > 0) {
             const QString numStr = QString::number(item.oldLine);
-            painter->setPen(item.kind == QLatin1String("delete") ? m_gitDeletedColor : m_gutterTextColor);
-            painter->drawText(QPointF(snapToPixel(oldColRight - gutterFm.horizontalAdvance(numStr), dpr), baselineY),
-                              numStr);
+            drawGutterNumber(painter, gutterFont,
+                             QPointF(snapToPixel(oldColRight - gutterFm.horizontalAdvance(numStr), dpr), baselineY),
+                             numStr, item.kind == QLatin1String("delete") ? m_gitDeletedColor : m_gutterTextColor, dpr);
         }
         if (item.newLine > 0) {
             const QString numStr = QString::number(item.newLine);
-            painter->setPen(item.kind == QLatin1String("add") ? m_gitAddedColor : m_gutterTextColor);
-            painter->drawText(QPointF(snapToPixel(newColRight - gutterFm.horizontalAdvance(numStr), dpr), baselineY),
-                              numStr);
+            drawGutterNumber(painter, gutterFont,
+                             QPointF(snapToPixel(newColRight - gutterFm.horizontalAdvance(numStr), dpr), baselineY),
+                             numStr, item.kind == QLatin1String("add") ? m_gitAddedColor : m_gutterTextColor, dpr);
         }
     }
 
@@ -1692,7 +1811,8 @@ void CodeViewportItem::paintSplitDiff(QPainter *painter, qreal dpr, qreal hairli
             paintIndentGuides(painter, codeOriginX, rowY, TextBuffer::leadingIndentColumns(text, tab), 0, false,
                               hairline);
 
-            const auto layout = layoutForLine(row, side, text);
+            const auto lineEntry = cachedLine(row, side, text);
+            const auto &layout = lineEntry->layout;
             if (hasSel && m_diffSelectionSide == side && row >= selR1 && row <= selR2 && layout->lineCount() > 0) {
                 const QTextLine tl = layout->lineAt(0);
                 const int s = (row == selR1) ? std::clamp(selC1, 0, int(text.size())) : 0;
@@ -1705,8 +1825,8 @@ void CodeViewportItem::paintSplitDiff(QPainter *painter, qreal dpr, qreal hairli
                 }
             }
 
-            painter->setPen(changed ? (side == 0 ? m_gitDeletedColor : m_gitAddedColor) : m_textColor);
-            layout->draw(painter, QPointF(codeOriginX, rowY + textTopOffset));
+            drawCachedLine(painter, *lineEntry, QPointF(codeOriginX, rowY + textTopOffset),
+                           changed ? (side == 0 ? m_gitDeletedColor : m_gitAddedColor) : m_textColor, dpr);
         }
         painter->restore();
 
@@ -1729,9 +1849,10 @@ void CodeViewportItem::paintSplitDiff(QPainter *painter, qreal dpr, qreal hairli
                 const QString numStr = QString::number(lineNum);
                 const qreal baselineY = snapToPixel(rowY + textTopOffset + codeAscent, dpr);
                 const qreal rightEdge = originX + gutterW - 8.0;
-                painter->setPen(changed ? (side == 0 ? m_gitDeletedColor : m_gitAddedColor) : m_gutterTextColor);
-                painter->drawText(QPointF(snapToPixel(rightEdge - gutterFm.horizontalAdvance(numStr), dpr), baselineY),
-                                  numStr);
+                drawGutterNumber(painter, gutterFont,
+                                 QPointF(snapToPixel(rightEdge - gutterFm.horizontalAdvance(numStr), dpr), baselineY),
+                                 numStr,
+                                 changed ? (side == 0 ? m_gitDeletedColor : m_gitAddedColor) : m_gutterTextColor, dpr);
             }
         }
         paintGutterShadow(painter, originX + gutterW, 0.0, height(), hairline);

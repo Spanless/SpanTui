@@ -3,6 +3,7 @@
 #include "application/project_context.h"
 #include "application/project_workspace_registry.h"
 #include "documents/document_manager.h"
+#include "git/git_repository_service.h"
 #include "git/git_worktree_commands.h"
 #include "git/git_worktree_layout.h"
 #include "remote/remote_host_registry.h"
@@ -16,6 +17,34 @@
 namespace span::application {
 
 using span::workspace::Scope;
+
+namespace {
+
+QString normalizedDiffRelativePath(const QString &baseRoot, const QString &rawPath)
+{
+    QString cleaned = QDir::fromNativeSeparators(rawPath.trimmed());
+    if (cleaned.isEmpty() || cleaned.contains(QLatin1Char('\0'))) {
+        return {};
+    }
+    if (QFileInfo(cleaned).isAbsolute() || cleaned.startsWith(QLatin1Char('/'))
+        || (cleaned.size() >= 2 && cleaned.at(1) == QLatin1Char(':'))) {
+        const QString root = QDir::fromNativeSeparators(QDir::cleanPath(baseRoot));
+        const QString absolute = QDir::fromNativeSeparators(QDir::cleanPath(cleaned));
+        const QString prefix = root.endsWith(QLatin1Char('/')) ? root : root + QLatin1Char('/');
+        if (!absolute.startsWith(prefix, Qt::CaseInsensitive)) {
+            return {};
+        }
+        cleaned = QDir(root).relativeFilePath(absolute);
+    }
+    cleaned = QDir::fromNativeSeparators(QDir::cleanPath(cleaned));
+    if (cleaned.isEmpty() || cleaned == QLatin1String(".") || cleaned == QLatin1String("..")
+        || cleaned.startsWith(QStringLiteral("../")) || QFileInfo(cleaned).isAbsolute()) {
+        return {};
+    }
+    return cleaned;
+}
+
+} // namespace
 
 WorkspaceController::WorkspaceController(ProjectWorkspaceRegistry *projects, span::workspace::WorkspaceLayout *layout,
                                          SessionModel *sessions, span::terminal::TerminalManager *terminals,
@@ -563,6 +592,57 @@ QString WorkspaceController::openFileUrl(const QString &projectPath, const QUrl 
         return {};
     }
     return openFile(projectPath, path);
+}
+
+QString WorkspaceController::openDiff(const QString &projectPath, const QString &scope, const QString &filePath,
+                                      const QString &commitHash, const QString &oldPath, const QString &status)
+{
+    ProjectContext *context = projectContext(projectPath);
+    if (!context) {
+        return {};
+    }
+    const bool isCommit = scope == QLatin1String("commit");
+    if (!isCommit && scope != QLatin1String("changes")) {
+        return {};
+    }
+    const QString effectiveCommit = isCommit ? commitHash.trimmed() : QString();
+    if (isCommit && !GitRepositoryService::isSafeGitObjectId(effectiveCommit)) {
+        emit errorOccurred(tr("Invalid commit id."));
+        return {};
+    }
+    const QString repoRoot = context->gitRepository() && !context->gitRepository()->repositoryRoot().isEmpty()
+        ? context->gitRepository()->repositoryRoot()
+        : context->projectPath();
+    const QString relativePath = normalizedDiffRelativePath(repoRoot, filePath);
+    if (relativePath.isEmpty()) {
+        emit errorOccurred(tr("File is outside the project: %1").arg(filePath));
+        return {};
+    }
+    QString relativeOldPath;
+    if (!oldPath.trimmed().isEmpty()) {
+        relativeOldPath = normalizedDiffRelativePath(repoRoot, oldPath);
+        if (relativeOldPath.isEmpty()) {
+            emit errorOccurred(tr("File is outside the project: %1").arg(oldPath));
+            return {};
+        }
+    }
+
+    QString tileId = context->editorTileForDiff(scope, effectiveCommit, relativePath);
+    if (!tileId.isEmpty() && !m_layout->tile(tileId)) {
+        tileId.clear();
+    }
+    if (tileId.isEmpty()) {
+        tileId = m_layout->tileIdForKindAndProject(QStringLiteral("editor"), context->projectPath());
+    }
+    if (tileId.isEmpty()) {
+        tileId = m_layout->addProjectTile(QStringLiteral("editor"), context->projectPath());
+    }
+    DocumentManager *documents = context->editorDocuments(tileId);
+    if (!documents || !documents->openDiff(scope, effectiveCommit, relativePath, relativeOldPath, status)) {
+        return {};
+    }
+    m_layout->focusTile(tileId);
+    return tileId;
 }
 
 ProjectContext *WorkspaceController::projectContext(const QString &projectPath) const

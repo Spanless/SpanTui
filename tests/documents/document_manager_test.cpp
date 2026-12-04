@@ -59,6 +59,7 @@ private slots:
     void savesAtomicallyPreservingBomAndLineEndings();
     void selfSaveThenImmediateEditDoesNotTriggerConflict();
     void externalChangeWhileDirtyTriggersConflictWithKeepAndReload();
+    void opensDeduplicatesAndIsolatesDiffTabsFromPersistence();
 };
 
 void DocumentManagerTest::opensOnceAndRestoresTabsFromDisk()
@@ -289,6 +290,102 @@ void DocumentManagerTest::externalChangeWhileDirtyTriggersConflictWithKeepAndRel
     QVERIFY(!manager.activeModified());
     QCOMPARE(manager.activeText(), QStringLiteral("disk-v2\n"));
     QVERIFY(manager.activeContentRevision() > revisionBefore);
+}
+
+void DocumentManagerTest::opensDeduplicatesAndIsolatesDiffTabsFromPersistence()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString filePath = dir.filePath(QStringLiteral("notes.txt"));
+    const QString dbPath = dir.filePath(QStringLiteral("state.db"));
+    writeBytes(filePath, "hello\n");
+
+    {
+        DocumentManager manager;
+        QVERIFY(manager.initialize(migratedDatabase(dbPath)));
+        QVERIFY(manager.openFile(filePath));
+        QCOMPARE(manager.rowCount(), 1);
+        QVERIFY(!manager.activeIsDiff());
+
+        QVERIFY(manager.openDiff(QStringLiteral("changes"), {}, QStringLiteral("notes.txt"), {},
+                                 QStringLiteral("modified")));
+        QCOMPARE(manager.rowCount(), 2);
+        QCOMPARE(manager.activeIndex(), 1);
+        QVERIFY(manager.activeIsDiff());
+        QCOMPARE(manager.activeDiffScope(), QStringLiteral("changes"));
+        QVERIFY(manager.activeDiffCommit().isEmpty());
+        QCOMPARE(manager.activeDiffFilePath(), QStringLiteral("notes.txt"));
+        QCOMPARE(manager.activeDiffStatus(), QStringLiteral("modified"));
+        QCOMPARE(manager.activeRelativePath(), QStringLiteral("notes.txt"));
+        QVERIFY(!manager.activeMarkdown());
+
+        // Deduplicates working-tree diff and keeps commit diffs distinct.
+        QVERIFY(manager.openDiff(QStringLiteral("changes"), {}, QStringLiteral("notes.txt")));
+        QCOMPARE(manager.rowCount(), 2);
+
+        const QString commitA = QStringLiteral("0123456789abcdef0123456789abcdef01234567");
+        const QString commitB = QStringLiteral("fedcba9876543210fedcba9876543210fedcba98");
+        QVERIFY(manager.openDiff(QStringLiteral("commit"), commitA, QStringLiteral("notes.txt"),
+                                 QStringLiteral("old.txt"), QStringLiteral("renamed")));
+        QCOMPARE(manager.rowCount(), 3);
+        QCOMPARE(manager.activeIndex(), 2);
+        QCOMPARE(manager.activeDiffScope(), QStringLiteral("commit"));
+        QCOMPARE(manager.activeDiffCommit(), commitA);
+        QCOMPARE(manager.activeDiffOldPath(), QStringLiteral("old.txt"));
+        QCOMPARE(manager.activeDiffStatus(), QStringLiteral("renamed"));
+
+        QVERIFY(manager.openDiff(QStringLiteral("commit"), commitA, QStringLiteral("notes.txt")));
+        QCOMPARE(manager.rowCount(), 3);
+        QVERIFY(manager.openDiff(QStringLiteral("commit"), commitB, QStringLiteral("notes.txt")));
+        QCOMPARE(manager.rowCount(), 4);
+
+        // Read-only guards and invalid diff target rejection.
+        QVERIFY(!manager.saveDocument(1));
+        QVERIFY(!manager.reloadFromDisk(1));
+        manager.setDocumentText(1, QStringLiteral("mutated\n"), 2);
+        QVERIFY(!manager.modifiedAt(1));
+        QVERIFY(manager.textAt(1).isEmpty());
+        QVERIFY(!manager.openDiff(QStringLiteral("commit"), {}, QStringLiteral("notes.txt")));
+        QVERIFY(!manager.openDiff(QStringLiteral("commit"), QStringLiteral("--exec"), QStringLiteral("notes.txt")));
+        QVERIFY(!manager.openDiff(QStringLiteral("commit"), QStringLiteral("abc"), QStringLiteral("notes.txt")));
+        QVERIFY(!manager.openDiff(QStringLiteral("changes"), {}, QStringLiteral("../outside.txt")));
+        QVERIFY(!manager.openDiff(QStringLiteral("changes"), {}, filePath));
+        QVERIFY(!manager.openDiff(QStringLiteral("changes"), {}, QStringLiteral("notes.txt"),
+                                  QStringLiteral("../escape.txt")));
+        QVERIFY(!manager.openDiff(QStringLiteral("changes"), {}, QStringLiteral("notes.txt"), filePath));
+
+        // Live working-tree status resolver updates activeDiffStatus and clears stale deleted state.
+        QVERIFY(manager.openDiff(QStringLiteral("changes"), {}, QStringLiteral("notes.txt"), {},
+                                 QStringLiteral("deleted")));
+        QCOMPARE(manager.activeIndex(), 1);
+        QCOMPARE(manager.activeDiffStatus(), QStringLiteral("deleted"));
+        std::optional<QString> liveStatus = std::nullopt;
+        manager.setDiffGitStatusResolver([&liveStatus](const QString &) { return liveStatus; });
+        QCOMPARE(manager.activeDiffStatus(), QStringLiteral("deleted"));
+        QSignalSpy activeSpy(&manager, &DocumentManager::activeDocumentChanged);
+        liveStatus = QString();
+        manager.refreshGitStatuses();
+        QVERIFY(activeSpy.count() >= 1);
+        QCOMPARE(manager.activeDiffStatus(), QString());
+        QCOMPARE(manager.data(manager.index(1), DocumentManager::DiffStatusRole).toString(), QString());
+
+        // File tabs stay distinct from diff tabs with the same filename.
+        QVERIFY(manager.openFile(filePath));
+        QCOMPARE(manager.activeIndex(), 0);
+        QVERIFY(!manager.activeIsDiff());
+        manager.markPathDeleted(filePath);
+        QVERIFY(manager.activeMissing());
+        QCOMPARE(manager.data(manager.index(1), DocumentManager::MissingRole).toBool(), false);
+        manager.flush();
+    }
+
+    {
+        DocumentManager restored;
+        QVERIFY(restored.initialize(migratedDatabase(dbPath)));
+        QCOMPARE(restored.rowCount(), 1);
+        QVERIFY(!restored.activeIsDiff());
+        QCOMPARE(restored.activeName(), QStringLiteral("notes.txt"));
+    }
 }
 
 namespace spantui::test {

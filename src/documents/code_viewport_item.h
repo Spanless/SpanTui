@@ -193,12 +193,17 @@ private:
         int side = 0;
     };
 
+    struct CachedLine;
+
     void rebuildDiffRows();
     void updateMetrics();
     void recomputeContentBounds();
     void clampScroll();
     void invalidateLayoutCache();
+    std::shared_ptr<CachedLine> cachedLine(int row, int side, const QString &text) const;
     std::shared_ptr<QTextLayout> layoutForLine(int row, int side, const QString &text) const;
+    static void drawCachedLine(QPainter *painter, CachedLine &entry, const QPointF &pos, const QColor &color,
+                               qreal dpr);
     int effectiveTabWidth() const;
     qreal topPadding() const;
     qreal bottomPadding() const;
@@ -263,7 +268,7 @@ private:
     QColor m_diffAddTintColor = QColor(112, 199, 154, 42);
     QColor m_diffDeleteTintColor = QColor(240, 131, 143, 42);
 
-    mutable QHash<quint64, std::shared_ptr<QTextLayout>> m_layoutCache;
+    mutable QHash<quint64, std::shared_ptr<CachedLine>> m_layoutCache;
 
     bool m_dragging = false;
     bool m_gutterDragging = false;

@@ -132,6 +132,9 @@ public:
     Q_INVOKABLE void requestBaseContent(const QString &absolutePath);
     Q_INVOKABLE void requestDiffLines(const QString &scope, const QStringList &paths);
     Q_INVOKABLE QVariant diffLines(const QString &scope, const QString &path);
+    Q_INVOKABLE void requestCommitFileDiff(const QString &commitHash, const QString &path, const QString &oldPath = {});
+    Q_INVOKABLE QVariant commitFileDiff(const QString &commitHash, const QString &path);
+    Q_INVOKABLE bool hasWorkingChange(const QString &path) const;
     Q_INVOKABLE QVariantMap commitPreview(const QString &hash) const;
     Q_INVOKABLE void requestCommitPreview(const QString &hash);
 
@@ -161,10 +164,12 @@ signals:
     void baseContentReady(const QString &absolutePath, const QString &text, bool existsInHead);
     void commitPreviewReady(const QString &hash, const QVariantMap &preview);
     void diffLinesChanged(const QString &scope, const QStringList &paths);
+    void commitFileDiffChanged(const QString &commitHash, const QString &path);
     void worktreeChangesChanged();
 
 public:
     static bool isSafeGitRef(const QString &ref);
+    static bool isSafeGitObjectId(const QString &hash);
 
 private:
     using Completion = GitLaneScheduler::Completion;
@@ -178,12 +183,20 @@ private:
         QSet<QString> waiting;
         quint64 epoch = 0;
     };
+    struct PinnedDiffRequest {
+        QString key;
+        QString commitHash;
+        QString path;
+        QString oldPath;
+    };
 
     void refreshDiffStats();
     static bool diffScopeFromName(const QString &name, DiffScope *scope);
     static QString diffScopeName(DiffScope scope);
+    static QString pinnedDiffKey(const QString &commitHash, const QString &path);
     GitItemModel &diffScopeModel(DiffScope scope);
     void resetDiffBodies(DiffScope scope);
+    void resetPinnedCommitDiffs();
     void enqueueDiffBodies(DiffScope scope, const QStringList &paths);
     void pumpDiffBodies();
     void startDiffBodyFetch(DiffScope scope, const QStringList &paths);
@@ -196,6 +209,10 @@ private:
                          const QHash<QString, GitDiffBodyPtr> &diskBodies);
     void failDiffBodies(DiffScope scope, const QStringList &paths, bool tooLarge,
                         const QString &error);
+    void startPinnedCommitDiffFetch(const PinnedDiffRequest &request);
+    void finishPinnedCommitDiffFetch(const PinnedDiffRequest &request, quint64 serial, quint64 epoch, bool ok,
+                                     const QByteArray &out, const QByteArray &err);
+    void parsePinnedCommitDiff(const PinnedDiffRequest &request, quint64 serial, quint64 epoch, const QByteArray &out);
     QList<QPair<QString, QString>> diskBodyPaths(DiffScope scope, const QStringList &paths) const;
     void refreshWorktreeDiffBodies();
     void setDiffStats(int additions, int deletions,
@@ -238,7 +255,6 @@ private:
     QString headIdentity() const;
     void rebuildCommitChanges(const QVariantList &staged, const QVariantList &working);
     bool resolveWorktreePath(const QString &path, QString *absoluteOut, QString *relativeOut = nullptr) const;
-    static bool isSafeGitObjectId(const QString &hash);
     static QString statusName(QChar code);
     static int statusPriority(const QString &status);
     static QString cleanError(const QByteArray &stderrData);
@@ -292,6 +308,10 @@ private:
     quint64 m_worktreeProbeGeneration = 0;
     bool m_worktreeProbePending = false;
     DiffBodyQueue m_diffBodies[int(DiffScope::Count)];
+    GitDiffStore m_pinnedCommitDiffs;
+    QList<PinnedDiffRequest> m_pinnedCommitDiffQueue;
+    QSet<QString> m_pinnedCommitDiffWaiting;
+    quint64 m_pinnedCommitDiffEpoch = 0;
     quint64 m_diffBodyRequest = 0;
     bool m_diffBodyInFlight = false;
     int m_diffBodyNextScope = 0;

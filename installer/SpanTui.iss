@@ -32,7 +32,7 @@ OutputBaseFilename=SpanTui-{#MyAppVersion}-Setup
 SetupIconFile=..\assets\brand\spantui.ico
 UninstallDisplayIcon={app}\{#MyInstalledExeName}
 ChangesAssociations=yes
-Compression=lzma2/fast
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
@@ -57,12 +57,15 @@ Type: filesandordirs; Name: "{app}\..\.spantui-backup-*"
 Type: filesandordirs; Name: "{userappdata}\Span\SpanTui\cache\updates\package"
 Type: files; Name: "{userappdata}\Span\SpanTui\logs\updater.log"
 Type: filesandordirs; Name: "{app}\tools\clangd"
-; Drop removed QML files whose paths would shadow current components on upgrade.
-Type: files; Name: "{app}\qml\SpanTui\qml\components\CodeEditor.qml"
-Type: files; Name: "{app}\qml\SpanTui\qml\components\SessionCreatePicker.qml"
-Type: files; Name: "{app}\qml\SpanTui\qml\components\TerminalSwitch.qml"
-Type: filesandordirs; Name: "{app}\qml\SpanTui\qml\components\acp"
-Type: filesandordirs; Name: "{app}\qml\SpanTui\qml\components\lsp"
+; Upgrades start from a clean deployment: the QML tree is rewritten, and files the
+; pruned package no longer ships (Qt translations, unused styles) do not linger.
+Type: filesandordirs; Name: "{app}\qml"
+Type: filesandordirs; Name: "{app}\translations"
+Type: filesandordirs; Name: "{app}\styles"
+Type: filesandordirs; Name: "{app}\generic"
+Type: files; Name: "{app}\Qt6QuickControls2*.dll"
+Type: files; Name: "{app}\Qt6QuickNativeStyle.dll"
+Type: files; Name: "{app}\D3Dcompiler_47.dll"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyInstalledExeName}"; IconFilename: "{app}\{#MyInstalledExeName}"; IconIndex: 0

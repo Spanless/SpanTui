@@ -352,6 +352,7 @@ qt_add_qml_module(SpanTui
         qml/components/common/UiText.qml
         qml/components/common/WindowControls.qml
         qml/components/business/editor/CodePreview.qml
+        qml/components/business/editor/DiffPreview.qml
         qml/components/business/editor/EditorSearchBar.qml
         qml/components/business/editor/EditorStatusBar.qml
         qml/components/business/files/FileTreePane.qml
@@ -404,7 +405,6 @@ qt_add_qml_module(SpanTui
         qml/components/business/app/MacMenuBar.qml
         qml/components/business/workspace/CanvasDragGhost.qml
         qml/components/business/workspace/CanvasDropTarget.qml
-        qml/components/business/workspace/CanvasGeometry.qml
         qml/components/business/workspace/CanvasSeamController.qml
         qml/components/business/workspace/CanvasSeamHandle.qml
         qml/components/business/workspace/TileDragController.qml

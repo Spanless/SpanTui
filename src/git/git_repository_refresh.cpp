@@ -520,6 +520,7 @@ void GitRepositoryService::clearRepository() {
     m_diffBodyInFlight = false;
     resetDiffBodies(DiffScope::Changes);
     resetDiffBodies(DiffScope::Commit);
+    resetPinnedCommitDiffs();
     m_available = false; m_statuses.clear(); m_headUnborn = false;
     m_branches.clear();
     m_worktrees.clear();

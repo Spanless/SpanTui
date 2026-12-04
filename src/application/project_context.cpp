@@ -86,6 +86,11 @@ DocumentManager *ProjectContext::editorDocuments(const QString &tileId)
     manager->setGitStatusResolver([tree = QPointer<FileTreeModel>(m_fileTree)](const QString &path) {
         return tree ? tree->gitStatusForPath(path) : QString();
     });
+    manager->setDiffGitStatusResolver(
+        [git = QPointer<GitRepositoryService>(m_gitRepository)](const QString &relativePath) -> std::optional<QString> {
+            if (!git || !git->available()) return std::nullopt;
+            return git->statusMap().value(relativePath).toString();
+        });
     if (!manager->initialize(m_databasePath)) {
         manager->deleteLater();
         return nullptr;
@@ -123,4 +128,15 @@ QString ProjectContext::editorTileForFile(const QString &canonicalPath) const
     return {};
 }
 
+QString ProjectContext::editorTileForDiff(const QString &scope, const QString &commitHash,
+                                          const QString &filePath) const
+{
+    for (auto it = m_editors.cbegin(); it != m_editors.cend(); ++it) {
+        DocumentManager *manager = it.value();
+        if (manager && manager->indexForDiff(scope, commitHash, filePath) >= 0) {
+            return it.key();
+        }
+    }
+    return {};
+}
 }

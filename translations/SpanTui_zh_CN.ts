@@ -229,10 +229,73 @@
     </message>
 </context>
 <context>
+    <name>DiffPreview</name>
+    <message>
+        <source>Git repository unavailable</source>
+        <translation>Git 仓库不可用</translation>
+    </message>
+    <message>
+        <source>Diff too large to display</source>
+        <translation>差异过大，无法显示</translation>
+    </message>
+    <message>
+        <source>Binary file differs</source>
+        <translation>二进制文件有差异</translation>
+    </message>
+    <message>
+        <source>No textual changes</source>
+        <translation>没有文本更改</translation>
+    </message>
+    <message>
+        <source>Showing the first %1 of %2 lines</source>
+        <translation>仅显示前 %1 行，共 %2 行</translation>
+    </message>
+    <message>
+        <source>Copy</source>
+        <translation>复制</translation>
+    </message>
+    <message>
+        <source>Select All</source>
+        <translation>全选</translation>
+    </message>
+    <message>
+        <source>Loading diff…</source>
+        <translation>正在加载差异…</translation>
+    </message>
+    <message>
+        <source>Copy commit hash</source>
+        <translation>复制提交哈希</translation>
+    </message>
+    <message>
+        <source>Working tree</source>
+        <translation>工作区</translation>
+    </message>
+</context>
+<context>
     <name>EditorHeaderRow</name>
     <message>
         <source>Editor</source>
         <translation>编辑器</translation>
+    </message>
+    <message>
+        <source>Diff</source>
+        <translation>差异</translation>
+    </message>
+    <message>
+        <source>Working tree</source>
+        <translation>工作区</translation>
+    </message>
+    <message>
+        <source>Unified diff</source>
+        <translation>统一差异</translation>
+    </message>
+    <message>
+        <source>Side-by-side diff</source>
+        <translation>并排差异</translation>
+    </message>
+    <message>
+        <source>Open file</source>
+        <translation>打开文件</translation>
     </message>
     <message>
         <source>Close</source>
@@ -3417,6 +3480,14 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
         <source>Pane</source>
         <translation>面板</translation>
     </message>
+    <message>
+        <source>Terminal</source>
+        <translation>终端</translation>
+    </message>
+    <message>
+        <source>Editor</source>
+        <translation>编辑器</translation>
+    </message>
 </context>
 <context>
     <name>WorkspaceTab</name>
@@ -3615,6 +3686,10 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
     <message>
         <source>Open a project folder first.</source>
         <translation>请先打开一个项目文件夹。</translation>
+    </message>
+    <message>
+        <source>Invalid commit id.</source>
+        <translation>无效的提交 ID。</translation>
     </message>
 </context>
 <context>

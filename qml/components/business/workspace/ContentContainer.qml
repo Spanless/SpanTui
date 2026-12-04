@@ -21,37 +21,48 @@ Item {
     property string sessionId: tileSessionId
     property string projectPath: tileProjectPath
     property string tileZone: "center"
-    property int tileColumn: 0
-    property int tileRow: 0
-    property int tileRowSpan: 1
-    property bool zoneStacked: false
+    property int tileEdges: 0
+    readonly property bool touchesTop: (tileEdges & WorkspaceLayout.EdgeTop) !== 0
+    readonly property bool touchesLeft: (tileEdges & WorkspaceLayout.EdgeLeft) !== 0
+    readonly property bool touchesRight: (tileEdges & WorkspaceLayout.EdgeRight) !== 0
     property Item canvas: null
     readonly property bool dragging: header.dragging
+    property bool lifted: false
+    property bool liftHovered: false
     property bool closing: false
     property bool geometryReady: false
     property int sessionRevision: 0
     property bool editingMarkdown: false
+    property string diffMode: "split"
     signal editorFindRequested()
     readonly property int lifecycleNormal: 0
     readonly property int lifecycleMoving: 1
     readonly property int lifecycleHidden: 2
     readonly property int lifecycleClosing: 3
 
+    readonly property bool liftAnimated: root.canvas !== null && root.canvas.interactionAnimationsEnabled
+                                         && !Appearance.reduceMotion
+    readonly property bool geometryAnimated: root.geometryReady && root.canvas !== null
+                                             && root.canvas.interactionAnimationsEnabled
+                                             && !root.canvas.resizeActive
     Behavior on x {
-        enabled: root.geometryReady && root.canvas
-                 && root.canvas.interactionAnimationsEnabled
-                 && !root.dragging && !root.canvas.resizeActive
+        enabled: root.geometryAnimated
         NumberAnimation { id: xAnim; duration: Theme.durMid; easing.type: Easing.OutCubic }
     }
     Behavior on y {
-        enabled: root.geometryReady && root.canvas
-                 && root.canvas.interactionAnimationsEnabled
-                 && !root.dragging && !root.canvas.resizeActive
+        enabled: root.geometryAnimated
         NumberAnimation { id: yAnim; duration: Theme.durMid; easing.type: Easing.OutCubic }
     }
-    readonly property bool containerMoving: root.dragging
-                                            || (xAnim ? xAnim.running : false)
-                                            || (yAnim ? yAnim.running : false)
+    Behavior on width {
+        enabled: root.geometryAnimated && root.tileZone === "center"
+        NumberAnimation { id: widthAnim; duration: Theme.durMid; easing.type: Easing.OutCubic }
+    }
+    Behavior on height {
+        enabled: root.geometryAnimated && root.tileZone === "center"
+        NumberAnimation { id: heightAnim; duration: Theme.durMid; easing.type: Easing.OutCubic }
+    }
+    readonly property bool containerMoving: root.dragging || xAnim.running || yAnim.running
+                                            || widthAnim.running || heightAnim.running
                                             || (root.canvas ? root.canvas.resizeActive : false)
     readonly property bool effectiveResizeDeferred: (root.hostWindow ? root.hostWindow.panelResizeActive : false)
                                                     || root.containerMoving
@@ -71,17 +82,17 @@ Item {
         tileKind === "editor" && projectContext
         ? projectContext.editorDocuments(tileId) : null
 
-    signal dragBegan(point globalPos)
-    signal dragMoved(point globalPos)
-    signal dragEnded(point globalPos)
+    signal dragStarted(point scenePos, point pressScenePos)
+    signal dragMoved(point scenePos)
+    signal dragReleased(point scenePos)
+    signal dragCanceled()
 
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
     readonly property bool isFocused: WorkspaceLayout.focusedTileId === tileId
     readonly property Window hostWindow: Window.window
     readonly property Item windowFocusItem: hostWindow ? hostWindow.activeFocusItem : null
     readonly property bool hasPaneHeader: tileKind !== "projects"
-    readonly property bool isRightmostCenterColumn: tileZone === "center"
-        && (tileColumn === Math.max(0, WorkspaceLayout.centerColumnWidths.length - 1))
+    readonly property bool isRightmostCenterColumn: tileZone === "center" && touchesRight
     readonly property RemoteSystemMonitor remoteMonitor: {
         const context = projectPath.length > 0 ? WorkspaceController.remoteContextForScope(projectPath) : null
         return context ? context.systemMonitor : null
@@ -103,6 +114,14 @@ Item {
 
     function activateThis() {
         WorkspaceController.focusTile(root.tileId)
+    }
+
+    function openDiffSourceFile(relativePath: string, line: int, column: int): void {
+        if (!relativePath || root.projectPath.length === 0)
+            return
+        const baseRoot = root.projectGit && root.projectGit.repositoryRoot.length > 0
+                         ? root.projectGit.repositoryRoot : root.projectPath
+        WorkspaceController.openFile(root.projectPath, baseRoot + "/" + relativePath, line, column)
     }
 
     onWindowFocusItemChanged: {
@@ -165,25 +184,30 @@ Item {
         z: root.layerBody
         clip: true
         spacing: 0
+        opacity: root.lifted ? Theme.liftedTileOpacity : 1
+        Behavior on opacity {
+            enabled: root.liftAnimated
+            NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutCubic }
+        }
 
         PaneHeader {
             id: header
             Layout.fillWidth: true
-            Layout.preferredHeight: root.tileRow === 0 && root.hostWindow && root.hostWindow.topBarHeight > 0
+            Layout.preferredHeight: root.touchesTop && root.hostWindow && root.hostWindow.topBarHeight > 0
                                     ? root.hostWindow.topBarHeight : Theme.paneHeaderH
-            leadingInset: root.tileZone === "center" && root.tileRow === 0 && root.tileColumn === 0
+            leadingInset: root.tileZone === "center" && root.touchesTop && root.touchesLeft
                           && root.hostWindow ? root.hostWindow.topLeftInset : 0
-            trailingInset: root.tileZone === "center" && root.tileRow === 0 && root.isRightmostCenterColumn
+            trailingInset: root.tileZone === "center" && root.touchesTop && root.isRightmostCenterColumn
                            && WorkspaceLayout.rightWidth <= 0 && root.hostWindow
                            ? root.hostWindow.topRightInset : 0
             visible: root.hasPaneHeader
             dragEnabled: root.tileZone === "center"
 
             onPressed: root.activateThis()
-            onDragBegan: pos => root.dragBegan(pos)
+            onDragStarted: (pos, pressPos) => root.dragStarted(pos, pressPos)
             onDragMoved: pos => root.dragMoved(pos)
-            onDragEnded: pos => root.dragEnded(pos)
-            onDragCanceled: { }
+            onDragReleased: pos => root.dragReleased(pos)
+            onDragCanceled: root.dragCanceled()
 
             leading: Loader {
                 anchors.fill: parent
@@ -231,6 +255,28 @@ Item {
         }
     }
 
+    CrispSurface {
+        anchors.fill: parent
+        anchors.margins: Theme.spaceSm + Theme.thumbInset
+        z: root.layerSeam + 1
+        visible: opacity > 0
+        opacity: root.lifted ? 1 : 0
+        devicePixelRatio: root.renderDpr
+        radius: Theme.radiusMd
+        fillEnabled: root.liftHovered
+        fillTopColor: Theme.dragOriginFill
+        fillMiddleColor: fillTopColor
+        fillBottomColor: fillTopColor
+        strokeEnabled: true
+        strokeWidthPx: Math.max(1, Math.round(root.renderDpr))
+        strokeColor: root.liftHovered ? Theme.dropTargetStroke : Theme.dragPlaceholderStroke
+        shadowEnabled: false
+        Behavior on opacity {
+            enabled: root.liftAnimated
+            NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutCubic }
+        }
+    }
+
     Component {
         id: terminalHeader
         TerminalHeaderRow {
@@ -273,6 +319,11 @@ Item {
             activeIndex: root.editorDocuments ? root.editorDocuments.activeIndex : -1
             activeMarkdown: root.editorDocuments ? root.editorDocuments.activeMarkdown : false
             activeModified: root.editorDocuments ? root.editorDocuments.activeModified : false
+            activeIsDiff: root.editorDocuments ? root.editorDocuments.activeIsDiff : false
+            activeDiffCanOpenFile: Boolean(root.editorDocuments && root.editorDocuments.activeIsDiff
+                                           && root.editorDocuments.activeDiffScope === "changes"
+                                           && root.editorDocuments.activeDiffStatus !== "deleted")
+            diffMode: root.diffMode
             focused: root.isFocused
             editingMarkdown: root.editingMarkdown
             findShortcut: Shortcuts.nativeText("editor.find")
@@ -307,6 +358,15 @@ Item {
                 if (root.editorDocuments)
                     root.editorDocuments.saveActiveDocument()
             }
+            onDiffModePicked: mode => {
+                root.activateThis()
+                root.diffMode = mode
+            }
+            onOpenDiffFileRequested: {
+                root.activateThis()
+                if (root.editorDocuments && root.editorDocuments.activeIsDiff)
+                    root.openDiffSourceFile(root.editorDocuments.activeDiffFilePath, 1, 1)
+            }
         }
     }
     Component {
@@ -335,10 +395,14 @@ Item {
             documentManager: root.editorDocuments
             gitRepository: root.projectGit
             editingMarkdown: root.editingMarkdown
+            diffMode: root.diffMode
             backgroundEnabled: true
             resizeDeferred: root.effectiveResizeDeferred
             onFileLinkActivated: function(target) {
                 WorkspaceController.openFileUrl(root.projectPath, target)
+            }
+            onOpenFileRequested: (path, line, column) => {
+                root.openDiffSourceFile(path, line, column)
             }
             Connections {
                 target: root
