@@ -10,8 +10,9 @@ elseif(NOT WIN32)
     message(FATAL_ERROR "SpanTui builds on Windows and macOS only.")
 endif()
 
+option(SPANTUI_DISABLE_SCCACHE "Disable sccache even when found on PATH" OFF)
 find_program(SPANTUI_SCCACHE_EXECUTABLE NAMES sccache)
-if(SPANTUI_SCCACHE_EXECUTABLE)
+if(SPANTUI_SCCACHE_EXECUTABLE AND NOT SPANTUI_DISABLE_SCCACHE)
     if("$ENV{SPANTUI_SCCACHE}" STREQUAL "external")
         set(CMAKE_C_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
         set(CMAKE_CXX_COMPILER_LAUNCHER "${SPANTUI_SCCACHE_EXECUTABLE}")
@@ -104,13 +105,20 @@ if(SPANTUI_LINKER)
     message(STATUS "Linker: ${SPANTUI_LINKER}")
 endif()
 
-# OFF compiles without debug info (-g0 overrides the build type's -g), for
-# builds nobody debugs. The build scripts pass it from SPANTUI_DEBUG_INFO.
-option(SPANTUI_DEBUG_INFO "Keep the build type's debug info (OFF: -g0)" ON)
-if(NOT SPANTUI_DEBUG_INFO)
+# Debug info mode: ON (full -g), MINIMAL (-g1 line tables), or OFF (-g0).
+set(SPANTUI_DEBUG_INFO "ON" CACHE STRING "Debug info level: ON, MINIMAL (-g1), or OFF (-g0)")
+string(TOUPPER "${SPANTUI_DEBUG_INFO}" _spantui_debug_info_upper)
+if(_spantui_debug_info_upper STREQUAL "OFF" OR _spantui_debug_info_upper STREQUAL "0" OR _spantui_debug_info_upper STREQUAL "FALSE")
     add_compile_options(-g0)
-    message(STATUS "Debug info: off")
+    message(STATUS "Debug info: off (-g0)")
+elseif(_spantui_debug_info_upper STREQUAL "MINIMAL" OR _spantui_debug_info_upper STREQUAL "G1")
+    add_compile_options(-g1)
+    message(STATUS "Debug info: minimal (-g1)")
 endif()
+
+# OFF passes NO_CACHEGEN to qt_add_qml_module, skipping 136 QML->C++ builds for
+# rapid local Debug iteration; Release, package, and CI enforce ON.
+option(SPANTUI_QML_CACHEGEN "Precompile QML files to C++ via qmlcachegen" ON)
 
 # ON instruments every target with gcov counters (MinGW --coverage) for
 # `dev test --coverage`, which builds it in its own tree (build.md). Counters
@@ -271,9 +279,16 @@ if(WIN32)
     add_dependencies(SpanTui SpanTui-shell-extension)
 endif()
 
+set(_spantui_qml_cachegen_arg "")
+if(NOT SPANTUI_QML_CACHEGEN)
+    set(_spantui_qml_cachegen_arg NO_CACHEGEN)
+    message(STATUS "QML cachegen: off (fast local QML iteration)")
+endif()
+
 qt_add_qml_module(SpanTui
     URI SpanTui
     VERSION 1.0
+    ${_spantui_qml_cachegen_arg}
     # C++ types derive from QQuickItem and take QFont: without QtQuick the
     # QML compiler cannot resolve them and interprets those bindings.
     DEPENDENCIES QtQuick
@@ -426,7 +441,7 @@ add_custom_command(TARGET SpanTui POST_BUILD
 
 # Bundled Span Mono (terminal/editor), Span Sans (UI) and Span Symbols (Nerd
 # icon fallback) faces, registered by main.cpp. Rebuilt by
-# tools/fonts/build-fonts.ps1. Tests that need the faces embed the same
+# `python dev.py vendor fonts`. Tests that need the faces embed the same
 # resource rather than reading the checkout by an absolute path.
 file(GLOB SPAN_FONT_FILES CONFIGURE_DEPENDS
     assets/fonts/Span*.ttf assets/fonts/SpanFonts-LICENSE-*.txt)
@@ -619,7 +634,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         EXTRA "GIT_CEILING_DIRECTORIES=set:${SPANTUI_TEST_DEV_DIR}")
 endif()
 
-# CTest runs product tests only; static checks run in `dev.bat check`.
+# CTest runs product tests only; static checks run in `python dev.py check`.
 spantui_add_library_test(core_unit_tests
     tests/core/core_unit_tests_main.cpp
     LIBS SpanCore Qt6::Sql

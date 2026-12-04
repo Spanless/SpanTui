@@ -23,7 +23,7 @@ SettingsSection {
 
     SettingRow {
         title: qsTr("Local build folder")
-        description: qsTr("The folder that holds the version folders of dev.bat package, such as target\\release or span-tui under the artifact root. SpanTui takes the newest version in it and, when it is newer, runs its installer.")
+        description: qsTr("The folder that holds the version folders of python dev.py package, such as target\\release or span-tui under the artifact root. SpanTui takes the newest version in it and, when it is newer, runs its installer.")
         hint: AppUpdate.localSourceEnabled && AppUpdate.localSourcePath.length === 0
               ? qsTr("Choose a folder to enable local updates")
               : ""

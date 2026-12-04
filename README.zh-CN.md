@@ -67,45 +67,28 @@ SpanTui 是一款基于 **Qt 6**、**C++17**、**QML** 与 **libghostty-vt** 构
 
 ## 从源码构建
 
-### Windows（MinGW + Qt 6.12）
+### Windows 与 macOS（统一 `dev.py` 入口）
 
 依赖环境：
-- **Qt 6.12.x** MinGW 64-bit 套件，需包含 **Qt Shader Tools** 与 **Qt SVG**
-- **MinGW 13.1**（64-bit）、**CMake ≥ 3.22**、**Ninja**（均可在 Qt 安装器的 Tools 中勾选）
-- **Inno Setup 6** 与 **Windows SDK** *（仅制作安装程序时需要）*
+- **Python 3.10+**（纯标准库，零第三方依赖）
+- **Qt 6.12.x**（需包含 **Qt Shader Tools** 与 **Qt SVG**）
+- **CMake ≥ 3.22**、**Ninja**
+- **Windows**：**MinGW 13.1**（64-bit）；**Inno Setup 6** 与 **Windows SDK** *（仅制作安装程序时需要）*
+- **macOS（Apple Silicon）**：**Xcode Command Line Tools**（AppleClang）；**Zig** *（可选：自动编译并缓存 `libghostty-vt.a` 到 `target/vendor/`，或通过 `SPANTUI_LIBGHOSTTY_VT_LIBRARY` 指定）*
 
-Qt 位于 `<盘符>:\Qt` 或在 `PATH` 上时脚本会自动探测（可用 `dev.bat doctor` 核查）；否则复制 `.env.example` 为 `.env` 并设置 `SPANTUI_QT_SDK_ROOT`（或逐项覆盖工具路径），详见 [开发、测试与发布](docs/dev.md)。构建树与打包制品默认落在已忽略的 `target\`，开发数据与测试临时目录隔离在 `.dev\`。
-
-```cmd
-dev.bat build                    :: 增量构建开发版 -> target\build\SpanTui-test.exe
-start.bat                        :: 构建并启动开发版
-dev.bat test -R terminal         :: 构建并运行匹配正则的测试
-dev.bat check                    :: 运行全套静态检查（样式、格式、翻译、图标、卫生）
-package.bat                      :: 在 target\release\<版本>\ 生成便携版与安装程序
-dev.bat clean                    :: 清空 .dev\（开发数据与测试临时文件）
-```
-
-`src/terminal/vendor/conpty/x64/` 中捆绑的 ConPTY 可通过 `tools/update-conpty.ps1` 从 NuGet 更新。
-
-### macOS（Apple Silicon + Qt 6.12）
-
-依赖环境：
-- **Xcode Command Line Tools**（AppleClang）、**CMake ≥ 3.22**、**Ninja**
-- **Qt 6.12.x**，需包含 **Qt Shader Tools** 与 **Qt SVG**
-- 预编译的 `aarch64-macos` `libghostty-vt.a`（构建方式见 [docs/legal/libghostty-vt.md](docs/legal/libghostty-vt.md)）
+支持**零配置开箱即用**（`python dev.py doctor` 核查自动探测结果与生效调优项），构建树、缓存与开发数据默认隔离在已忽略的 `target/` 与 `.dev/`；如需自定义路径或调优参数，复制 `.env.example` 为 `.env` 即可，详见 [开发、测试与发布](docs/dev.md)。
 
 ```bash
-cmake -S . -B target/build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_PREFIX_PATH=<Qt安装前缀> \
-  -DSPANTUI_LIBGHOSTTY_VT_LIBRARY=<libghostty-vt.a路径>
-
-cmake --build target/build
-ctest --test-dir target/build --output-on-failure
-
-# 打包发布版 .app 与 zip -> target/release/<版本>/macos-arm64/
-tools/package-macos.sh --qt <Qt安装前缀> --ghostty <libghostty-vt.a路径>
+python dev.py doctor             # 核查工具链与本地调优配置
+python dev.py build              # 增量构建开发版 -> target/build/
+python dev.py run                # 构建并启动开发版
+python dev.py test -R terminal   # 构建并运行匹配正则的测试
+python dev.py check              # 运行全套静态检查（文档、布局、卫生、样式、翻译、图标）
+python dev.py package            # 在 target/release/<版本>/ 生成当前平台发行包
+python dev.py clean              # 清空 .dev/（开发数据与测试临时文件）
 ```
+
+第三方依赖与证书维护统一由 `python dev.py vendor <conpty|ghostty|ghostty-macos|fonts|cert>` 执行。
 
 ## 开发文档
 

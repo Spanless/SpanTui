@@ -1,8 +1,9 @@
 #!/bin/sh
 # Opt-in: git config core.hooksPath .githooks
 # Runs the static gate over the staged change (docs/dev.md).
-# A pwsh 7 module path inherited through git would hide Windows PowerShell
-# 5.1's own cmdlets (Get-FileHash); unset, 5.1 builds its default.
-unset PSModulePath
-exec powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass \
-    -File "$(git rev-parse --show-toplevel)/tools/agent-check.ps1" -Staged
+if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+    PY=python3
+else
+    PY=python
+fi
+exec "$PY" "$(git rev-parse --show-toplevel)/dev.py" check --staged
