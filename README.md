@@ -69,45 +69,28 @@ Terminal scrollback is kept only for the current run and is never written to dis
 
 ## Build from Source
 
-### Windows (MinGW + Qt 6.12)
+### Windows & macOS (Unified `dev.py` CLI)
 
 Prerequisites:
-- **Qt 6.12.x** for MinGW 64-bit, including **Qt Shader Tools** and **Qt SVG**
-- **MinGW 13.1** (64-bit), **CMake ≥ 3.22**, and **Ninja** (all available in the Qt installer's Tools section)
-- **Inno Setup 6** and **Windows SDK** *(only for building the installer)*
-
-The build scripts auto-detect Qt under `<drive>:\Qt` or on `PATH` (`dev.bat doctor` verifies discovery). Otherwise copy `.env.example` to `.env` and set `SPANTUI_QT_SDK_ROOT` (or individual tool paths); see [docs/dev.md](docs/dev.md). Build trees and release packages go to the git-ignored `target\` folder; development data and test scratch stay isolated in `.dev\`.
-
-```cmd
-dev.bat build                    :: incremental debug build -> target\build\SpanTui-test.exe
-start.bat                        :: build and launch the development build
-dev.bat test -R terminal         :: build and run matching tests
-dev.bat check                    :: run static checks (style, format, translations, icons, hygiene)
-package.bat                      :: build portable zip and Setup installer in target\release\<version>\
-dev.bat clean                    :: delete .dev\ (dev data and test scratch)
-```
-
-Bundled ConPTY binaries in `src/terminal/vendor/conpty/x64/` can be refreshed from NuGet with `tools/update-conpty.ps1`.
-
-### macOS (Apple Silicon + Qt 6.12)
-
-Prerequisites:
-- **Xcode Command Line Tools** (AppleClang), **CMake ≥ 3.22**, **Ninja**
+- **Python 3.10+** (standard library only, zero `pip` dependencies)
 - **Qt 6.12.x** with **Qt Shader Tools** and **Qt SVG**
-- Prebuilt `aarch64-macos` `libghostty-vt.a` (build instructions in [docs/legal/libghostty-vt.md](docs/legal/libghostty-vt.md))
+- **CMake ≥ 3.22** and **Ninja**
+- **Windows**: **MinGW 13.1** (64-bit); **Inno Setup 6** & **Windows SDK** *(only for building Setup.exe)*
+- **macOS (Apple Silicon)**: **Xcode Command Line Tools** (AppleClang); **Zig** *(optional: auto-builds and caches `libghostty-vt.a` in `target/vendor/`, or set `SPANTUI_LIBGHOSTTY_VT_LIBRARY`)*
+
+Everything works with **zero configuration** out of the box (`python dev.py doctor` verifies discovery). Build trees, caches, and dev data stay inside the git-ignored `target/` and `.dev/` folders; copy `.env.example` to `.env` to override paths or tune local build options (see [docs/dev.md](docs/dev.md)).
 
 ```bash
-cmake -S . -B target/build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_PREFIX_PATH=<Qt-prefix> \
-  -DSPANTUI_LIBGHOSTTY_VT_LIBRARY=<path/to/libghostty-vt.a>
-
-cmake --build target/build
-ctest --test-dir target/build --output-on-failure
-
-# Release .app + zip -> target/release/<version>/macos-arm64/
-tools/package-macos.sh --qt <Qt-prefix> --ghostty <path/to/libghostty-vt.a>
+python dev.py doctor             # inspect auto-detected toolchain & local speedups
+python dev.py build              # incremental debug build -> target/build/
+python dev.py run                # build and launch the development build
+python dev.py test -R terminal   # build and run matching tests
+python dev.py check              # run all static checks (docs, layout, hygiene, style, i18n, icons)
+python dev.py package            # build Release package in target/release/<version>/
+python dev.py clean              # delete .dev/ (dev data and test scratch)
 ```
+
+Vendored binaries can be maintained via `python dev.py vendor <conpty|ghostty|ghostty-macos|fonts|cert>`.
 
 ## Documentation
 

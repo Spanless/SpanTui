@@ -1,6 +1,6 @@
 """Turn the Geist Mono and Figtree releases into SpanTui's bundled fonts.
 
-Invoked by tools/fonts/build-fonts.ps1. Span Mono (from Geist Mono) and
+Invoked by `python dev.py vendor fonts` (or directly with `--fetch`). Span Mono (from Geist Mono) and
 Span Sans (from Figtree) get every upstream weight, each with an italic;
 every face is renamed into a single family and gets the stylistic sets listed
 in FAMILIES frozen into its cmap, so the alternates show up without OpenType
@@ -12,8 +12,12 @@ instead of being copied into all eighteen Span Mono faces.
 """
 
 import argparse
+import hashlib
 import math
+import shutil
 import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from fontTools import subset
@@ -433,16 +437,96 @@ def build_symbols(source, output, symbols):
     print("%s: %d icons, cell %dx%d" % (output.name, copied, cell.width, cell.height))
 
 
+_PINNED_ARCHIVES = {
+    "geist": (
+        "v1.7.2",
+        "https://github.com/vercel/geist-font/releases/download/v1.7.2/geist-font-v1.7.2.zip",
+        "7fc800d2ac6b92844895196e5041aca55d814c15db70c44f79b3b83ab82b04e2",
+    ),
+    "figtree": (
+        "2.0.3",
+        "https://github.com/erikdkennedy/figtree/archive/refs/tags/v2.0.3.zip",
+        "bfa90c762a2d0a5d6cbeb549f21cb18c9b36047439805a0ad029314bc66a3351",
+    ),
+    "symbols": (
+        "v3.5.1",
+        "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/NerdFontsSymbolsOnly.zip",
+        "fdca3682534f6f65e1ccb2345b0362ccf67d9b8eca7c8025330946e93e2473bc",
+    ),
+}
+
+
+def _fetch_archive(work_dir: Path, url: str, expected_sha256: str, dest: Path) -> None:
+    archive = work_dir / url.rsplit("/", 1)[-1]
+    if not archive.is_file():
+        urllib.request.urlretrieve(url, archive)
+    actual = hashlib.sha256(archive.read_bytes()).hexdigest().lower()
+    if actual != expected_sha256:
+        archive.unlink(missing_ok=True)
+        raise RuntimeError(f"{archive.name} SHA-256 mismatch: {actual}")
+    if dest.exists():
+        shutil.rmtree(dest)
+    with zipfile.ZipFile(archive, "r") as zf:
+        zf.extractall(dest)
+
+
+def _run_fetch_build(repo_root: Path) -> int:
+    work_dir = repo_root / ".dev" / "tmp" / "fontbuild"
+    stage_dir = work_dir / "out"
+    assets_dir = repo_root / "assets" / "fonts"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    geist_dir = work_dir / "geist"
+    figtree_dir = work_dir / "figtree"
+    symbols_dir = work_dir / "nf-symbols"
+    _fetch_archive(work_dir, _PINNED_ARCHIVES["geist"][1], _PINNED_ARCHIVES["geist"][2], geist_dir)
+    _fetch_archive(work_dir, _PINNED_ARCHIVES["figtree"][1], _PINNED_ARCHIVES["figtree"][2], figtree_dir)
+    _fetch_archive(work_dir, _PINNED_ARCHIVES["symbols"][1], _PINNED_ARCHIVES["symbols"][2], symbols_dir)
+
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    figtree_ver = _PINNED_ARCHIVES["figtree"][0]
+    geist_root = geist_dir / "geist-font"
+    figtree_root = figtree_dir / f"figtree-{figtree_ver}"
+    symbols_ttf = symbols_dir / "SymbolsNerdFontMono-Regular.ttf"
+
+    roots = {"mono": geist_root, "sans": figtree_root}
+    for key, family in FAMILIES.items():
+        for style in family.styles:
+            process(roots[key] / (family.source % style), stage_dir / (family.output % style), family)
+    build_symbols(geist_root / SYMBOLS_SOURCE, stage_dir / SYMBOLS_OUTPUT, TTFont(symbols_ttf))
+
+    for old in assets_dir.glob("Span*.ttf"):
+        old.unlink()
+    for ttf in stage_dir.glob("*.ttf"):
+        shutil.copy2(ttf, assets_dir / ttf.name)
+    for old_lic in assets_dir.glob("SpanFonts-LICENSE-*.txt"):
+        old_lic.unlink()
+    shutil.copy2(geist_root / "OFL.txt", assets_dir / "SpanFonts-LICENSE-Geist.txt")
+    shutil.copy2(figtree_root / "OFL.txt", assets_dir / "SpanFonts-LICENSE-Figtree.txt")
+    shutil.copy2(symbols_dir / "LICENSE", assets_dir / "SpanFonts-LICENSE-NerdFonts.txt")
+    print(f"Span fonts written to {assets_dir}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--geist", required=True, type=Path,
+    parser.add_argument("--fetch", action="store_true",
+                        help="download pinned upstream archives and update assets/fonts/")
+    parser.add_argument("--geist", type=Path,
                         help="the geist-font directory of the Geist release")
-    parser.add_argument("--figtree", required=True, type=Path,
+    parser.add_argument("--figtree", type=Path,
                         help="the root directory of the Figtree release")
-    parser.add_argument("--symbols", required=True, type=Path,
+    parser.add_argument("--symbols", type=Path,
                         help="SymbolsNerdFontMono-Regular.ttf")
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.fetch:
+        return _run_fetch_build(Path(__file__).resolve().parents[2])
+    if not (args.geist and args.figtree and args.symbols and args.output):
+        parser.error("either pass --fetch or all of --geist, --figtree, --symbols, --output")
     args.output.mkdir(parents=True, exist_ok=True)
     roots = {"mono": args.geist, "sans": args.figtree}
     for key, family in FAMILIES.items():

@@ -368,8 +368,8 @@
         <translation>C:\…\target\release</translation>
     </message>
     <message>
-        <source>The folder that holds the version folders of dev.bat package, such as target\release or span-tui under the artifact root. SpanTui takes the newest version in it and, when it is newer, runs its installer.</source>
-        <translation>存放 dev.bat package 各版本文件夹的上级文件夹，例如 target\release 或制品根目录下的 span-tui。SpanTui 取其中最新的版本，比当前版本新时运行它的安装程序。</translation>
+        <source>The folder that holds the version folders of python dev.py package, such as target\release or span-tui under the artifact root. SpanTui takes the newest version in it and, when it is newer, runs its installer.</source>
+        <translation>存放 python dev.py package 各版本文件夹的上级文件夹，例如 target\release 或制品根目录下的 span-tui。SpanTui 取其中最新的版本，比当前版本新时运行它的安装程序。</translation>
     </message>
     <message>
         <source>When enabled, SpanTui only looks for new versions in the local build folder below and ignores GitHub releases.</source>

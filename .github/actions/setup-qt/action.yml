@@ -73,7 +73,7 @@ runs:
         path: ${{ steps.versions.outputs.dir }}
         key: ${{ steps.versions.outputs.key }}
 
-    # Windows: tools/toolchain.ps1 discovers <root>\<qt>\mingw_64 and
+    # Windows: tools/devtool/platform/windows.py discovers <root>\<qt>\mingw_64 and
     # <root>\Tools\mingw*_64; CMake and Ninja come from the runner PATH.
     # macOS: the one kit under <root>/<qt>/ (aqtinstall names it macos).
     # The Qt install leaves aqtinstall.log in the checkout, which the layout
