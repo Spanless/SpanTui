@@ -1,6 +1,6 @@
 #pragma once
 
-#include "workspace/tile_grid.h"
+#include "workspace/layout_tree.h"
 #include "workspace/workspace_constants.h"
 
 #include <QString>
@@ -9,8 +9,7 @@
 namespace span::workspace {
 
 struct LayoutGeometry {
-    QVector<int> columnWidths;
-    QVector<qreal> rowRatios;
+    LayoutNode center;
     int leftWidthStored = kMinLeftWidth;
     bool leftCollapsed = false;
     int rightWidthStored = kDefaultRightWidth;

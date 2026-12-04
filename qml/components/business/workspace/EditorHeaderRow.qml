@@ -12,6 +12,9 @@ RowLayout {
     property int activeIndex: -1
     property bool activeMarkdown: false
     property bool activeModified: false
+    property bool activeIsDiff: false
+    property bool activeDiffCanOpenFile: false
+    property string diffMode: "split"
     property bool focused: false
     property bool editingMarkdown: false
     property string findShortcut: ""
@@ -24,11 +27,13 @@ RowLayout {
     signal editingMarkdownToggled()
     signal findRequested()
     signal saveRequested()
+    signal diffModePicked(string mode)
+    signal openDiffFileRequested()
 
     spacing: Theme.spaceSm
 
     readonly property bool hasDocuments: count > 0
-    readonly property bool codeControlsShown: hasDocuments && (!activeMarkdown || editingMarkdown)
+    readonly property bool codeControlsShown: hasDocuments && !activeIsDiff && (!activeMarkdown || editingMarkdown)
     readonly property real tabInset: Theme.spaceMd
     readonly property real minDragGap: Theme.sizeLg
     readonly property real edgeFadeWidth: Theme.spaceLg
@@ -128,10 +133,29 @@ RowLayout {
                     required missing
                     required externalConflict
                     required gitStatus
+                    required isDiff
                     required property bool modified
+                    required property string diffScope
+                    required property string diffCommit
+                    required property string diffFilePath
+                    required property string diffOldPath
                     height: tabRow.height
                     text: name
-                    tip: path
+                    diffBadge: !documentTab.isDiff ? ""
+                             : documentTab.diffScope === "commit" ? documentTab.diffCommit.substring(0, 7)
+                             : qsTr("Diff")
+                    diffBadgeMonospace: documentTab.isDiff && documentTab.diffScope === "commit"
+                    tip: {
+                        if (!documentTab.isDiff)
+                            return path
+                        const target = documentTab.diffOldPath.length > 0
+                                       && documentTab.diffOldPath !== documentTab.diffFilePath
+                                     ? documentTab.diffOldPath + " → " + documentTab.diffFilePath
+                                     : documentTab.diffFilePath
+                        return documentTab.diffScope === "commit"
+                               ? target + " · " + documentTab.diffCommit.substring(0, 7)
+                               : target + " · " + qsTr("Working tree")
+                    }
                     unsaved: documentTab.modified
                     active: documentTab.index === root.activeIndex
                     paneFocused: root.focused
@@ -192,8 +216,27 @@ RowLayout {
         Layout.alignment: Qt.AlignVCenter
         spacing: Theme.spaceSm
 
+        SegmentedControl {
+            visible: root.activeIsDiff
+            anchors.verticalCenter: parent.verticalCenter
+            size: "sm"
+            model: [
+                { key: "unified", iconName: "diff-unified", tip: qsTr("Unified diff") },
+                { key: "split", iconName: "diff-split", tip: qsTr("Side-by-side diff") }
+            ]
+            current: root.diffMode
+            onPicked: key => root.diffModePicked(String(key))
+        }
         ChromeButton {
-            visible: root.activeMarkdown
+            visible: root.activeIsDiff && root.activeDiffCanOpenFile
+            size: "sm"
+            kind: "ghost"
+            iconName: "file"
+            tip: qsTr("Open file")
+            onClicked: root.openDiffFileRequested()
+        }
+        ChromeButton {
+            visible: !root.activeIsDiff && root.activeMarkdown
             size: "sm"
             kind: root.editingMarkdown ? "selected" : "ghost"
             iconName: root.editingMarkdown ? "file" : "code"
@@ -209,7 +252,7 @@ RowLayout {
             onClicked: root.findRequested()
         }
         ChromeButton {
-            visible: root.activeModified
+            visible: !root.activeIsDiff && root.activeModified
             size: "sm"
             kind: "secondary"
             iconName: "check"

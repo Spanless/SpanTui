@@ -93,7 +93,13 @@ void DocumentManager::flush() {
     const QString proj = m_ownerProjectPath.isEmpty() ? QStringLiteral("") : m_ownerProjectPath;
     const QString tile = m_ownerTileId.isEmpty() ? QStringLiteral("") : m_ownerTileId;
 
-    if (m_documents.isEmpty()) {
+    QVector<int> persistedRows;
+    persistedRows.reserve(m_documents.size());
+    for (int i = 0; i < m_documents.size(); ++i) {
+        if (!m_documents.at(i).isDiff) persistedRows.push_back(i);
+    }
+
+    if (persistedRows.isEmpty()) {
         QSqlQuery clear(db);
         clear.prepare(QStringLiteral(
             "delete from document_tabs where ifnull(owner_project,'')=? and ifnull(owner_tile,'')=?"));
@@ -107,7 +113,7 @@ void DocumentManager::flush() {
     } else {
         QSqlQuery prune(db);
         QStringList placeholders;
-        for (int i = 0; i < m_documents.size(); ++i) {
+        for (int i = 0; i < persistedRows.size(); ++i) {
             placeholders.push_back(QStringLiteral("?"));
         }
         prune.prepare(QStringLiteral(
@@ -115,8 +121,8 @@ void DocumentManager::flush() {
             + placeholders.join(QLatin1Char(',')) + QStringLiteral(")"));
         prune.addBindValue(proj);
         prune.addBindValue(tile);
-        for (const auto &d : m_documents) {
-            prune.addBindValue(d.path);
+        for (int row : persistedRows) {
+            prune.addBindValue(m_documents.at(row).path);
         }
         if (!prune.exec()) {
             db.rollback();
@@ -137,13 +143,14 @@ void DocumentManager::flush() {
             "disk_mtime=excluded.disk_mtime, "
             "utf8_bom=excluded.utf8_bom"));
 
-        for (int i = 0; i < m_documents.size(); ++i) {
-            const auto &d = m_documents.at(i);
+        for (int order = 0; order < persistedRows.size(); ++order) {
+            const int row = persistedRows.at(order);
+            const auto &d = m_documents.at(row);
             upsert.bindValue(0, d.path);
             upsert.bindValue(1, d.name);
             upsert.bindValue(2, d.cursor);
-            upsert.bindValue(3, i);
-            upsert.bindValue(4, i == m_activeIndex);
+            upsert.bindValue(3, order);
+            upsert.bindValue(4, row == m_activeIndex);
             upsert.bindValue(5, d.diskMtime);
             upsert.bindValue(6, d.utf8Bom);
             upsert.bindValue(7, proj);

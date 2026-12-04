@@ -5,17 +5,15 @@ QtObject {
     id: seams
 
     required property Item canvas
-    required property QtObject geometry
 
     property bool seamDragging: false
     property string seamKind: ""
-    property int seamIndex: 0
     property real previewLeftWidth: 0
     property real previewRightWidth: 0
-    property var previewColumnWidths: []
-    property real previewRowRatio: 0.5
+    property var centerSeam: null
+    property real previewCenterPosition: 0
+    property bool previewLineVertical: true
     property real seamStartValue: 0
-    property var seamStartWidths: []
     property real previewLineX: 0
     property real previewLineY: 0
     property real previewLineLength: 0
@@ -75,59 +73,31 @@ QtObject {
         endSeam()
     }
 
-    function beginColumnSeam(index) {
-        beginSeam("column")
-        seamIndex = index
-        seamStartWidths = geometry.copyWidths()
-        seamStartValue = Number(seamStartWidths[index] || 0)
-        updateColumnPreview(0)
+    function beginCenterSeam(seam) {
+        beginSeam("center")
+        centerSeam = seam
+        seamStartValue = Number(seam.position)
+        updateCenterPreview(0)
     }
 
-    function updateColumnPreview(delta) {
-        const desired = Math.round(seamStartValue + delta)
-        const clamped = WorkspaceLayout.clampedCenterColumnWidth(seamIndex, desired)
-        const widths = []
-        for (let i = 0; i < seamStartWidths.length; ++i)
-            widths.push(Number(seamStartWidths[i]))
-        if (seamIndex + 1 < widths.length) {
-            const pair = Number(seamStartWidths[seamIndex])
-                        + Number(seamStartWidths[seamIndex + 1])
-            widths[seamIndex] = clamped
-            widths[seamIndex + 1] = pair - clamped
-        }
-        previewColumnWidths = widths
-        previewLineX = geometry.seamXAfterColumn(seamIndex, widths)
-        previewLineY = canvas.islandY
-        previewLineLength = canvas.islandH
-    }
-
-    function commitColumnSeam() {
-        if (!seamDragging || seamKind !== "column")
+    function updateCenterPreview(delta) {
+        const seam = centerSeam
+        if (!seam)
             return
-        WorkspaceLayout.setCenterColumnWidth(
-                    seamIndex, Math.round(Number(previewColumnWidths[seamIndex])))
-        endSeam()
+        const position = Math.round(Math.max(Number(seam.minPosition),
+                                             Math.min(Number(seam.maxPosition), seamStartValue + delta)))
+        previewCenterPosition = position
+        previewLineVertical = Boolean(seam.vertical)
+        previewLineX = canvas.islandX + (previewLineVertical ? position : Number(seam.x))
+        previewLineY = canvas.islandY + (previewLineVertical ? Number(seam.y) : position)
+        previewLineLength = Number(seam.length)
     }
 
-    function beginRowSeam(column) {
-        beginSeam("row")
-        seamIndex = column
-        seamStartValue = geometry.columnRowRatio(column)
-        updateRowPreview(0)
-    }
-
-    function updateRowPreview(delta) {
-        const h = Math.max(1, canvas.islandH)
-        previewRowRatio = WorkspaceLayout.clampedCenterRowRatio(seamStartValue + delta / h)
-        previewLineX = canvas.islandX + geometry.columnX(seamIndex)
-        previewLineY = canvas.islandY + h * previewRowRatio
-        previewLineLength = geometry.filledColumnWidth(seamIndex)
-    }
-
-    function commitRowSeam() {
-        if (!seamDragging || seamKind !== "row")
+    function commitCenterSeam() {
+        if (!seamDragging || seamKind !== "center" || !centerSeam)
             return
-        WorkspaceLayout.setCenterRowRatio(seamIndex, previewRowRatio)
+        WorkspaceLayout.setCenterSeam(String(centerSeam.path), Number(centerSeam.index), previewCenterPosition)
+        centerSeam = null
         endSeam()
     }
 }

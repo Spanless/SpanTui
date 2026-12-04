@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -109,9 +110,20 @@ void DocumentManager::setGitStatusResolver(GitStatusResolver resolver)
     refreshGitStatuses();
 }
 
+void DocumentManager::setDiffGitStatusResolver(DiffGitStatusResolver resolver)
+{
+    m_diffGitStatusResolver = std::move(resolver);
+    refreshGitStatuses();
+}
+
 void DocumentManager::refreshGitStatuses()
 {
-    if (!m_documents.isEmpty()) emit dataChanged(index(0), index(int(m_documents.size()) - 1), {GitStatusRole});
+    if (!m_documents.isEmpty()) {
+        emit dataChanged(index(0), index(int(m_documents.size()) - 1), {GitStatusRole, DiffStatusRole});
+    }
+    if (activeIsDiff()) {
+        emit activeDocumentChanged();
+    }
 }
 
 DocumentManager::~DocumentManager() {
@@ -138,7 +150,13 @@ QVariant DocumentManager::data(const QModelIndex &index, int role) const {
     case MissingRole: return document.missing;
     case ModifiedRole: return document.modified;
     case ConflictRole: return document.externalConflict;
-    case GitStatusRole: return m_gitStatusResolver ? m_gitStatusResolver(document.path) : QString();
+    case GitStatusRole: return resolvedGitStatus(document);
+    case IsDiffRole: return document.isDiff;
+    case DiffScopeRole: return document.diffScope;
+    case DiffCommitRole: return document.diffCommit;
+    case DiffFilePathRole: return document.diffFilePath;
+    case DiffOldPathRole: return document.diffOldPath;
+    case DiffStatusRole: return document.isDiff ? resolvedGitStatus(document) : QString();
     default: return {};
     }
 }
@@ -149,7 +167,13 @@ QHash<int, QByteArray> DocumentManager::roleNames() const {
             {MissingRole, "missing"},
             {ModifiedRole, "modified"},
             {ConflictRole, "externalConflict"},
-            {GitStatusRole, "gitStatus"}};
+            {GitStatusRole, "gitStatus"},
+            {IsDiffRole, "isDiff"},
+            {DiffScopeRole, "diffScope"},
+            {DiffCommitRole, "diffCommit"},
+            {DiffFilePathRole, "diffFilePath"},
+            {DiffOldPathRole, "diffOldPath"},
+            {DiffStatusRole, "diffStatus"}};
 }
 
 bool DocumentManager::initialize(const QString &databasePath) {
@@ -189,6 +213,7 @@ QString DocumentManager::activeRelativePath() const
 {
     const auto *d = activeDocument();
     if (!d) return {};
+    if (d->isDiff) return d->diffFilePath;
     if (!m_ownerProjectPath.isEmpty()) {
         const QString relative = QDir::fromNativeSeparators(QDir(m_ownerProjectPath).relativeFilePath(d->path));
         if (!relative.isEmpty() && relative != QLatin1String("..") && !relative.startsWith(QStringLiteral("../"))) {
@@ -225,6 +250,36 @@ int DocumentManager::activeContentRevision() const
     const auto *d = activeDocument();
     return d ? d->contentRevision : 0;
 }
+bool DocumentManager::activeIsDiff() const
+{
+    const auto *d = activeDocument();
+    return d && d->isDiff;
+}
+QString DocumentManager::activeDiffScope() const
+{
+    const auto *d = activeDocument();
+    return d ? d->diffScope : QString();
+}
+QString DocumentManager::activeDiffCommit() const
+{
+    const auto *d = activeDocument();
+    return d ? d->diffCommit : QString();
+}
+QString DocumentManager::activeDiffFilePath() const
+{
+    const auto *d = activeDocument();
+    return d ? d->diffFilePath : QString();
+}
+QString DocumentManager::activeDiffOldPath() const
+{
+    const auto *d = activeDocument();
+    return d ? d->diffOldPath : QString();
+}
+QString DocumentManager::activeDiffStatus() const
+{
+    const auto *d = activeDocument();
+    return d ? resolvedGitStatus(*d) : QString();
+}
 
 int DocumentManager::indexForCanonicalPath(const QString &path) const
 {
@@ -233,12 +288,41 @@ int DocumentManager::indexForCanonicalPath(const QString &path) const
         canonical = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
     }
     for (int i = 0; i < m_documents.size(); ++i) {
+        if (m_documents.at(i).isDiff) continue;
         if (QDir::cleanPath(m_documents.at(i).path)
                 .compare(canonical, Qt::CaseInsensitive) == 0) {
             return i;
         }
     }
     return -1;
+}
+
+int DocumentManager::indexForDiff(const QString &scope, const QString &commitHash, const QString &filePath) const
+{
+    const QString normalizedFile = normalizedRelativeDiffPath(filePath);
+    if (normalizedFile.isEmpty()) return -1;
+    const QString effectiveCommit = scope == QLatin1String("commit") ? commitHash.trimmed() : QString();
+    for (int i = 0; i < m_documents.size(); ++i) {
+        const Document &doc = m_documents.at(i);
+        if (doc.isDiff && doc.diffScope == scope && doc.diffCommit == effectiveCommit
+            && doc.diffFilePath == normalizedFile) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+QString DocumentManager::resolvedGitStatus(const Document &document) const
+{
+    if (!document.isDiff) {
+        return m_gitStatusResolver ? m_gitStatusResolver(document.path) : QString();
+    }
+    if (document.diffScope == QLatin1String("changes") && m_diffGitStatusResolver) {
+        if (const std::optional<QString> live = m_diffGitStatusResolver(document.diffFilePath)) {
+            return *live;
+        }
+    }
+    return document.diffStatus;
 }
 
 QString DocumentManager::textAt(int index) const {
@@ -265,18 +349,41 @@ int DocumentManager::contentRevisionAt(int index) const
 
 QString DocumentManager::gitStatusAt(int index) const
 {
-    if (index < 0 || index >= m_documents.size() || !m_gitStatusResolver) return {};
-    return m_gitStatusResolver(m_documents.at(index).path);
+    if (index < 0 || index >= m_documents.size()) return {};
+    return resolvedGitStatus(m_documents.at(index));
 }
 QUrl DocumentManager::activeBaseUrl() const {
     const auto *d = activeDocument();
-    return d ? QUrl::fromLocalFile(QFileInfo(d->path).absolutePath() + QDir::separator()) : QUrl();
+    return (d && !d->isDiff) ? QUrl::fromLocalFile(QFileInfo(d->path).absolutePath() + QDir::separator()) : QUrl();
 }
 
 QString DocumentManager::normalizedPath(const QString &path) {
     QFileInfo info(path);
     const QString result = info.exists() ? info.canonicalFilePath() : info.absoluteFilePath();
     return QDir::fromNativeSeparators(QDir::cleanPath(result));
+}
+
+QString DocumentManager::normalizedRelativeDiffPath(const QString &path)
+{
+    QString normalized = QDir::fromNativeSeparators(path.trimmed());
+    if (normalized.isEmpty() || normalized.contains(QLatin1Char('\0')) || normalized.startsWith(QLatin1Char('/'))) {
+        return {};
+    }
+    if (normalized.size() >= 2 && normalized.at(1) == QLatin1Char(':')) {
+        return {};
+    }
+    normalized = QDir::cleanPath(normalized);
+    if (normalized.isEmpty() || normalized == QLatin1String(".") || normalized == QLatin1String("..")
+        || normalized.startsWith(QStringLiteral("../")) || QFileInfo(normalized).isAbsolute()) {
+        return {};
+    }
+    return normalized;
+}
+
+bool DocumentManager::isSafeCommitId(const QString &hash)
+{
+    static const QRegularExpression re(QStringLiteral("^[0-9a-fA-F]{7,64}$"));
+    return re.match(hash).hasMatch();
 }
 
 void DocumentManager::normalizeLineEndings(QString &text) {
@@ -365,6 +472,7 @@ void DocumentManager::readDocumentAsync(qulonglong documentId, const QString &pa
 int DocumentManager::indexForPath(const QString &path) const {
     const QString normalized = normalizedPath(path);
     for (int i = 0; i < m_documents.size(); ++i) {
+        if (m_documents.at(i).isDiff) continue;
         if (QString::compare(m_documents.at(i).path, normalized, Qt::CaseInsensitive) == 0) return i;
     }
     return -1;
@@ -479,6 +587,66 @@ bool DocumentManager::openFileAt(const QString &path, int oneBasedLine, int oneB
     return true;
 }
 
+bool DocumentManager::openDiff(const QString &scope, const QString &commitHash, const QString &filePath,
+                               const QString &oldPath, const QString &status)
+{
+    const bool isCommit = scope == QLatin1String("commit");
+    if (!isCommit && scope != QLatin1String("changes")) return false;
+    const QString effectiveCommit = isCommit ? commitHash.trimmed() : QString();
+    if (isCommit && !isSafeCommitId(effectiveCommit)) return false;
+    const QString normalizedFile = normalizedRelativeDiffPath(filePath);
+    if (normalizedFile.isEmpty()) return false;
+    QString normalizedOld;
+    if (!oldPath.trimmed().isEmpty()) {
+        normalizedOld = normalizedRelativeDiffPath(oldPath);
+        if (normalizedOld.isEmpty()) return false;
+        if (normalizedOld == normalizedFile) normalizedOld.clear();
+    }
+
+    const int existing = indexForDiff(scope, effectiveCommit, normalizedFile);
+    if (existing >= 0) {
+        Document &doc = m_documents[existing];
+        QVector<int> roles;
+        if (!normalizedOld.isEmpty() && doc.diffOldPath != normalizedOld) {
+            doc.diffOldPath = normalizedOld;
+            roles.push_back(DiffOldPathRole);
+        }
+        if (!status.isEmpty() && doc.diffStatus != status) {
+            doc.diffStatus = status;
+            roles.push_back(DiffStatusRole);
+            roles.push_back(GitStatusRole);
+        }
+        if (!roles.isEmpty()) {
+            notifyDocument(existing, roles);
+            if (existing == m_activeIndex) emit activeDocumentChanged();
+        }
+        if (existing == m_activeIndex) {
+            emit documentActivated();
+        } else {
+            activate(existing);
+        }
+        return true;
+    }
+
+    const int row = m_documents.size();
+    beginInsertRows({}, row, row);
+    Document document;
+    document.id = m_nextDocumentId++;
+    document.isDiff = true;
+    document.path = normalizedFile;
+    document.name = QFileInfo(normalizedFile).fileName();
+    document.diffScope = scope;
+    document.diffCommit = effectiveCommit;
+    document.diffFilePath = normalizedFile;
+    document.diffOldPath = normalizedOld;
+    document.diffStatus = status.isEmpty() ? QStringLiteral("modified") : status;
+    m_documents.push_back(std::move(document));
+    endInsertRows();
+    emit countChanged();
+    activate(row);
+    return true;
+}
+
 void DocumentManager::activate(int index) {
     if (index < 0 || index >= m_documents.size() || index == m_activeIndex) return;
     m_activeIndex = index;
@@ -492,6 +660,7 @@ void DocumentManager::activate(int index) {
 void DocumentManager::setDocumentCursor(int index, int position) {
     if (index < 0 || index >= m_documents.size()) return;
     Document &document = m_documents[index];
+    if (document.isDiff) return;
     document.cursor = std::clamp(position, 0, int(document.text.size()));
     schedulePersist();
 }
@@ -502,6 +671,9 @@ void DocumentManager::setDocumentText(int index, const QString &text, int cursor
         return;
     }
     Document &document = m_documents[index];
+    if (document.isDiff) {
+        return;
+    }
     QString normalized = text;
     normalizeLineEndings(normalized);
 
@@ -554,7 +726,7 @@ bool DocumentManager::saveDocument(int index)
         return false;
     }
     Document &document = m_documents[index];
-    if (document.path.isEmpty()) {
+    if (document.isDiff || document.path.isEmpty()) {
         return false;
     }
 
@@ -614,7 +786,7 @@ void DocumentManager::keepLocalChanges(int index)
         return;
     }
     Document &document = m_documents[index];
-    if (!document.externalConflict) {
+    if (document.isDiff || !document.externalConflict) {
         return;
     }
     document.diskText = document.pendingExternalText;
@@ -640,6 +812,9 @@ bool DocumentManager::reloadFromDisk(int index)
         return false;
     }
     Document &document = m_documents[index];
+    if (document.isDiff) {
+        return false;
+    }
     const ReadResult read = readTextFile(document.path);
     if (!read.ok) {
         document.missing = !QFileInfo::exists(document.path);
@@ -666,13 +841,14 @@ bool DocumentManager::reloadFromDisk(int index)
 
 bool DocumentManager::closeDocument(int index) {
     if (index < 0 || index >= m_documents.size()) return false;
+    const bool isDiff = m_documents.at(index).isDiff;
     const QString path = m_documents.at(index).path;
     const qulonglong documentId = m_documents.at(index).id;
     markDocumentLoading(documentId, false);
     beginRemoveRows({}, index, index);
     m_documents.removeAt(index);
     endRemoveRows();
-    if (m_watcher.files().contains(path) && indexForPath(path) < 0) m_watcher.removePath(path);
+    if (!isDiff && m_watcher.files().contains(path) && indexForPath(path) < 0) m_watcher.removePath(path);
     if (m_documents.isEmpty()) m_activeIndex = -1;
     else if (index < m_activeIndex) --m_activeIndex;
     else if (index == m_activeIndex) m_activeIndex = std::min(index, int(m_documents.size()) - 1);
@@ -690,11 +866,12 @@ void DocumentManager::closeOthers(int keepIndex)
     if (keepIndex < 0 || keepIndex >= m_documents.size() || m_documents.size() <= 1) {
         return;
     }
+    const bool keepIsDiff = m_documents.at(keepIndex).isDiff;
     const QString keepPath = m_documents.at(keepIndex).path;
-    const auto cleanupRow = [this, &keepPath](int row) {
+    const auto cleanupRow = [this, keepIsDiff, &keepPath](int row) {
         const Document &doc = m_documents.at(row);
         markDocumentLoading(doc.id, false);
-        if (doc.path != keepPath && m_watcher.files().contains(doc.path)) {
+        if (!doc.isDiff && (keepIsDiff || doc.path != keepPath) && m_watcher.files().contains(doc.path)) {
             m_watcher.removePath(doc.path);
         }
     };
@@ -730,7 +907,7 @@ void DocumentManager::closeAll()
     }
     for (const Document &doc : m_documents) {
         markDocumentLoading(doc.id, false);
-        if (m_watcher.files().contains(doc.path)) {
+        if (!doc.isDiff && m_watcher.files().contains(doc.path)) {
             m_watcher.removePath(doc.path);
         }
     }
@@ -750,6 +927,7 @@ void DocumentManager::updatePath(const QString &oldPath, const QString &newPath)
     const QString newNormalized = normalizedPath(newPath);
     bool changed = false;
     for (int row = 0; row < m_documents.size(); ++row) {
+        if (m_documents.at(row).isDiff) continue;
         const QString current = m_documents.at(row).path;
         if (QString::compare(current, oldNormalized, Qt::CaseInsensitive) != 0 &&
             !current.startsWith(oldNormalized + QLatin1Char('/'), Qt::CaseInsensitive)) continue;
@@ -770,6 +948,7 @@ void DocumentManager::updatePath(const QString &oldPath, const QString &newPath)
 void DocumentManager::markPathDeleted(const QString &path) {
     const QString normalized = normalizedPath(path);
     for (int i = 0; i < m_documents.size(); ++i) {
+        if (m_documents.at(i).isDiff) continue;
         if (QString::compare(m_documents.at(i).path, normalized, Qt::CaseInsensitive) == 0 ||
             m_documents.at(i).path.startsWith(normalized + QLatin1Char('/'), Qt::CaseInsensitive)) {
             m_documents[i].missing = true;
@@ -784,6 +963,7 @@ void DocumentManager::refreshPath(const QString &path) {
     const QString normalized = normalizedPath(path);
     QStringList affected;
     for (const auto &document : m_documents) {
+        if (document.isDiff) continue;
         if (QString::compare(document.path, normalized, Qt::CaseInsensitive) == 0 ||
             document.path.startsWith(normalized + QLatin1Char('/'), Qt::CaseInsensitive)) {
             affected.push_back(document.path);

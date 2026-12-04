@@ -80,6 +80,9 @@ public:
                                  int column = 1);
     // Never delegates to OS shell so Markdown links cannot execute binaries.
     Q_INVOKABLE QString openFileUrl(const QString &projectPath, const QUrl &fileUrl);
+    Q_INVOKABLE QString openDiff(const QString &projectPath, const QString &scope, const QString &filePath,
+                                 const QString &commitHash = {}, const QString &oldPath = {},
+                                 const QString &status = {});
     Q_INVOKABLE span::application::ProjectContext *projectContext(const QString &projectPath) const;
 
 signals:

@@ -234,6 +234,11 @@ QtObject {
     readonly property color pressed: stateFill(plate, "pressed")
     readonly property color pressedOnInset: stateFill(surfaceInset, "pressed")
     readonly property color accentSoft: mix(plate, accent, dark ? 0.26 : 0.20)
+    readonly property color dropTargetFill: withAlpha(accent, dark ? 0.14 : 0.11)
+    readonly property color dropTargetStroke: withAlpha(accent, 0.75)
+    readonly property color dragPlaceholderStroke: withAlpha(accent, dark ? 0.35 : 0.42)
+    readonly property color dragOriginFill: withAlpha(accent, dark ? 0.06 : 0.05)
+    readonly property real liftedTileOpacity: 0.36
     readonly property color accentOnOverlay: mix(overlaySurface, accent, dark ? 0.26 : 0.20)
     readonly property color accentOnOverlayPressed: mix(overlaySurface, accent, dark ? 0.38 : 0.30)
     readonly property color dangerOnOverlay: mix(overlaySurface, danger, dark ? 0.26 : 0.20)

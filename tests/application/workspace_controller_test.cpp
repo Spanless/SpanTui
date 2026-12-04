@@ -62,6 +62,7 @@ private slots:
     void closingTerminalTileRespectsTerminationFlag();
     void removeProjectRules();
     void openFileReusesExistingEditorTile();
+    void openDiffCreatesEditorTileAndDeduplicates();
     void remoteSessionAndForegroundVisibility();
 };
 
@@ -223,6 +224,97 @@ void WorkspaceControllerTest::openFileReusesExistingEditorTile()
                 .isEmpty());
     QVERIFY(controller.openFileUrl(project, QUrl(QStringLiteral("https://example.com/a.md"))).isEmpty());
     QCOMPARE(errors.count(), 3);
+}
+
+void WorkspaceControllerTest::openDiffCreatesEditorTileAndDeduplicates()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString databasePath = dir.filePath(QStringLiteral("state.db"));
+    const QString project = makeProject(dir, QStringLiteral("alpha"));
+    const QString filePath = QDir(project).filePath(QStringLiteral("src/main.cpp"));
+    QVERIFY(QDir().mkpath(QDir(project).filePath(QStringLiteral("src"))));
+    writeBytes(filePath, "int main() { return 0; }\n");
+    prepareSchema(databasePath);
+
+    ProjectWorkspaceRegistry projects(databasePath);
+    projects.setGitEnabled(false);
+    WorkspaceLayout layout;
+    SessionModel sessions;
+    TerminalManager terminals;
+    WorkspaceController controller(&projects, &layout, &sessions, &terminals);
+    QVERIFY(projects.addProject(project));
+    QVERIFY(layout.tileIdForKindAndProject(QStringLiteral("editor"), project).isEmpty());
+
+    const QString tileId = controller.openDiff(project, QStringLiteral("changes"), QStringLiteral("src/main.cpp"), {},
+                                               {}, QStringLiteral("modified"));
+    QVERIFY(!tileId.isEmpty());
+    QCOMPARE(tileKind(layout, tileId), QStringLiteral("editor"));
+    QCOMPARE(layout.focusedTileId(), tileId);
+
+    DocumentManager *docs = controller.projectContext(project)->existingEditorDocuments(tileId);
+    QVERIFY(docs != nullptr);
+    QCOMPARE(docs->rowCount(), 1);
+    QCOMPARE(docs->activeIndex(), 0);
+    QVERIFY(docs->activeIsDiff());
+    QCOMPARE(docs->activeDiffScope(), QStringLiteral("changes"));
+    QVERIFY(docs->activeDiffCommit().isEmpty());
+    QCOMPARE(docs->activeDiffFilePath(), QStringLiteral("src/main.cpp"));
+    QCOMPARE(docs->activeDiffStatus(), QStringLiteral("modified"));
+
+    // Repeated working-tree diff deduplicates and reuses the existing editor tile.
+    QCOMPARE(controller.openDiff(project, QStringLiteral("changes"), QStringLiteral("src/main.cpp")), tileId);
+    QCOMPARE(docs->rowCount(), 1);
+
+    // Commit diff (including a deleted historical path) opens as a separate tab in the same editor tile.
+    const QString commitHash = QStringLiteral("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678");
+    QCOMPARE(controller.openDiff(project, QStringLiteral("commit"), QStringLiteral("src/removed.cpp"), commitHash,
+                                 QStringLiteral("src/legacy.cpp"), QStringLiteral("deleted")),
+             tileId);
+    QCOMPARE(docs->rowCount(), 2);
+    QCOMPARE(docs->activeIndex(), 1);
+    QCOMPARE(docs->activeDiffScope(), QStringLiteral("commit"));
+    QCOMPARE(docs->activeDiffCommit(), commitHash);
+    QCOMPARE(docs->activeDiffFilePath(), QStringLiteral("src/removed.cpp"));
+    QCOMPARE(docs->activeDiffOldPath(), QStringLiteral("src/legacy.cpp"));
+    QCOMPARE(docs->activeDiffStatus(), QStringLiteral("deleted"));
+
+    QCOMPARE(controller.openDiff(project, QStringLiteral("commit"), QStringLiteral("src/removed.cpp"), commitHash),
+             tileId);
+    QCOMPARE(docs->rowCount(), 2);
+
+    // Focusing back to the working-tree diff activates tab 0 without adding duplicates.
+    QCOMPARE(controller.openDiff(project, QStringLiteral("changes"), QStringLiteral("src/main.cpp")), tileId);
+    QCOMPARE(docs->rowCount(), 2);
+    QCOMPARE(docs->activeIndex(), 0);
+
+    // Opening the editable file coexists cleanly alongside the diff tabs.
+    QCOMPARE(controller.openFile(project, filePath), tileId);
+    QCOMPARE(docs->rowCount(), 3);
+    QCOMPARE(docs->activeIndex(), 2);
+    QVERIFY(!docs->activeIsDiff());
+
+    // Invalid commit ids, path traversal, and invalid oldPath are rejected.
+    QSignalSpy errors(&controller, &WorkspaceController::errorOccurred);
+    QVERIFY(
+        controller.openDiff(project, QStringLiteral("commit"), QStringLiteral("src/main.cpp"), QStringLiteral("--exec"))
+            .isEmpty());
+    QVERIFY(
+        controller.openDiff(project, QStringLiteral("commit"), QStringLiteral("src/main.cpp"), QStringLiteral("abc"))
+            .isEmpty());
+    QVERIFY(controller.openDiff(project, QStringLiteral("changes"), QStringLiteral("../escape.cpp")).isEmpty());
+    QVERIFY(controller
+                .openDiff(project, QStringLiteral("changes"), QStringLiteral("src/main.cpp"), {},
+                          QStringLiteral("../escape.cpp"))
+                .isEmpty());
+    QVERIFY(controller
+                .openDiff(project, QStringLiteral("commit"), QStringLiteral("src/main.cpp"), commitHash,
+                          QStringLiteral("/etc/passwd"))
+                .isEmpty());
+    QCOMPARE(errors.count(), 5);
+
+    QVERIFY(controller.requestCloseTile(tileId));
+    QVERIFY(layout.tileById(tileId).isEmpty());
 }
 
 void WorkspaceControllerTest::remoteSessionAndForegroundVisibility()

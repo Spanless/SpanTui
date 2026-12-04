@@ -95,6 +95,7 @@ Window {
         focused: true
         activeMarkdown: activeRow !== null && activeRow.path.endsWith(".md")
         activeModified: activeRow !== null && activeRow.modified === true
+        activeIsDiff: activeRow !== null && activeRow.isDiff === true
         findShortcut: root.findShortcut
         saveShortcut: root.saveShortcut
 
@@ -107,7 +108,12 @@ Window {
                     missing: row.missing === true,
                     modified: row.modified === true,
                     externalConflict: row.conflict === true,
-                    gitStatus: row.git || ""
+                    gitStatus: row.git || "",
+                    isDiff: row.isDiff === true,
+                    diffScope: row.diffScope || "",
+                    diffCommit: row.diffCommit || "",
+                    diffFilePath: row.diffFilePath || "",
+                    diffOldPath: row.diffOldPath || ""
                 })
             }
         }

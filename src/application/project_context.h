@@ -30,6 +30,7 @@ public:
     Q_INVOKABLE DocumentManager *existingEditorDocuments(const QString &tileId) const;
     Q_INVOKABLE void releaseEditor(const QString &tileId);
     QString editorTileForFile(const QString &canonicalPath) const;
+    QString editorTileForDiff(const QString &scope, const QString &commitHash, const QString &filePath) const;
 signals:
     void editorDocumentsCreated(DocumentManager *documents);
 

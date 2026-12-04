@@ -149,6 +149,22 @@ Item {
         root.expandedPaths = next
     }
 
+    function openFileDiff(fileItem) {
+        if (!fileItem || !fileItem.path || !root.gitRepository
+                || root.gitRepository.projectPath.length === 0)
+            return
+        const commitHash = root.scope === "commit" ? root.gitRepository.selectedCommit : ""
+        if (root.scope === "commit" && commitHash.length === 0)
+            return
+        WorkspaceController.openDiff(
+            root.gitRepository.projectPath,
+            root.scope,
+            fileItem.path,
+            commitHash,
+            fileItem.oldPath || "",
+            fileItem.status || "modified")
+    }
+
     function toggleDir(dir) {
         const next = Object.assign({}, root.collapsedDirs)
         if (next[dir])
@@ -374,6 +390,7 @@ Item {
                             binary: section.binary
                             expanded: section.expanded
                             onToggleRequested: root.togglePath(section.filePath)
+                            onOpenRequested: root.openFileDiff(section.fileItem)
                         }
                     }
 

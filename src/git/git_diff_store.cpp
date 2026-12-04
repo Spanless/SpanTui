@@ -54,12 +54,10 @@ QVariantMap GitDiffBody::toVariant() const
             row.insert(newKey, line.text);
         rows.push_back(std::move(row));
     }
-    return {{QStringLiteral("lines"), rows},
-            {QStringLiteral("totalLines"), totalLines},
-            {QStringLiteral("truncated"), truncated},
-            {QStringLiteral("tooLarge"), tooLarge},
-            {QStringLiteral("error"), error},
-            {QStringLiteral("binary"), binary}};
+    return {{QStringLiteral("lines"), rows},          {QStringLiteral("additions"), additions},
+            {QStringLiteral("deletions"), deletions}, {QStringLiteral("totalLines"), totalLines},
+            {QStringLiteral("truncated"), truncated}, {QStringLiteral("tooLarge"), tooLarge},
+            {QStringLiteral("error"), error},         {QStringLiteral("binary"), binary}};
 }
 
 GitDiffStore::GitDiffStore(qsizetype budgetBytes) : m_budget(budgetBytes) {}
