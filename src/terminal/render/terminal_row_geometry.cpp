@@ -6,6 +6,7 @@
 #include <QVarLengthArray>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -15,13 +16,97 @@ namespace span::terminal {
 namespace {
 
 constexpr qsizetype kMaxVertices = std::numeric_limits<quint16>::max();
+constexpr qsizetype kChromeIndexInlineCapacity = 128;
+constexpr qsizetype kTextIndexInlineCapacity = 1536;
+constexpr qsizetype kDecorationIndexInlineCapacity = 128;
+constexpr int kContrastCacheCapacity = 16;
+constexpr qsizetype kVerticesPerQuad = 4;
+constexpr char32_t kPrintableAsciiFirst = 0x20u;
+constexpr char32_t kPrintableAsciiLast = 0x7eu;
+constexpr char32_t kCustomChromeMinCodepoint = 0x2500u;
 
-struct Ink {
-    uchar r = 0;
-    uchar g = 0;
-    uchar b = 0;
-    uchar a = 0;
+bool isCustomChromeCodepoint(char32_t cp)
+{
+    return cp >= kCustomChromeMinCodepoint
+        && (TerminalBoxDrawing::supports(cp) || TerminalBlockElements::supports(cp) || TerminalBraille::supports(cp));
+}
+
+struct ContrastCacheEntry {
+    quint64 fgRgba64 = 0;
+    quint64 bgRgba64 = 0;
+    QColor adjusted;
 };
+
+class RowContrastCache final {
+public:
+    QColor resolve(const QColor &foreground, const QColor &background)
+    {
+        if (!foreground.isValid() || foreground.alpha() <= 0 || !background.isValid() || background.alpha() <= 0) {
+            return foreground;
+        }
+        const quint64 fgKey = foreground.rgba64();
+        const quint64 bgKey = background.rgba64();
+        if (m_hasLast && fgKey == m_lastFg && bgKey == m_lastBg) {
+            return m_lastResult;
+        }
+        for (int index = 0; index < m_count; ++index) {
+            const ContrastCacheEntry &entry = m_entries[size_t(index)];
+            if (entry.fgRgba64 == fgKey && entry.bgRgba64 == bgKey) {
+                m_hasLast = true;
+                m_lastFg = fgKey;
+                m_lastBg = bgKey;
+                m_lastResult = entry.adjusted;
+                return entry.adjusted;
+            }
+        }
+        const QColor adjusted = ensureMinimumContrast(foreground, background);
+        m_hasLast = true;
+        m_lastFg = fgKey;
+        m_lastBg = bgKey;
+        m_lastResult = adjusted;
+        const int slot = m_count < kContrastCacheCapacity ? m_count++ : m_nextEvict;
+        m_entries[size_t(slot)] = {fgKey, bgKey, adjusted};
+        if (m_count == kContrastCacheCapacity) {
+            m_nextEvict = (slot + 1) % kContrastCacheCapacity;
+        }
+        return adjusted;
+    }
+
+private:
+    std::array<ContrastCacheEntry, kContrastCacheCapacity> m_entries{};
+    int m_count = 0;
+    int m_nextEvict = 0;
+    bool m_hasLast = false;
+    quint64 m_lastFg = 0;
+    quint64 m_lastBg = 0;
+    QColor m_lastResult;
+};
+
+qsizetype estimateRowQuads(const Line &line)
+{
+    qsizetype quads = 0;
+    PackedColor lastBg = PackedColor::defaultColor();
+    bool lastReverse = false;
+    for (const Cell &cell : line.cells) {
+        if (cell.continuation()) continue;
+        if (!cell.isEmptyText() && !cell.style.conceal()) {
+            ++quads;
+            if (cell.style.underline() != UnderlineStyle::None) ++quads;
+            if (cell.style.strike()) ++quads;
+            if (cell.style.overline()) ++quads;
+        }
+        const bool reverse = cell.style.reverse();
+        const PackedColor bg = reverse ? cell.style.foreground : cell.style.background;
+        if ((!bg.isDefault() || reverse) && (bg != lastBg || reverse != lastReverse)) {
+            ++quads;
+        }
+        lastBg = bg;
+        lastReverse = reverse;
+    }
+    return quads;
+}
+
+using Ink = span::graphics::GlyphInk;
 
 QColor resolveColor(PackedColor color, const QColor &defaultColor, const QVector<QColor> &ansiPalette)
 {
@@ -49,18 +134,16 @@ QColor faintColor(const QColor &ink, const QColor &background)
 
 Ink premultiplied(const QColor &color, int coverage = 255)
 {
-    const int alpha = (color.alpha() * coverage + 127) / 255;
-    const QRgb rgba = qPremultiply(qRgba(color.red(), color.green(), color.blue(), alpha));
-    return {uchar(qRed(rgba)), uchar(qGreen(rgba)), uchar(qBlue(rgba)), uchar(qAlpha(rgba))};
+    return span::graphics::premultiplyColor(color, coverage);
 }
 
 class Writer {
 public:
-    Writer(TerminalRowGeometry &geometry, const TerminalGlyphAtlas &atlas)
+    Writer(TerminalRowGeometry &geometry, const span::graphics::GlyphAtlas &atlas)
         : m_geometry(geometry),
-          m_maskScale(1.0 / atlas.size(TerminalGlyphAtlas::Page::Mask)),
-          m_colorScale(1.0 / atlas.size(TerminalGlyphAtlas::Page::Color)),
-          m_solid(TerminalGlyphAtlas::solidTexel() * m_maskScale)
+          m_maskScale(1.0 / atlas.size(span::graphics::GlyphAtlas::Page::Mask)),
+          m_colorScale(1.0 / atlas.size(span::graphics::GlyphAtlas::Page::Color)),
+          m_solid(span::graphics::GlyphAtlas::solidTexel() * m_maskScale)
     {}
 
     template <typename IndexSink>
@@ -165,13 +248,18 @@ void appendIndices(QVector<quint16> &destination, const QVarLengthArray<quint16,
 }
 
 void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRenderStyle &style,
-           TerminalGlyphCache &glyphs, int *glyphCount)
+           TerminalGlyphCache &glyphs, RowContrastCache &contrastCache, int *glyphCount)
 {
     geometry.vertices.clear();
     geometry.indices.clear();
     if (glyphCount) *glyphCount = 0;
     geometry.atlas = glyphs.atlas();
     if (!geometry.atlas) return;
+
+    const qsizetype estimatedQuads = estimateRowQuads(line);
+    if (estimatedQuads > 0) {
+        geometry.vertices.reserve(std::min(kMaxVertices, estimatedQuads * kVerticesPerQuad));
+    }
 
     const TerminalFontSet &fonts = style.fonts;
     const QColor &foreground = style.foreground;
@@ -182,20 +270,9 @@ void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRender
     const qreal ratio = fonts.devicePixelRatio();
 
     Writer writer(geometry, *geometry.atlas);
-    QVarLengthArray<quint16, 128> chromeIndices;
-    QVarLengthArray<quint16, 512> textIndices;
-    QVarLengthArray<quint16, 128> decorationIndices;
-
-    QFont styleFonts[8];
-    bool styleFontReady[8] = {};
-    const auto fontFor = [&](const CellStyle &cellStyle) -> const QFont & {
-        const int key = (cellStyle.bold() ? 1 : 0) | (cellStyle.italic() ? 2 : 0) | (cellStyle.strike() ? 4 : 0);
-        if (!styleFontReady[key]) {
-            styleFonts[key] = fonts.fontForStyle(cellStyle);
-            styleFontReady[key] = true;
-        }
-        return styleFonts[key];
-    };
+    QVarLengthArray<quint16, kChromeIndexInlineCapacity> chromeIndices;
+    QVarLengthArray<quint16, kTextIndexInlineCapacity> textIndices;
+    QVarLengthArray<quint16, kDecorationIndexInlineCapacity> decorationIndices;
 
     QRectF currentBgRect;
     QColor currentBgColor;
@@ -242,27 +319,59 @@ void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRender
             continue;
         }
 
+        const QRectF cellRect(x, 0, spanWidth, cellHeight);
+        const bool blink = cell.style.blink();
+        const int variant = TerminalFontSet::styleVariantIndex(cell.style);
+        const auto emitDecorations = [&](const QColor &paintColor) {
+            if (cell.style.underline() != UnderlineStyle::None || cell.style.strike() || cell.style.overline()) {
+                const QColor underlineColor = resolveColor(cell.style.underlineColor, paintColor, ansiPalette);
+                writeDecoration(writer, decorationIndices, cellRect, paintColor, underlineColor, cell.style.underline(),
+                                cell.style.strike(), cell.style.overline(), ratio);
+            }
+        };
+        const auto emitGlyph = [&](const span::graphics::GlyphMetrics &glyph, const QColor &paintColor) {
+            if (glyph.texels.isNull()) return;
+            const Ink ink = glyph.color ? Ink{uchar(paintColor.alpha()), uchar(paintColor.alpha()),
+                                              uchar(paintColor.alpha()), uchar(paintColor.alpha())}
+                                        : premultiplied(paintColor);
+            writer.quad(glyph.quad.translated(cellRect.topLeft()), glyph.texels, ink, textIndices, glyph.field,
+                        glyph.color, blink);
+        };
+
+        if (cell.isSingleCodepoint()) {
+            const char32_t cp = cell.codepoint();
+            if (cp >= kPrintableAsciiFirst && cp <= kPrintableAsciiLast && span == 1) {
+                QColor paintColor = contrastCache.resolve(cellForeground, cellBackground);
+                if (cell.style.faint()) paintColor = faintColor(paintColor, cellBackground);
+                emitDecorations(paintColor);
+                ++paintedGlyphs;
+                emitGlyph(glyphs.asciiGlyph(cp, variant), paintColor);
+                continue;
+            }
+            if (!isCustomChromeCodepoint(cp)) {
+                QColor paintColor = contrastCache.resolve(cellForeground, cellBackground);
+                if (cell.style.faint()) paintColor = faintColor(paintColor, cellBackground);
+                emitDecorations(paintColor);
+                ++paintedGlyphs;
+                emitGlyph(glyphs.codepointGlyph(cp, variant, cellRect, span), paintColor);
+                continue;
+            }
+        }
+
         const QString cellText = line.cellText(column);
         const bool customChrome = TerminalBoxDrawing::supports(cellText) || TerminalBlockElements::supports(cellText)
             || TerminalBraille::supports(cellText);
         // Skip contrast lift on box/block/braille chrome; apply faint after contrast repair.
-        QColor paintColor = customChrome ? cellForeground : ensureMinimumContrast(cellForeground, cellBackground);
+        QColor paintColor = customChrome ? cellForeground : contrastCache.resolve(cellForeground, cellBackground);
         if (cell.style.faint()) {
             paintColor = faintColor(paintColor, cellBackground);
         }
+        emitDecorations(paintColor);
 
-        const QRectF cellRect(x, 0, spanWidth, cellHeight);
-        if (cell.style.underline() != UnderlineStyle::None || cell.style.strike() || cell.style.overline()) {
-            const QColor underlineColor = resolveColor(cell.style.underlineColor, paintColor, ansiPalette);
-            writeDecoration(writer, decorationIndices, cellRect, paintColor, underlineColor, cell.style.underline(),
-                            cell.style.strike(), cell.style.overline(), ratio);
-        }
-
-        const bool blink = cell.style.blink();
         if (customChrome) {
             ++paintedGlyphs;
             const TerminalCustomGlyph customGlyph{cellText, cellRect};
-            const TerminalGlyph &chrome = glyphs.chrome(customGlyph);
+            const span::graphics::GlyphMetrics &chrome = glyphs.chrome(customGlyph);
             if (!chrome.texels.isNull()) {
                 writer.quad(chrome.quad.translated(cellRect.topLeft()), chrome.texels, premultiplied(paintColor),
                             chromeIndices, false, false, blink);
@@ -271,14 +380,9 @@ void write(TerminalRowGeometry &geometry, const Line &line, const TerminalRender
         }
 
         ++paintedGlyphs;
-        const TerminalGlyphCell glyphCell{TerminalFontSet::drawableText(cellText), fontFor(cell.style), cellRect, span};
-        const TerminalGlyph &glyph = glyphs.glyph(glyphCell);
-        if (glyph.texels.isNull()) continue;
-        const Ink ink = glyph.color ? Ink{uchar(paintColor.alpha()), uchar(paintColor.alpha()),
-                                          uchar(paintColor.alpha()), uchar(paintColor.alpha())}
-                                    : premultiplied(paintColor);
-        writer.quad(glyph.quad.translated(cellRect.topLeft()), glyph.texels, ink, textIndices, glyph.field, glyph.color,
-                    blink);
+        const TerminalGlyphCell glyphCell{TerminalFontSet::drawableText(cellText), fonts.styleFont(variant), cellRect,
+                                          span, variant};
+        emitGlyph(glyphs.glyph(glyphCell), paintColor);
     }
 
     flushBackground();
@@ -296,10 +400,11 @@ TerminalRowGeometry TerminalRowGeometryBuilder::build(const Line &line, const Te
                                                       TerminalGlyphCache &glyphs, int *glyphCount)
 {
     TerminalRowGeometry geometry;
-    write(geometry, line, style, glyphs, glyphCount);
+    RowContrastCache contrastCache;
+    write(geometry, line, style, glyphs, contrastCache, glyphCount);
     // Atlas rolled over mid-row: rebuild once so all glyphs reference the new atlas.
     if (geometry.atlas != glyphs.atlas()) {
-        write(geometry, line, style, glyphs, glyphCount);
+        write(geometry, line, style, glyphs, contrastCache, glyphCount);
     }
     return geometry;
 }

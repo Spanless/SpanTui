@@ -6,24 +6,130 @@
 #include <QJsonObject>
 #include <QSet>
 
+#include <algorithm>
 #include <cmath>
+#include <map>
 
 namespace span::workspace {
 namespace {
 
-constexpr int kLayoutVersion = 4;
+constexpr int kLayoutVersion = 5;
+constexpr int kGridLayoutVersion = 4;
+constexpr int kMaxTreeDepth = 32;
 
+QJsonValue nodeToJson(const LayoutNode &node)
+{
+    if (node.isLeaf()) {
+        return QJsonObject{{QStringLiteral("tile"), node.tileId}};
+    }
+    if (node.children.empty()) {
+        return QJsonValue(QJsonValue::Null);
+    }
+    QJsonArray children;
+    QJsonArray weights;
+    for (size_t i = 0; i < node.children.size(); ++i) {
+        children.append(nodeToJson(node.children[i]));
+        weights.append(node.weights[i]);
+    }
+    return QJsonObject{
+        {QStringLiteral("axis"), node.axis == Qt::Horizontal ? QStringLiteral("h") : QStringLiteral("v")},
+        {QStringLiteral("children"), children},
+        {QStringLiteral("weights"), weights},
+    };
+}
+
+bool nodeFromJson(const QJsonValue &value, int depth, LayoutNode *node)
+{
+    if (depth > kMaxTreeDepth || !value.isObject()) {
+        return false;
+    }
+    const QJsonObject object = value.toObject();
+    if (object.contains(QStringLiteral("tile"))) {
+        node->tileId = object.value(QStringLiteral("tile")).toString();
+        return !node->tileId.isEmpty();
+    }
+    const QString axis = object.value(QStringLiteral("axis")).toString();
+    const QJsonArray children = object.value(QStringLiteral("children")).toArray();
+    const QJsonArray weights = object.value(QStringLiteral("weights")).toArray();
+    if ((axis != QLatin1String("h") && axis != QLatin1String("v")) || children.size() < 2
+        || weights.size() != children.size()) {
+        return false;
+    }
+    node->axis = axis == QLatin1String("h") ? Qt::Horizontal : Qt::Vertical;
+    for (int i = 0; i < children.size(); ++i) {
+        const double weight = weights.at(i).toDouble(-1.0);
+        LayoutNode child;
+        if (!std::isfinite(weight) || weight <= 0.0 || !nodeFromJson(children.at(i), depth + 1, &child)) {
+            return false;
+        }
+        node->children.push_back(std::move(child));
+        node->weights.push_back(weight);
+    }
+    return true;
+}
+
+struct GridCell {
+    int row = 0;
+    int rowSpan = 2;
+    int column = 0;
+};
+
+bool gridToTree(const QJsonObject &root, const QJsonArray &tileValues, const QVector<Tile> &tiles, LayoutNode *center)
+{
+    std::map<int, std::map<int, QString>> columns;
+    QSet<QString> occupied;
+    for (int i = 0; i < tiles.size(); ++i) {
+        if (!tiles.at(i).inCenter()) {
+            continue;
+        }
+        const QJsonObject object = tileValues.at(i).toObject();
+        const GridCell cell{object.value(QStringLiteral("row")).toInt(-1),
+                            object.value(QStringLiteral("rowSpan")).toInt(-1),
+                            object.value(QStringLiteral("column")).toInt(-1)};
+        if (cell.row < 0 || cell.row > 1 || cell.rowSpan < 1 || cell.rowSpan > 2 || cell.column < 0) {
+            return false;
+        }
+        const QString base = QString::number(cell.column) + QLatin1Char(':');
+        const QStringList spans = cell.rowSpan == 2
+            ? QStringList{base + QStringLiteral("0"), base + QStringLiteral("1")}
+            : QStringList{base + QString::number(cell.row)};
+        for (const QString &span : spans) {
+            if (occupied.contains(span)) {
+                return false;
+            }
+            occupied.insert(span);
+        }
+        columns[cell.column][cell.rowSpan == 2 ? 0 : cell.row] = tiles.at(i).id;
+    }
+    const QJsonArray widths = root.value(QStringLiteral("columnWidths")).toArray();
+    const QJsonArray ratios = root.value(QStringLiteral("rowRatios")).toArray();
+    LayoutNode grid;
+    grid.axis = Qt::Horizontal;
+    for (const auto &[column, rows] : columns) {
+        LayoutNode stack;
+        stack.axis = Qt::Vertical;
+        const qreal ratio = std::clamp(ratios.at(column).toDouble(0.5), 0.05, 0.95);
+        for (const auto &[row, id] : rows) {
+            LayoutNode leaf;
+            leaf.tileId = id;
+            stack.children.push_back(leaf);
+            stack.weights.push_back(row == 0 ? ratio : 1.0 - ratio);
+        }
+        const double width = widths.at(column).toDouble(0.0);
+        grid.children.push_back(stack);
+        grid.weights.push_back(std::isfinite(width) && width > 0.0 ? width : 1.0);
+    }
+    layout_tree::normalize(grid);
+    *center = grid;
+    return true;
+}
 }
 
 QString layoutToJson(const LayoutSnapshot &snapshot)
 {
     QJsonArray tiles;
     for (const Tile &tile : snapshot.tiles) {
-        QJsonObject object{
-            {QStringLiteral("id"), tile.id},         {QStringLiteral("kind"), tile.kind},
-            {QStringLiteral("row"), tile.row},       {QStringLiteral("rowSpan"), tile.rowSpan},
-            {QStringLiteral("column"), tile.column},
-        };
+        QJsonObject object{{QStringLiteral("id"), tile.id}, {QStringLiteral("kind"), tile.kind}};
         if (!tile.sessionId.isEmpty()) {
             object.insert(QStringLiteral("sessionId"), tile.sessionId);
         }
@@ -33,26 +139,16 @@ QString layoutToJson(const LayoutSnapshot &snapshot)
         tiles.append(object);
     }
     const LayoutGeometry &geometry = snapshot.geometry;
-    const int columns = tile_grid::columnCount(snapshot.tiles);
-    QJsonArray rowRatios;
-    QJsonArray widths;
-    for (int column = 0; column < columns; ++column) {
-        const qreal ratio = geometry.rowRatios.value(column, 0.5);
-        rowRatios.append(std::isfinite(ratio) && ratio > 0 && ratio < 1 ? ratio : 0.5);
-        const int width = geometry.columnWidths.value(column, 0);
-        widths.append(width > 0 ? width : kMinCenterWidth);
-    }
     const QJsonObject root{
         {QStringLiteral("v"), kLayoutVersion},
         {QStringLiteral("tiles"), tiles},
+        {QStringLiteral("center"), nodeToJson(geometry.center)},
         {QStringLiteral("leftWidth"), geometry.leftWidthStored},
         {QStringLiteral("leftCollapsed"), geometry.leftCollapsed},
         {QStringLiteral("rightWidth"), geometry.rightWidthStored},
         {QStringLiteral("rightCollapsed"), geometry.rightCollapsed},
         {QStringLiteral("rightPage"), geometry.rightPage},
         {QStringLiteral("focusedTileId"), snapshot.focusedTileId},
-        {QStringLiteral("rowRatios"), rowRatios},
-        {QStringLiteral("columnWidths"), widths},
     };
     return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
@@ -68,20 +164,19 @@ LayoutParse layoutFromJson(const QString &json, LayoutSnapshot *snapshot)
         return LayoutParse::Invalid;
     }
     const QJsonObject root = document.object();
-    if (root.value(QStringLiteral("v")).toInt() != kLayoutVersion) {
+    const int version = root.value(QStringLiteral("v")).toInt();
+    if (version != kLayoutVersion && version != kGridLayoutVersion) {
         return LayoutParse::UseDefault;
     }
     const QJsonValue tileValues = root.value(QStringLiteral("tiles"));
-    const QJsonValue widthValues = root.value(QStringLiteral("columnWidths"));
-    const QJsonValue ratioValues = root.value(QStringLiteral("rowRatios"));
-    if (!tileValues.isArray() || !widthValues.isArray() || !ratioValues.isArray()) {
+    if (!tileValues.isArray()) {
         return LayoutParse::Invalid;
     }
 
     QVector<Tile> parsed;
     QSet<QString> ids;
+    QSet<QString> centerIds;
     QSet<QString> terminalSessions;
-    QSet<QString> occupied;
     bool hasProjects = false;
     for (const QJsonValue &value : tileValues.toArray()) {
         if (!value.isObject()) {
@@ -91,15 +186,11 @@ LayoutParse layoutFromJson(const QString &json, LayoutSnapshot *snapshot)
         Tile tile;
         tile.id = object.value(QStringLiteral("id")).toString();
         tile.kind = object.value(QStringLiteral("kind")).toString();
-        tile.row = object.value(QStringLiteral("row")).toInt(-1);
-        tile.rowSpan = object.value(QStringLiteral("rowSpan")).toInt(-1);
-        tile.column = object.value(QStringLiteral("column")).toInt(-1);
         tile.sessionId = object.value(QStringLiteral("sessionId")).toString();
         tile.projectPath = object.value(QStringLiteral("projectPath")).toString();
-        const bool projectBound = tile_grid::isProjectBoundKind(tile.kind);
+        const bool projectBound = layout_tree::isProjectBoundKind(tile.kind);
         const bool legalKind = !tile.inCenter() || projectBound;
-        if (tile.id.isEmpty() || ids.contains(tile.id) || !legalKind || tile.row < 0 || tile.row > 1 || tile.rowSpan < 1
-            || tile.rowSpan > 2 || tile.column < 0 || (projectBound && tile.projectPath.isEmpty())
+        if (tile.id.isEmpty() || ids.contains(tile.id) || !legalKind || (projectBound && tile.projectPath.isEmpty())
             || (tile.kind == QLatin1String("terminal") && tile.sessionId.isEmpty())) {
             return LayoutParse::Invalid;
         }
@@ -108,20 +199,8 @@ LayoutParse layoutFromJson(const QString &json, LayoutSnapshot *snapshot)
                 return LayoutParse::Invalid;
             }
             hasProjects = true;
-            tile.row = 0;
-            tile.rowSpan = 2;
-            tile.column = 0;
         } else {
-            const QString base = QString::number(tile.column) + QLatin1Char(':');
-            const QStringList cells = tile.rowSpan == 2
-                ? QStringList{base + QStringLiteral("0"), base + QStringLiteral("1")}
-                : QStringList{base + QString::number(tile.row)};
-            for (const QString &cell : cells) {
-                if (occupied.contains(cell)) {
-                    return LayoutParse::Invalid;
-                }
-                occupied.insert(cell);
-            }
+            centerIds.insert(tile.id);
         }
         if (!tile.sessionId.isEmpty()) {
             if (terminalSessions.contains(tile.sessionId)) {
@@ -133,36 +212,26 @@ LayoutParse layoutFromJson(const QString &json, LayoutSnapshot *snapshot)
         parsed.append(tile);
     }
 
-    const QJsonArray widthArray = widthValues.toArray();
-    const QJsonArray ratioArray = ratioValues.toArray();
-    const int columnCount = tile_grid::columnCount(parsed);
-    if (widthArray.size() != columnCount || ratioArray.size() != columnCount) {
-        return LayoutParse::Invalid;
-    }
-    QVector<int> widths;
-    QVector<qreal> ratios;
-    QHash<int, int> columnRemap;
-    for (int column = 0; column < columnCount; ++column) {
-        if (tile_grid::columnOccupants(parsed, column).isEmpty()) {
-            continue;
-        }
-        const int width = widthArray.at(column).toInt();
-        if (width <= 0) {
+    LayoutNode center;
+    if (version == kGridLayoutVersion) {
+        if (!root.value(QStringLiteral("columnWidths")).isArray() || !root.value(QStringLiteral("rowRatios")).isArray()
+            || !gridToTree(root, tileValues.toArray(), parsed, &center)) {
             return LayoutParse::Invalid;
         }
-        columnRemap.insert(column, widths.size());
-        widths.append(width);
-        ratios.append(ratioArray.at(column).toDouble(0.5));
-    }
-    for (Tile &tile : parsed) {
-        if (tile.inCenter()) {
-            tile.column = columnRemap.value(tile.column);
+    } else {
+        const QJsonValue centerValue = root.value(QStringLiteral("center"));
+        if (!centerValue.isNull() && !nodeFromJson(centerValue, 0, &center)) {
+            return LayoutParse::Invalid;
         }
+        layout_tree::normalize(center);
+    }
+    const QStringList leaves = layout_tree::leafIds(center);
+    if (leaves.size() != centerIds.size() || QSet<QString>(leaves.cbegin(), leaves.cend()) != centerIds) {
+        return LayoutParse::Invalid;
     }
 
     snapshot->tiles = parsed;
-    snapshot->geometry.columnWidths = widths;
-    snapshot->geometry.rowRatios = ratios;
+    snapshot->geometry.center = center;
     snapshot->geometry.leftWidthStored = root.value(QStringLiteral("leftWidth")).toInt(kMinLeftWidth);
     snapshot->geometry.leftCollapsed = root.value(QStringLiteral("leftCollapsed")).toBool();
     snapshot->geometry.rightWidthStored = root.value(QStringLiteral("rightWidth")).toInt(kDefaultRightWidth);

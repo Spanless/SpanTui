@@ -13,7 +13,9 @@
 #include <QUrl>
 
 #include <memory>
+#include <optional>
 
+class QCryptographicHash;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QSaveFile;
@@ -29,7 +31,7 @@ class UpdateService final : public QObject {
     Q_PROPERTY(QString releaseRepository READ releaseRepository CONSTANT FINAL)
     Q_PROPERTY(bool canCheck READ canCheck NOTIFY statusChanged FINAL)
     Q_PROPERTY(bool canInstall READ canInstall NOTIFY statusChanged FINAL)
-    Q_PROPERTY(bool portable READ portable NOTIFY statusChanged FINAL)
+    Q_PROPERTY(QString cannotInstallReason READ cannotInstallReason NOTIFY statusChanged FINAL)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY statusChanged FINAL)
     Q_PROPERTY(bool busy READ busy NOTIFY statusChanged FINAL)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged FINAL)
@@ -64,7 +66,7 @@ public:
 
     bool canCheck() const;
     bool canInstall() const;
-    bool portable() const;
+    QString cannotInstallReason() const;
     bool updateAvailable() const;
     bool busy() const;
     QString statusMessage() const;
@@ -120,15 +122,16 @@ private:
     void reportStepBytes(qint64 done, qint64 total);
     void publishApplyProgress();
     qreal applyFraction() const;
+    InstallerSource::ImageKind resolveImageKind() const;
     QStringList installerArguments() const;
-    static void copyInstaller(QPromise<QString> &promise, const QString &source, const QString &target);
+    static void copyInstaller(QPromise<QString> &promise, const QString &source, const QString &target,
+                              const std::shared_ptr<QString> &computedSha256);
     static void verifyInstaller(QPromise<QString> &promise, const QString &installer, const QString &sha256);
     static void startInstaller(QPromise<QString> &promise, const QString &installer, const QStringList &arguments,
                                const QString &logDirectory);
     void failApply(const QString &message);
     void resetSource(const QString &cancelReason);
     QString idleStatus() const;
-    QString cannotInstallReason() const;
     QNetworkAccessManager *network();
     void setStatus(const QString &message, bool available);
 
@@ -137,7 +140,7 @@ private:
     bool m_autoApply = false;
     QUrl m_releaseFeedUrl;
     QString m_imageDirectory;
-    InstallerSource::ImageKind m_imageKind = InstallerSource::ImageKind::Development;
+    mutable std::optional<InstallerSource::ImageKind> m_imageKind;
     bool m_busy = false;
     bool m_applying = false;
     bool m_updateAvailable = false;
@@ -152,6 +155,7 @@ private:
     QNetworkAccessManager *m_network = nullptr;
     QPointer<QNetworkReply> m_reply;
     std::unique_ptr<QSaveFile> m_download;
+    std::unique_ptr<QCryptographicHash> m_downloadHash;
     QList<ApplyStep> m_applySteps;
     int m_applyStep = -1;
     qreal m_applyStepProgress = -1;
@@ -159,6 +163,8 @@ private:
     QString m_applyError;
     QString m_stagedInstaller;
     QString m_stagedSha256;
+    QString m_computedSha256;
+    std::shared_ptr<QString> m_copyComputedSha256;
     QFuture<QString> m_applyJob;
     quint64 m_generation = 0;
     bool m_reportsProgress = false;

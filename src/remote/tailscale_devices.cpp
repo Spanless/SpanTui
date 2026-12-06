@@ -17,6 +17,7 @@ namespace {
 
 constexpr int kQueryTimeoutMs = 8000;
 constexpr int kProbeTimeoutMs = 3000;
+constexpr int kMaxConcurrentProbes = 12;
 
 bool isIpv4(const QString &address)
 {
@@ -155,6 +156,11 @@ QHash<int, QByteArray> TailscaleDeviceModel::roleNames() const
     };
 }
 
+int TailscaleDeviceModel::maxConcurrentProbes()
+{
+    return kMaxConcurrentProbes;
+}
+
 int TailscaleDeviceModel::probingCount() const
 {
     return int(std::count_if(m_devices.cbegin(), m_devices.cend(),
@@ -257,9 +263,10 @@ void TailscaleDeviceModel::finishQuery(QProcess *query, bool ran)
     }
     for (int i = 0; i < m_devices.size(); ++i) {
         if (m_devices.at(i).ssh == Ssh::Probing) {
-            probe(i);
+            m_probeQueue.push_back(i);
         }
     }
+    pumpProbes();
     if (wasRefreshing != refreshing()) {
         emit refreshingChanged();
     }
@@ -272,10 +279,27 @@ void TailscaleDeviceModel::setState(const QString &state, const QString &error)
     emit statusChanged();
 }
 
+void TailscaleDeviceModel::pumpProbes()
+{
+    if (m_pumpingProbes) {
+        return;
+    }
+    m_pumpingProbes = true;
+    while (m_activeProbes < kMaxConcurrentProbes && !m_probeQueue.isEmpty()) {
+        const int deviceIndex = m_probeQueue.takeFirst();
+        if (deviceIndex < 0 || deviceIndex >= m_devices.size() || m_devices.at(deviceIndex).ssh != Ssh::Probing) {
+            continue;
+        }
+        probe(deviceIndex);
+    }
+    m_pumpingProbes = false;
+}
+
 void TailscaleDeviceModel::probe(int deviceIndex)
 {
     const QString address = m_devices.at(deviceIndex).peer.addresses.value(0);
     const quint64 generation = m_generation;
+    ++m_activeProbes;
     if (address.isEmpty()) {
         QTimer::singleShot(0, this, [this, generation, deviceIndex]() { finishProbe(generation, deviceIndex, false); });
         return;
@@ -286,6 +310,7 @@ void TailscaleDeviceModel::probe(int deviceIndex)
     const auto done = [this, socket, generation, deviceIndex](bool open) {
         socket->disconnect(this);
         socket->abort();
+        m_probes.removeOne(socket);
         socket->deleteLater();
         finishProbe(generation, deviceIndex, open);
     };
@@ -301,6 +326,7 @@ void TailscaleDeviceModel::finishProbe(quint64 generation, int deviceIndex, bool
         || m_devices.at(deviceIndex).ssh != Ssh::Probing) {
         return;
     }
+    m_activeProbes = std::max(0, m_activeProbes - 1);
     const bool wasRefreshing = refreshing();
     m_devices[deviceIndex].ssh = open ? Ssh::Open : Ssh::Closed;
     const int row = int(m_rows.indexOf(deviceIndex));
@@ -321,6 +347,7 @@ void TailscaleDeviceModel::finishProbe(quint64 generation, int deviceIndex, bool
         endInsertRows();
     }
     emit devicesChanged();
+    pumpProbes();
     if (wasRefreshing != refreshing()) {
         emit refreshingChanged();
     }
@@ -328,6 +355,8 @@ void TailscaleDeviceModel::finishProbe(quint64 generation, int deviceIndex, bool
 
 void TailscaleDeviceModel::cancelProbes()
 {
+    m_probeQueue.clear();
+    m_activeProbes = 0;
     for (const QPointer<QTcpSocket> &socket : std::as_const(m_probes)) {
         if (socket) {
             socket->disconnect(this);

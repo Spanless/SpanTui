@@ -17,6 +17,7 @@ AnchorPanel {
 
     onOpening: {
         refsTree.clearFilterAndFocus()
+        refsTree.ensureFresh()
         Qt.callLater(function() { refsTree.clearFilterAndFocus() })
         if (root.repository)
             root.repository.probeWorktreeChanges()

@@ -12,22 +12,6 @@ const QString kZoneCenter = QStringLiteral("center");
 const QString kZoneRight = QStringLiteral("right");
 const QString kProjectsKind = QStringLiteral("projects");
 
-bool nearlyEqual(qreal a, qreal b)
-{
-    return std::abs(a - b) <= 0.0001;
-}
-
-template <typename T>
-QVariantList toVariantList(const QVector<T> &values)
-{
-    QVariantList list;
-    list.reserve(values.size());
-    for (const T &value : values) {
-        list.append(value);
-    }
-    return list;
-}
-
 }
 
 WorkspaceLayout::WorkspaceLayout(QObject *parent)
@@ -58,12 +42,10 @@ QVariant WorkspaceLayout::data(const QModelIndex &index, int role) const
         return tile.kind;
     case ZoneRole:
         return tile.inCenter() ? kZoneCenter : kZoneLeft;
-    case RowRole:
-        return tile.row;
-    case RowSpanRole:
-        return tile.rowSpan;
-    case ColumnRole:
-        return tile.column;
+    case CellRole: return m_cells.value(tile.id);
+    case EdgesRole:
+        return tile.inCenter() ? layout_tree::edgesOf(m_cells.value(tile.id), centerArea())
+                               : int(EdgeTop | EdgeLeft | EdgeBottom);
     case SessionIdRole:
         return tile.sessionId;
     case ProjectPathRole:
@@ -79,9 +61,8 @@ QHash<int, QByteArray> WorkspaceLayout::roleNames() const
         {IdRole, "id"},
         {KindRole, "kind"},
         {ZoneRole, "zone"},
-        {RowRole, "row"},
-        {RowSpanRole, "rowSpan"},
-        {ColumnRole, "column"},
+        {CellRole, "cell"},
+        {EdgesRole, "edges"},
         {SessionIdRole, "sessionId"},
         {ProjectPathRole, "projectPath"},
     };
@@ -89,12 +70,12 @@ QHash<int, QByteArray> WorkspaceLayout::roleNames() const
 
 int WorkspaceLayout::leftWidth() const
 {
-    return sideWidths(m_tiles, int(m_columnWidths.size()), m_leftFloating, m_rightFloating).left;
+    return sideWidths(centerMinWidth(), m_leftFloating, m_rightFloating).left;
 }
 
 int WorkspaceLayout::rightWidth() const
 {
-    return sideWidths(m_tiles, int(m_columnWidths.size()), m_leftFloating, m_rightFloating).right;
+    return sideWidths(centerMinWidth(), m_leftFloating, m_rightFloating).right;
 }
 
 bool WorkspaceLayout::leftShown() const
@@ -107,22 +88,9 @@ bool WorkspaceLayout::rightShown() const
     return m_rightFloating ? m_rightOverlayOpen : !m_rightCollapsed;
 }
 
-QVariantList WorkspaceLayout::centerRowRatios() const
+QRectF WorkspaceLayout::centerArea() const
 {
-    return toVariantList(m_rowRatios);
-}
-
-qreal WorkspaceLayout::centerRowRatio(int column) const
-{
-    if (column < 0 || column >= m_rowRatios.size()) {
-        return 0.5;
-    }
-    return m_rowRatios.at(column);
-}
-
-QVariantList WorkspaceLayout::centerColumnWidths() const
-{
-    return toVariantList(m_columnWidths);
+    return QRectF(0.0, 0.0, centerPixelWidth(), m_centerHeight);
 }
 
 QString WorkspaceLayout::showProjectsTile()
@@ -142,69 +110,51 @@ QString WorkspaceLayout::showProjectsTile()
 QString WorkspaceLayout::addProjectTile(const QString &kind,
                                         const QString &projectPath)
 {
-    if (!tile_grid::isProjectBoundKind(kind) || projectPath.trimmed().isEmpty()) {
+    if (!layout_tree::isProjectBoundKind(kind) || projectPath.trimmed().isEmpty()) {
         return {};
     }
     Tile tile;
     tile.id = allocateId();
     tile.kind = kind;
     tile.projectPath = projectPath;
-    placeInCenter(tile);
     return insertNewTile(tile);
 }
 
-int WorkspaceLayout::dropSlotAt(qreal xRatio, qreal yRatio) const
+bool WorkspaceLayout::applyCenterDrop(const QString &id, const QString &targetTileId, int slot)
 {
-    return tile_grid::dropSlotAt(xRatio, yRatio);
-}
-
-bool WorkspaceLayout::insertCenterTile(const QString &id, int column, int slot)
-{
-    QVector<Tile> tiles = m_tiles;
-    QVector<int> widths = m_columnWidths;
-    QVector<qreal> ratios = m_rowRatios;
-    if (!tile_grid::moveTile(tiles, widths, ratios, id, column, slot, centerPixelWidth())) {
+    if (!layout_tree::applyDrop(m_center, id, targetTileId, slot)) {
         return false;
     }
-    m_tiles = tiles;
-    m_columnWidths = widths;
-    m_rowRatios = ratios;
-    ensureRowRatioCount();
-    fillCenterColumns();
-    notifyAllTilesChanged();
+    refreshCenter();
+    notifyTilesChanged();
     emit geometryChanged();
     setFocused(id);
     return true;
 }
 
-QVariantMap WorkspaceLayout::previewCenterInsert(const QString &id, int column, int slot) const
+QVariantMap WorkspaceLayout::resolveCenterDrop(const QString &id, qreal x, qreal y, const QString &prevTargetTileId,
+                                               int prevSlot, qreal originX, qreal originY, bool guardOriginBand) const
 {
-    QVector<Tile> tiles = m_tiles;
-    QVector<int> widths = m_columnWidths;
-    QVector<qreal> ratios = m_rowRatios;
-    if (!tile_grid::moveTile(tiles, widths, ratios, id, column, slot, centerPixelWidth())) {
-        return {};
-    }
-    const SidePlan sides = planSides(tiles, int(widths.size()));
-    const int center = std::max(0, m_windowInnerWidth - sides.left - sides.right);
-    if (!widths.isEmpty()) {
-        widths = tile_grid::distributeWidths(widths, tiles, center);
-    }
-    const auto found = std::find_if(tiles.cbegin(), tiles.cend(),
-                                    [&id](const Tile &tile) { return tile.id == id; });
-    if (found == tiles.cend()) {
-        return {};
-    }
-    const qreal ratio = (found->column >= 0 && found->column < ratios.size())
-                            ? ratios.at(found->column)
-                            : 0.5;
+    const layout_tree::MinSizes mins = centerMinSizes();
+    const qreal left = leftWidth();
+    const auto areaFor = [this, left, &mins](const LayoutNode &tree) {
+        return centerAreaFor(tree, mins).translated(-left, 0.0);
+    };
+    const std::optional<QPointF> origin = std::isfinite(originX) && std::isfinite(originY)
+        ? std::optional<QPointF>(QPointF(originX, originY))
+        : std::nullopt;
+    const layout_tree::DropZone zone = layout_tree::resolveDrop(
+        m_center, mins, id, QPointF(x, y), centerArea(), areaFor, prevTargetTileId, prevSlot, origin, guardOriginBand);
     return {
-        {QStringLiteral("ok"), true},
-        {QStringLiteral("column"), found->column},
-        {QStringLiteral("row"), found->row},
-        {QStringLiteral("rowSpan"), found->rowSpan},
-        {QStringLiteral("columnWidths"), toVariantList(widths)},
-        {QStringLiteral("rowRatio"), ratio},
+        {QStringLiteral("ok"), zone.ok},
+        {QStringLiteral("overSource"), zone.overSource},
+        {QStringLiteral("originGuarded"), zone.originGuarded},
+        {QStringLiteral("slot"), zone.slot},
+        {QStringLiteral("targetTileId"), zone.targetTileId},
+        {QStringLiteral("x"), zone.rect.x()},
+        {QStringLiteral("y"), zone.rect.y()},
+        {QStringLiteral("width"), zone.rect.width()},
+        {QStringLiteral("height"), zone.rect.height()},
     };
 }
 
@@ -214,18 +164,15 @@ bool WorkspaceLayout::closeTile(const QString &id)
     if (row < 0) {
         return false;
     }
-    const Tile removed = m_tiles.at(row);
     beginRemoveRows(QModelIndex(), row, row);
     m_tiles.removeAt(row);
     endRemoveRows();
-    if (removed.inCenter()) {
-        compactCenterColumn(removed.column);
-    }
+    layout_tree::removeTile(m_center, id);
     if (m_focusedTileId == id) {
         setFocused(m_tiles.isEmpty() ? QString() : m_tiles.constLast().id);
     }
-    fillCenterColumns();
-    notifyAllTilesChanged();
+    refreshCenter();
+    notifyTilesChanged();
     emit geometryChanged();
     return true;
 }
@@ -280,7 +227,7 @@ bool WorkspaceLayout::setSideWidth(int px, int windowInnerWidth, int &stored, bo
             changed = true;
         }
     }
-    changed = fillCenterColumns() || changed;
+    refreshCenter();
     if (changed || sideState() != m_announcedSides) {
         emit geometryChanged();
         commitOrDeferGeometry();
@@ -300,7 +247,7 @@ bool WorkspaceLayout::setSideCollapsed(const QString &zone, bool collapsed)
         return true;
     }
     *target = collapsed;
-    fillCenterColumns();
+    refreshCenter();
     emit geometryChanged();
     commitOrDeferGeometry();
     return true;
@@ -349,63 +296,20 @@ bool WorkspaceLayout::setRightPage(const QString &page)
         return true;
     }
     m_rightPage = page;
-    emit geometryChanged();
+    emit rightPageChanged();
     commitOrDeferGeometry();
     return true;
 }
 
-bool WorkspaceLayout::setCenterRowRatio(int column, qreal ratio)
+bool WorkspaceLayout::setCenterSeam(const QString &path, int index, qreal position)
 {
-    if (column < 0 || column >= m_rowRatios.size()) {
+    if (!layout_tree::moveSeam(m_center, path, index, position, centerArea(), centerMinSizes())) {
         return false;
     }
-    const qreal clamped = clampedRowRatio(ratio);
-    if (nearlyEqual(m_rowRatios.at(column), clamped)) {
-        return true;
-    }
-    m_rowRatios[column] = clamped;
+    refreshCenter();
     emit geometryChanged();
     commitOrDeferGeometry();
     return true;
-}
-
-bool WorkspaceLayout::setCenterColumnWidth(int column, int width)
-{
-    if (column < 0 || column >= m_columnWidths.size()) {
-        return false;
-    }
-    if (m_columnWidths.size() == 1) {
-        fillCenterColumns();
-        return true;
-    }
-    if (column + 1 >= m_columnWidths.size()) {
-        return false;
-    }
-    const int pair = m_columnWidths.at(column) + m_columnWidths.at(column + 1);
-    const int clamped = clampedCenterColumnWidth(column, width);
-    if (clamped == m_columnWidths.at(column)
-        && pair - clamped == m_columnWidths.at(column + 1)) {
-        return true;
-    }
-    m_columnWidths[column] = clamped;
-    m_columnWidths[column + 1] = pair - clamped;
-    emit geometryChanged();
-    commitOrDeferGeometry();
-    return true;
-}
-
-int WorkspaceLayout::clampedCenterColumnWidth(int column, int width) const
-{
-    if (column < 0 || column + 1 >= m_columnWidths.size()) {
-        return 0;
-    }
-    const int minLeft = tile_grid::columnMinWidth(m_tiles, column);
-    const int minRight = tile_grid::columnMinWidth(m_tiles, column + 1);
-    const int pair = m_columnWidths.at(column) + m_columnWidths.at(column + 1);
-    if (pair < minLeft + minRight) {
-        return m_columnWidths.at(column);
-    }
-    return std::clamp(width, minLeft, pair - minRight);
 }
 
 void WorkspaceLayout::beginViewportTransaction()
@@ -425,8 +329,7 @@ void WorkspaceLayout::commitOrDeferGeometry()
 
 LayoutGeometry WorkspaceLayout::currentGeometry() const
 {
-    return {m_columnWidths, m_rowRatios, m_leftWidthStored, m_leftCollapsed,
-            m_rightWidthStored, m_rightCollapsed, m_rightPage};
+    return {m_center, m_leftWidthStored, m_leftCollapsed, m_rightWidthStored, m_rightCollapsed, m_rightPage};
 }
 
 void WorkspaceLayout::captureCommittedGeometry()
@@ -440,14 +343,6 @@ bool WorkspaceLayout::previewViewport(int width, int height)
         return false;
     }
     beginViewportTransaction();
-    // Derive every preview from m_committed so rounding/clamp errors do not
-    // accumulate across intermediate WM_SIZE events.
-    if (m_committed.columnWidths.size() == m_columnWidths.size()) {
-        m_columnWidths = m_committed.columnWidths;
-    }
-    if (m_committed.rowRatios.size() == m_rowRatios.size()) {
-        m_rowRatios = m_committed.rowRatios;
-    }
     bool changed = false;
     if (m_windowInnerWidth != width) {
         m_windowInnerWidth = width;
@@ -455,12 +350,10 @@ bool WorkspaceLayout::previewViewport(int width, int height)
     }
     if (m_centerHeight != height) {
         m_centerHeight = height;
-        ensureRowRatioCount();
         changed = true;
     }
-    const bool durableGeometryChanged = fillCenterColumns();
-    changed = durableGeometryChanged || changed || sideState() != m_announcedSides;
-    m_viewportCommitPending = m_viewportCommitPending || durableGeometryChanged;
+    refreshCenter();
+    changed = changed || sideState() != m_announcedSides;
     if (changed) {
         emit geometryChanged();
     }
@@ -493,14 +386,12 @@ bool WorkspaceLayout::restoreFromJson(const QString &json)
 
     beginResetModel();
     m_tiles = stored.tiles;
-    m_columnWidths = stored.geometry.columnWidths;
-    m_rowRatios = stored.geometry.rowRatios;
+    m_center = stored.geometry.center;
     m_leftWidthStored = std::max(kMinLeftWidth, stored.geometry.leftWidthStored);
     m_leftCollapsed = stored.geometry.leftCollapsed;
     m_rightWidthStored = std::max(kMinRightWidth, stored.geometry.rightWidthStored);
     m_rightCollapsed = stored.geometry.rightCollapsed;
     m_rightPage = isLegalRightPage(stored.geometry.rightPage) ? stored.geometry.rightPage : QStringLiteral("files");
-    ensureRowRatioCount();
     m_nextId = 1;
     for (const Tile &tile : m_tiles) {
         rememberId(tile.id);
@@ -511,12 +402,16 @@ bool WorkspaceLayout::restoreFromJson(const QString &json)
         m_focusedTileId = m_tiles.isEmpty() ? QString() : m_tiles.constFirst().id;
     m_viewportTransactionActive = false;
     m_viewportCommitPending = false;
-    updateFloating();
+    const CenterDelta delta = relayoutCenter();
     captureCommittedGeometry();
     endResetModel();
+    if (delta.seams) {
+        emit centerSeamsChanged();
+    }
     ++m_tilesRevision;
     emit tilesChanged();
     emit geometryChanged();
+    emit rightPageChanged();
     emit focusedTileIdChanged();
     return true;
 }
@@ -585,28 +480,26 @@ bool WorkspaceLayout::reconcileReferences(const QStringList &scopes, const QHash
     bool changed = false;
     for (int i = m_tiles.size() - 1; i >= 0; --i) {
         const Tile &tile = m_tiles.at(i);
-        const bool missingProject = tile_grid::isProjectBoundKind(tile.kind) && !scopes.contains(tile.projectPath);
+        const bool missingProject = layout_tree::isProjectBoundKind(tile.kind) && !scopes.contains(tile.projectPath);
         const auto sessionScope = sessionScopes.constFind(tile.sessionId);
         const bool missingSession = tile.kind == QLatin1String("terminal")
             && (sessionScope == sessionScopes.constEnd() || *sessionScope != tile.projectPath);
         if (!missingProject && !missingSession) {
             continue;
         }
-        const Tile removed = tile;
+        const QString removedId = tile.id;
         beginRemoveRows(QModelIndex(), i, i);
         m_tiles.removeAt(i);
         endRemoveRows();
-        if (removed.inCenter()) {
-            compactCenterColumn(removed.column);
-        }
+        layout_tree::removeTile(m_center, removedId);
         changed = true;
     }
     if (changed) {
-        fillCenterColumns();
+        refreshCenter();
         if (indexOfId(m_focusedTileId) < 0) {
             setFocused(m_tiles.isEmpty() ? QString() : m_tiles.constFirst().id);
         }
-        notifyAllTilesChanged();
+        notifyTilesChanged();
         emit geometryChanged();
     }
     return changed;
@@ -618,9 +511,6 @@ QVariantMap WorkspaceLayout::tileToMap(const Tile &tile)
         {QStringLiteral("id"), tile.id},
         {QStringLiteral("kind"), tile.kind},
         {QStringLiteral("zone"), tile.inCenter() ? kZoneCenter : kZoneLeft},
-        {QStringLiteral("row"), tile.row},
-        {QStringLiteral("rowSpan"), tile.rowSpan},
-        {QStringLiteral("column"), tile.column},
         {QStringLiteral("sessionId"), tile.sessionId},
         {QStringLiteral("projectPath"), tile.projectPath},
     };
@@ -630,14 +520,6 @@ std::optional<WorkspaceLayout::Tile> WorkspaceLayout::tile(const QString &id) co
 {
     const int row = indexOfId(id);
     return row < 0 ? std::nullopt : std::optional<Tile>(m_tiles.at(row));
-}
-
-bool WorkspaceLayout::centerColumnStacked(int column) const
-{
-    const QVector<int> occupants = tile_grid::columnOccupants(m_tiles, column);
-    const auto stacked =
-        std::count_if(occupants.cbegin(), occupants.cend(), [this](int i) { return m_tiles.at(i).rowSpan != 2; });
-    return stacked >= 2;
 }
 
 QVariantMap WorkspaceLayout::tileById(const QString &id) const
@@ -691,70 +573,97 @@ QString WorkspaceLayout::insertNewTile(const Tile &tile)
     const int row = m_tiles.size();
     beginInsertRows(QModelIndex(), row, row);
     m_tiles.append(tile);
-    endInsertRows();
     if (tile.inCenter()) {
-        growColumnCount(std::max(int(m_columnWidths.size()), tile.column + 1));
-    } else {
-        fillCenterColumns();
+        layout_tree::placeNewTile(m_center, tile.id);
     }
+    // Lay out before the row appears so the new delegate starts at its final cell.
+    const CenterDelta delta = relayoutCenter();
+    endInsertRows();
+    announceCenter(delta, tile.id);
     notifyTilesChanged();
     emit geometryChanged();
     setFocused(tile.id);
     return tile.id;
 }
 
-void WorkspaceLayout::placeInCenter(Tile &tile)
+WorkspaceLayout::CenterDelta WorkspaceLayout::relayoutCenter()
 {
-    const int columns = tile_grid::columnCount(m_tiles);
-    for (int column = 0; column < columns; ++column) {
-        const QVector<int> occupants = tile_grid::columnOccupants(m_tiles, column);
-        const int occupant = occupants.size() == 1 ? occupants.constFirst() : -1;
-        if (occupant >= 0 && m_tiles.at(occupant).rowSpan == 2) {
-            m_tiles[occupant].row = 0;
-            m_tiles[occupant].rowSpan = 1;
-            emit dataChanged(index(occupant, 0), index(occupant, 0));
-            tile.column = column;
-            tile.row = 1;
-            tile.rowSpan = 1;
-            return;
+    const layout_tree::MinSizes mins = m_center.isEmpty() ? layout_tree::MinSizes{} : centerMinSizes();
+    m_centerMinWidth = centerMinWidthFor(m_center, mins);
+    updateFloating(m_centerMinWidth);
+    const SidePlan sides = sideWidths(m_centerMinWidth, m_leftFloating, m_rightFloating);
+    const QRectF area(0.0, 0.0, std::max(0, m_windowInnerWidth - sides.left - sides.right), m_centerHeight);
+    const layout_tree::Frame frame = layout_tree::layoutFrame(m_center, area, mins);
+    CenterDelta delta;
+    const bool areaChanged = area != m_cellArea;
+    for (auto it = frame.cells.cbegin(); it != frame.cells.cend(); ++it) {
+        if (areaChanged || m_cells.value(it.key()) != it.value()) {
+            delta.cells.append(it.key());
         }
     }
-    tile.column = columns;
-    tile.row = 0;
-    tile.rowSpan = 2;
-    if (columns == 0) {
-        m_columnWidths = {tile_grid::minWidthForKind(tile.kind)};
-        m_rowRatios = {0.5};
+    m_cells = frame.cells;
+    m_cellArea = area;
+    QVariantList seams;
+    for (const layout_tree::Seam &seam : frame.seams) {
+        const bool vertical = seam.axis == Qt::Horizontal;
+        seams.append(QVariantMap{
+            {QStringLiteral("path"), seam.path},
+            {QStringLiteral("index"), seam.index},
+            {QStringLiteral("vertical"), vertical},
+            {QStringLiteral("x"), seam.line.x()},
+            {QStringLiteral("y"), seam.line.y()},
+            {QStringLiteral("length"), vertical ? seam.line.height() : seam.line.width()},
+            {QStringLiteral("position"), seam.position},
+            {QStringLiteral("minPosition"), seam.minPosition},
+            {QStringLiteral("maxPosition"), seam.maxPosition},
+        });
+    }
+    delta.seams = seams != m_seams;
+    m_seams = seams;
+    return delta;
+}
+
+void WorkspaceLayout::announceCenter(const CenterDelta &delta, const QString &skipId)
+{
+    for (const QString &id : delta.cells) {
+        const int row = id == skipId ? -1 : indexOfId(id);
+        if (row >= 0) {
+            emit dataChanged(index(row, 0), index(row, 0), {CellRole, EdgesRole});
+        }
+    }
+    if (delta.seams) {
+        emit centerSeamsChanged();
     }
 }
 
-void WorkspaceLayout::compactCenterColumn(int column)
+bool WorkspaceLayout::refreshCenter()
 {
-    if (tile_grid::vacateColumn(m_tiles, m_columnWidths, m_rowRatios, column)) {
-        tile_grid::reconcileWidths(m_columnWidths, m_tiles, centerPixelWidth());
-    }
+    const CenterDelta delta = relayoutCenter();
+    announceCenter(delta);
+    return !delta.cells.isEmpty();
 }
 
-void WorkspaceLayout::growColumnCount(int count)
+layout_tree::MinSizes WorkspaceLayout::centerMinSizes() const
 {
-    m_columnWidths.resize(count);
-    tile_grid::fillNewColumnWidths(m_columnWidths, 1);
-    ensureRowRatioCount();
-    fillCenterColumns();
+    layout_tree::MinSizes mins;
+    mins.reserve(m_tiles.size());
+    for (const Tile &tile : m_tiles) {
+        if (tile.inCenter()) {
+            mins.insert(tile.id, layout_tree::minSizeForKind(tile.kind));
+        }
+    }
+    return mins;
 }
 
-bool WorkspaceLayout::fillCenterColumns()
+int WorkspaceLayout::centerMinWidthFor(const LayoutNode &tree, const layout_tree::MinSizes &mins) const
 {
-    updateFloating();
-    if (m_columnWidths.isEmpty()) {
-        return false;
-    }
-    const QVector<int> next = tile_grid::distributeWidths(m_columnWidths, m_tiles, centerPixelWidth());
-    if (next == m_columnWidths) {
-        return false;
-    }
-    m_columnWidths = next;
-    return true;
+    return std::max(kMinCenterWidth, int(std::ceil(layout_tree::minSize(tree, mins).width())));
+}
+
+QRectF WorkspaceLayout::centerAreaFor(const LayoutNode &tree, const layout_tree::MinSizes &mins) const
+{
+    const SidePlan plan = planSides(centerMinWidthFor(tree, mins));
+    return QRectF(plan.left, 0.0, std::max(0, m_windowInnerWidth - plan.left - plan.right), m_centerHeight);
 }
 
 void WorkspaceLayout::notifyTilesChanged()
@@ -768,29 +677,13 @@ void WorkspaceLayout::notifyTilesChanged()
     emit tilesChanged();
 }
 
-void WorkspaceLayout::notifyAllTilesChanged()
-{
-    if (!m_tiles.isEmpty()) {
-        emit dataChanged(index(0, 0), index(m_tiles.size() - 1, 0));
-    }
-    notifyTilesChanged();
-}
-
 int WorkspaceLayout::centerPixelWidth() const
 {
-    return std::max(0, m_windowInnerWidth - leftWidth() - rightWidth());
+    const SidePlan sides = sideWidths(centerMinWidth(), m_leftFloating, m_rightFloating);
+    return std::max(0, m_windowInnerWidth - sides.left - sides.right);
 }
 
 namespace {
-
-int columnMinimumsSum(const QVector<Tile> &tiles, int columns)
-{
-    int sum = 0;
-    for (int column = 0; column < columns; ++column) {
-        sum += tile_grid::columnMinWidth(tiles, column);
-    }
-    return std::max(kMinCenterWidth, sum);
-}
 
 bool hasLeftZoneTile(const QVector<Tile> &tiles)
 {
@@ -801,14 +694,14 @@ bool hasLeftZoneTile(const QVector<Tile> &tiles)
 
 int WorkspaceLayout::centerMinWidth() const
 {
-    return columnMinimumsSum(m_tiles, int(m_columnWidths.size()));
+    return m_centerMinWidth;
 }
 
-WorkspaceLayout::SidePlan WorkspaceLayout::planSides(const QVector<Tile> &tiles, int columns) const
+WorkspaceLayout::SidePlan WorkspaceLayout::planSides(int centerMin) const
 {
-    const int left = hasLeftZoneTile(tiles) && !m_leftCollapsed ? std::min(m_leftWidthStored, kMinLeftWidth) : 0;
+    const int left = hasLeftZoneTile(m_tiles) && !m_leftCollapsed ? std::min(m_leftWidthStored, kMinLeftWidth) : 0;
     const int right = m_rightCollapsed ? 0 : std::min(m_rightWidthStored, kMinRightWidth);
-    const int need = columnMinimumsSum(tiles, columns);
+    const int need = centerMin;
     const auto centerFor = [&](bool leftFloats, bool rightFloats) {
         return m_windowInnerWidth - (leftFloats ? 0 : left) - (rightFloats ? 0 : right);
     };
@@ -826,16 +719,15 @@ WorkspaceLayout::SidePlan WorkspaceLayout::planSides(const QVector<Tile> &tiles,
     if (rightFloats && centerFor(leftFloats, false) >= need + kSideDockHysteresis) {
         rightFloats = false;
     }
-    return sideWidths(tiles, columns, leftFloats, rightFloats);
+    return sideWidths(centerMin, leftFloats, rightFloats);
 }
 
-WorkspaceLayout::SidePlan WorkspaceLayout::sideWidths(const QVector<Tile> &tiles, int columns, bool leftFloats,
-                                                      bool rightFloats) const
+WorkspaceLayout::SidePlan WorkspaceLayout::sideWidths(int centerMin, bool leftFloats, bool rightFloats) const
 {
     SidePlan plan{leftFloats, rightFloats, 0, 0};
-    plan.left = hasLeftZoneTile(tiles) && !m_leftCollapsed && !leftFloats ? m_leftWidthStored : 0;
+    plan.left = hasLeftZoneTile(m_tiles) && !m_leftCollapsed && !leftFloats ? m_leftWidthStored : 0;
     plan.right = !m_rightCollapsed && !rightFloats ? m_rightWidthStored : 0;
-    int excess = plan.left + plan.right - (m_windowInnerWidth - columnMinimumsSum(tiles, columns));
+    int excess = plan.left + plan.right - (m_windowInnerWidth - centerMin);
     const auto giveWay = [&excess](int &width, int minimum) {
         const int give = std::clamp(excess, 0, std::max(0, width - minimum));
         width -= give;
@@ -850,9 +742,9 @@ WorkspaceLayout::SidePlan WorkspaceLayout::sideWidths(const QVector<Tile> &tiles
     return plan;
 }
 
-bool WorkspaceLayout::updateFloating()
+bool WorkspaceLayout::updateFloating(int centerMin)
 {
-    const SidePlan sides = planSides(m_tiles, int(m_columnWidths.size()));
+    const SidePlan sides = planSides(centerMin);
     const bool changed = sides.leftFloats != m_leftFloating || sides.rightFloats != m_rightFloating;
     m_leftFloating = sides.leftFloats;
     m_rightFloating = sides.rightFloats;
@@ -877,19 +769,6 @@ void WorkspaceLayout::syncSides()
     emit sidesChanged();
 }
 
-qreal WorkspaceLayout::clampedRowRatio(qreal ratio) const
-{
-    return tile_grid::clampedRowRatio(ratio, m_centerHeight);
-}
-
-void WorkspaceLayout::ensureRowRatioCount()
-{
-    m_rowRatios.resize(m_columnWidths.size(), 0.5);
-    for (qreal &ratio : m_rowRatios) {
-        ratio = clampedRowRatio(ratio);
-    }
-}
-
 void WorkspaceLayout::resetToDefault()
 {
     beginResetModel();
@@ -898,8 +777,11 @@ void WorkspaceLayout::resetToDefault()
     projects.id = allocateId();
     projects.kind = kProjectsKind;
     m_tiles = {projects};
-    m_columnWidths.clear();
-    m_rowRatios.clear();
+    m_center = LayoutNode();
+    m_cells.clear();
+    m_cellArea = QRectF();
+    const bool hadSeams = !m_seams.isEmpty();
+    m_seams.clear();
     m_leftWidthStored = kMinLeftWidth;
     m_leftCollapsed = false;
     m_rightWidthStored = kDefaultRightWidth;
@@ -907,12 +789,17 @@ void WorkspaceLayout::resetToDefault()
     m_rightPage = QStringLiteral("files");
     m_viewportTransactionActive = false;
     m_viewportCommitPending = false;
-    updateFloating();
+    m_centerMinWidth = kMinCenterWidth;
+    updateFloating(m_centerMinWidth);
     captureCommittedGeometry();
     m_focusedTileId = projects.id;
     endResetModel();
+    if (hadSeams) {
+        emit centerSeamsChanged();
+    }
     emit tilesChanged();
     emit geometryChanged();
+    emit rightPageChanged();
     emit focusedTileIdChanged();
 }
 

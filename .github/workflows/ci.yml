@@ -1,18 +1,14 @@
 name: CI
 
-# Every pull request is tested here, each in its own run, and `windows` and
-# `macos` are the required status checks; nobody waits for anyone else's run.
-# - A pull request into dev runs the core tests plus the tests its changes
-#   touch (dev ci --core).
-# - Every other run is the full suite: the run after a merge into dev, which
-#   blocks nobody, catches what the narrower pull request run missed within
-#   one merge, and keeps dev's compiler cache warm for the pull requests that
-#   branch from it; dev -> master normally reuses that result.
-# A tree that already passed is not tested again (see the `reuse` job).
-# Push to master packages, signs, and publishes vX.Y.Z (docs/dev.md).
-# Actions are pinned to commit SHAs (the tag in the trailing comment);
-# Dependabot proposes updates (.github/dependabot.yml). Tool versions come
-# from tools/toolchain-versions.json.
+# Unified symmetric CI driven by `python dev.py` (docs/dev.md):
+# - `reuse` (ubuntu, ~5s): skips drafts / already-tested trees, detects docs-only PRs
+#   and packaging-sensitive changes.
+# - `lint` (ubuntu, ~5-15s): runs static checks, devtool unit tests, and clang-format.
+# - `windows` & `macos` (matrix, parallel): run `python dev.py ci` (--core on PR -> dev).
+# - `package-check` (matrix, parallel): rehearses packaging only when packaging-sensitive
+#   paths change on dev, on dev -> master PRs, or when manually dispatched.
+# - `release-windows` + `release-macos` -> `release` (ubuntu, ~10s): on push to master,
+#   packages both platforms in parallel (with sccache + lld) and publishes vX.Y.Z.
 on:
   pull_request:
     branches: [master, dev]
@@ -20,30 +16,20 @@ on:
   push:
     branches: [master, dev]
   workflow_dispatch:
+    inputs:
+      verify_package:
+        description: Rehearse Release packaging on Windows and macOS
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
-# A newer run replaces an older one of the same pull request or branch,
-# except on master: cancelling a release half-way would leave a draft behind.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
-  # Decides on a cheap Linux runner how much of the Windows job has to run.
-  # skip: nothing, for a draft pull request, or when the commit under test has
-  # the same tree as a commit whose push run already passed (the dev -> master
-  # pull request and its merge commit both carry the tree dev was tested
-  # with). Only push runs count: they run the full suite, and their head
-  # commit is exactly what they tested; a pull request run tests a merge with
-  # the base of that moment, and into dev only the core tests.
-  # docs_only: a pull request that changes only docs/ and top-level Markdown
-  # gets the static checks without a build. Push runs always build, so the run
-  # after the merge stays a full safety net.
-  # A failure here never skips anything.
-  # Linux jobs name the image version: the moving ubuntu-latest label changes
-  # image under the jobs and annotates every run while a migration is pending.
   reuse:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -54,23 +40,31 @@ jobs:
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
       docs_only: ${{ steps.decide.outputs.docs_only }}
+      run_package: ${{ steps.decide.outputs.run_package }}
     steps:
-      - name: Look for a draft, an already tested tree or a docs-only change
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Classify run (draft, reusable tree, docs-only, packaging impact)
         id: decide
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
           DRAFT: ${{ github.event.pull_request.draft }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          VERIFY_PACKAGE: ${{ inputs.verify_package }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
           skip=false
           docs_only=false
+          run_package=false
           if [ "$EVENT" = pull_request ] && [ "$DRAFT" = true ]; then
-            echo "Draft pull request; the build runs once it is ready for review."
+            echo "Draft pull request; checks run once ready for review."
             skip=true
           else
             case "$EVENT" in
@@ -83,386 +77,265 @@ jobs:
               candidate_tree=$(gh api "$repo/git/commits/$candidate" --jq .tree.sha)
               if [ "$tree" = "$candidate_tree" ] &&
                 [ "$(gh api "$repo/actions/workflows/ci.yml/runs?head_sha=$candidate&event=push&status=success" --jq .total_count)" -gt 0 ]; then
-                echo "Tree $tree already passed on $candidate; the build is skipped."
+                echo "Tree $tree already passed on $candidate; build and tests are skipped."
                 skip=true
               fi
             fi
             if [ "$skip" = false ] && [ "$EVENT" = pull_request ]; then
               files=$(gh api --paginate "$repo/pulls/$PR_NUMBER/files" --jq '.[].filename')
               if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -qvE '^docs/|^[^/]+\.md$'; then
-                echo "Only documentation changed; the static checks run without a build."
+                echo "Only documentation changed; lint runs without building."
                 docs_only=true
               fi
             fi
           fi
+
+          if [ "$EVENT" = push ] && [ "$REF" = "refs/heads/master" ]; then
+            run_package=true
+          elif [ "$EVENT" = pull_request ] && [ "$BASE_REF" = master ] && [ "$skip" = false ]; then
+            run_package=true
+          elif [ "$EVENT" = workflow_dispatch ] && [ "$VERIFY_PACKAGE" = true ]; then
+            run_package=true
+          elif [ "$EVENT" = push ] && [ "$REF" = "refs/heads/dev" ] && [ "$skip" = false ]; then
+            changed=$(gh api "$repo/commits/$GITHUB_SHA" --jq '.files[].filename' || true)
+            if printf '%s\n' "$changed" | PYTHONPATH=tools python3 -c "import sys; from devtool.commands.ci import touches_packaging_paths; raise SystemExit(0 if touches_packaging_paths(sys.stdin.read().splitlines()) else 1)"; then
+              echo "Packaging-sensitive files changed on dev; enabling package rehearsal."
+              run_package=true
+            fi
+          fi
+
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "run_package=$run_package" >> "$GITHUB_OUTPUT"
 
-  # The dev -> master pull request is a release: its version has to pass the
-  # release gate (tools/check-version.ps1) before the merge, not only when
-  # dev release runs after it. The checkout keeps the token, so the script
-  # can list origin's tags.
-  version:
-    if: github.event_name == 'pull_request' && github.base_ref == 'master'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Release version gate
-        shell: pwsh
-        run: ./tools/check-version.ps1
-
-  windows:
+  lint:
     needs: reuse
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
-    runs-on: windows-2022
-    timeout-minutes: 90
-    env:
-      BUILD: ${{ needs.reuse.outputs.docs_only != 'true' }}
-      # Core tests plus the affected ones for a pull request into dev; the
-      # full suite for every other run.
-      CORE: ${{ github.event_name == 'pull_request' && github.base_ref == 'dev' }}
-      # sccache keeps compiled objects in a local directory that travels
-      # between runs as one actions/cache archive (see the restore and save
-      # steps). The idle timeout is off so the server started below, which
-      # owns SCCACHE_DIR, serves the whole build.
-      SCCACHE_CACHE_SIZE: 2G
-      SCCACHE_IDLE_TIMEOUT: '0'
-      # The build scripts would otherwise move compiles to a server of the
-      # repository's own (port, cache folder) and miss the restored cache.
-      SPANTUI_SCCACHE: external
-      # Omit debug info on CI for smaller objects, cache archive, and faster links (docs/dev.md).
-      SPANTUI_DEBUG_INFO: 'OFF'
-      # sccache caches compiles, not links; ld.lld (runner LLVM) cuts link time.
-      SPANTUI_LINKER: lld
-      # Pin rcc mtime (2000-01-01) so generated qrc objects hit sccache across checkouts; release omits it.
-      QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      # Two commits deep: a core run diffs the tested merge against its first
-      # parent.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
-      # The one place the Qt, MinGW, clang-format and sccache versions are
-      # written; dev release refuses to package with a different Qt or MinGW.
-      - name: Read the pinned tool versions
-        id: versions
-        shell: pwsh
+      - name: Static checks & devtool unit tests
+        shell: bash
         run: |
-          $v = Get-Content tools/toolchain-versions.json -Raw | ConvertFrom-Json
-          "clang_format=$($v.clangFormat)" >> $env:GITHUB_OUTPUT
-          "sccache=$($v.sccache)" >> $env:GITHUB_OUTPUT
+          python3 dev.py check
+          python3 dev.py test-tools
 
-      # Pull requests into dev: the lines they add or change must match
-      # .clang-format (tools/check-format.ps1). The runner's own LLVM has
-      # another version, so the pinned one comes from PyPI. It runs before
-      # the long build so a formatting miss fails within a minute.
-      - name: C++ format of the changed lines
-        if: env.CORE == 'true'
-        shell: pwsh
-        env:
-          CLANG_FORMAT_VERSION: ${{ steps.versions.outputs.clang_format }}
+      - name: C++ format of changed lines
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+        shell: bash
         run: |
-          python -m pip install --disable-pip-version-check --quiet "clang-format==$env:CLANG_FORMAT_VERSION"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:PATH = (python -c "import sysconfig; print(sysconfig.get_path('scripts'))") + ';' + $env:PATH
-          $base = git rev-parse --verify --quiet 'HEAD^1^{commit}'
-          if ($LASTEXITCODE -ne 0 -or -not $base) { Write-Host 'No base commit; nothing to compare.'; exit 0 }
-          ./tools/check-format.ps1 -Base $base -Require
-          exit $LASTEXITCODE
+          base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}' || true)
+          if [ -z "$base" ]; then
+            echo "No base commit; nothing to compare."
+            exit 0
+          fi
+          if ! git diff --name-only --diff-filter=ACMR "$base" | grep -qE '\.(h|hpp|cpp|cc)$'; then
+            echo "No C++ files changed; skipping clang-format install."
+            exit 0
+          fi
+          ver=$(jq -r .clangFormat tools/toolchain-versions.json)
+          python3 -m pip install --disable-pip-version-check --quiet --break-system-packages "clang-format==$ver"
+          export PATH="$HOME/.local/bin:$PATH"
+          python3 dev.py check --only format --base "$base" --require-format
 
-      # Pinned Qt and MinGW from one actions/cache archive; sets
-      # SPANTUI_QT_SDK_ROOT (.github/actions/setup-qt).
-      - name: Set up Qt and MinGW
-        if: env.BUILD == 'true'
-        uses: ./.github/actions/setup-qt
+  # Required status check for dev -> master pull requests (.github/rulesets/master-branch.json).
+  version:
+    if: github.event_name == 'pull_request' && github.base_ref == 'master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Release version gate
+        shell: bash
+        run: python3 dev.py check --version
 
-      # One archive instead of one cache request per object: with sccache's
-      # GitHub Actions backend a fully cached build still spent minutes
-      # fetching ~450 objects one by one. Every run restores the newest
-      # archive it can see: a pull request its own from an earlier push, else
-      # its base branch's.
-      - name: Restore the compiler cache
-        if: env.BUILD == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: sccache-windows-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: sccache-windows-
-
-      # CMakeLists.txt picks sccache up from PATH as the compiler launcher
-      # (configure prints "Compiler cache: ..."). The server is started here
-      # so a cache failure shows in this step instead of silently falling back
-      # to uncached compiles. The version is pinned: by default the action
-      # takes the newest sccache release. Its post step would annotate the run
-      # with the statistics of a fresh, empty server (ours has been stopped by
-      # then: "0% - 0 hits"); the statistics step below prints the real ones.
-      - name: Set up sccache
-        if: env.BUILD == 'true'
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v${{ steps.versions.outputs.sccache }}
-          disable_annotations: true
-
-      - name: Start sccache
-        if: env.BUILD == 'true'
-        shell: pwsh
-        run: |
-          $env:SCCACHE_DIR = Join-Path $env:RUNNER_TEMP 'sccache'
-          "SCCACHE_DIR=$env:SCCACHE_DIR" >> $env:GITHUB_ENV
-          Split-Path -Parent $env:SCCACHE_PATH >> $env:GITHUB_PATH
-          & $env:SCCACHE_PATH --start-server
-          & $env:SCCACHE_PATH --show-stats
-
-      # A core run measures the changes from the base the pull request merges
-      # into: the first parent of the tested merge. The base goes in as a hash:
-      # cmd would eat the ^ of HEAD^1.
-      - name: Checks, build and tests
-        if: env.BUILD == 'true'
-        shell: pwsh
-        run: |
-          $ciArgs = @('ci')
-          if ($env:CORE -eq 'true') {
-            $base = git rev-parse --verify --quiet 'HEAD^1^{commit}'
-            if ($LASTEXITCODE -eq 0 -and $base) { $ciArgs += @('--core', '--base', $base) }
-            else { Write-Host 'No base commit; running the full suite.' }
-          }
-          & .\dev.bat @ciArgs
-          exit $LASTEXITCODE
-
-      # Where the build time went, read from Ninja's log: busy time per kind
-      # of step (summed over parallel jobs) and the slowest steps. Tuning
-      # reads this from runs that happen anyway instead of extra runs.
-      - name: Build profile
-        if: ${{ always() && env.BUILD == 'true' }}
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $log = 'target\build\.ninja_log'
-          if (-not (Test-Path -LiteralPath $log)) { Write-Host 'No Ninja log.'; exit 0 }
-          $seen = @{}
-          $steps = Get-Content -LiteralPath $log | Where-Object { $_ -notmatch '^#' } | ForEach-Object {
-            $f = $_ -split "`t"
-            # A step with several outputs (moc, qmlcachegen) logs one line per
-            # output with the same times and command hash; count it once.
-            $id = "$($f[0])/$($f[1])/$($f[4])"
-            if ($seen.ContainsKey($id)) { return }
-            $seen[$id] = $true
-            $out = $f[3]
-            $kind = switch -Regex ($out) {
-              'qmlcache/.*\.obj$' { 'compile (QML)'; break }
-              '\.obj$' { 'compile (C++)'; break }
-              'qmlcache/.*\.cpp$' { 'qmlcachegen'; break }
-              '_autogen/|mocs_compilation|moc_' { 'moc'; break }
-              'qrc_|\.rcc/' { 'rcc'; break }
-              '\.(exe|dll)$' { 'link'; break }
-              '\.a$' { 'archive'; break }
-              default { 'other' }
-            }
-            [pscustomobject]@{ Seconds = ([int64]$f[1] - [int64]$f[0]) / 1000; Kind = $kind; Output = $out }
-          }
-          $steps | Group-Object Kind | ForEach-Object {
-            [pscustomobject]@{ Kind = $_.Name; Steps = $_.Count; Seconds = [math]::Round(($_.Group | Measure-Object Seconds -Sum).Sum) }
-          } | Sort-Object Seconds -Descending | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-          $steps | Sort-Object Seconds -Descending | Select-Object -First 20 |
-            Format-Table @{ n = 'Seconds'; e = { '{0:N1}' -f $_.Seconds } }, Kind, Output -AutoSize | Out-String -Width 250 | Write-Host
-
-      - name: Checks only (documentation change)
-        if: env.BUILD != 'true'
-        shell: cmd
-        run: dev.bat check
-
-      # Stopping the server prints the statistics and flushes the directory
-      # before it is archived.
-      - name: Compiler cache statistics
-        if: ${{ always() && env.BUILD == 'true' }}
-        shell: pwsh
-        run: sccache --stop-server
-
-      # dev's push runs save for the pull requests that branch from it; a
-      # pull request saves for its own next push, so a fix-up rebuilds only
-      # what it changed. Pull requests cannot see each other's archives: one
-      # opened before dev's push run has saved compiles everything once. An
-      # archive is about 40 MB without debug info, far inside the
-      # repository's 10 GB quota; GitHub evicts the least recently used
-      # first, and dev's newest is restored by every new pull request.
-      # A failed build or test run still saves what it compiled.
-      - name: Save the compiler cache
-        if: ${{ !cancelled() && env.BUILD == 'true' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: sccache-windows-${{ github.run_id }}-${{ github.run_attempt }}
-
-  # Apple Silicon: a Debug build and the whole suite (a dozen targets, under
-  # a minute), so no core/affected split. The static checks are
-  # platform-neutral and stay in the Windows job; a docs-only change skips
-  # this job. macOS builds are not signed or released.
-  macos:
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.reuse.outputs.docs_only != 'true' }}
-    runs-on: macos-15
-    timeout-minutes: 60
+  # Matrix job emitting exact required check contexts `windows` and `macos`.
+  test:
+    name: ${{ matrix.name }}
+    needs: [reuse, lint]
+    if: >-
+      ${{ !cancelled() && (
+        needs.lint.result == 'failure' ||
+        (needs.lint.result == 'success' && needs.reuse.outputs.skip != 'true' && needs.reuse.outputs.docs_only != 'true')
+      ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-2022
+            cache_prefix: sccache-windows
+            cache_size: 2G
+            python: python
+          - name: macos
+            os: macos-15
+            cache_prefix: sccache-macos
+            cache_size: 1G
+            python: python3
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     env:
-      SCCACHE_CACHE_SIZE: 1G
-      SCCACHE_IDLE_TIMEOUT: '0'
+      CORE: ${{ github.event_name == 'pull_request' && github.base_ref == 'dev' }}
+      SPANTUI_DEBUG_INFO: 'OFF'
+      SPANTUI_LINKER: auto
+      QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Fail fast if lint failed
+        if: needs.lint.result != 'success'
+        shell: bash
+        run: |
+          echo "::error::Static checks in 'lint' failed; fix lint before building."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-prefix: ${{ matrix.cache_prefix }}
+          cache-suffix: test
+          cache-size: ${{ matrix.cache_size }}
+
+      - name: Build and tests
+        shell: bash
+        env:
+          PY: ${{ matrix.python }}
+        run: |
+          args=(dev.py ci --skip-check --profile)
+          if [ "$CORE" = true ]; then
+            base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}' || true)
+            if [ -n "$base" ]; then
+              args+=(--core --base "$base")
+            else
+              echo "No base commit; running full suite."
+            fi
+          fi
+          "$PY" "${args[@]}"
+
+      - name: Save sccache
+        if: always()
+        uses: ./.github/actions/save-sccache
+        with:
+          key-prefix: ${{ matrix.cache_prefix }}
+          key-suffix: test
+          save: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}
+
+  # Symmetric packaging rehearsal (dev packaging-impact pushes, dev -> master PRs, manual runs).
+  package-check:
+    name: package-check (${{ matrix.name }})
+    needs: [reuse, lint, test]
+    if: >-
+      ${{ !cancelled() &&
+          !(github.event_name == 'push' && github.ref == 'refs/heads/master') &&
+          needs.reuse.outputs.run_package == 'true' &&
+          needs.lint.result == 'success' &&
+          needs.test.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-2022
+            cache_prefix: sccache-windows
+            cache_size: 2G
+            python: python
+            pkg_flag: --quick
+          - name: macos
+            os: macos-15
+            cache_prefix: sccache-macos
+            cache_size: 1G
+            python: python3
+            pkg_flag: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      SPANTUI_DEBUG_INFO: 'OFF'
+      SPANTUI_LINKER: auto
       QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The repository ships the Windows libghostty-vt only; macOS links one
-      # built from the commit docs/legal/libghostty-vt.md records, with the
-      # pinned Zig, cached per commit and Zig version.
-      - name: Read the pinned tool versions
-        id: versions
-        shell: bash
-        run: |
-          echo "sccache=$(jq -r .sccache tools/toolchain-versions.json)" >> "$GITHUB_OUTPUT"
-          echo "zig=$(jq -r .zig tools/toolchain-versions.json)" >> "$GITHUB_OUTPUT"
-          commit=$(grep -oE '[0-9a-f]{40}' docs/legal/libghostty-vt.md | head -1)
-          [ -n "$commit" ] || { echo '::error::No libghostty-vt commit in docs/legal/libghostty-vt.md'; exit 1; }
-          echo "ghostty=$commit" >> "$GITHUB_OUTPUT"
-          echo "ghostty_dir=$RUNNER_TEMP/libghostty-vt" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Qt
-        uses: ./.github/actions/setup-qt
-
-      - name: Restore libghostty-vt
-        id: ghostty
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
         with:
-          path: ${{ steps.versions.outputs.ghostty_dir }}
-          key: libghostty-vt-aarch64-macos-${{ steps.versions.outputs.ghostty }}-zig${{ steps.versions.outputs.zig }}
+          cache-prefix: ${{ matrix.cache_prefix }}
+          cache-suffix: pkg
+          cache-size: ${{ matrix.cache_size }}
 
-      - name: Set up Zig
-        if: steps.ghostty.outputs.cache-hit != 'true'
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: ${{ steps.versions.outputs.zig }}
-          use-cache: false
-
-      - name: Build libghostty-vt
-        if: steps.ghostty.outputs.cache-hit != 'true'
+      - name: Rehearse Release package
         shell: bash
         env:
-          COMMIT: ${{ steps.versions.outputs.ghostty }}
-          OUT: ${{ steps.versions.outputs.ghostty_dir }}
+          PY: ${{ matrix.python }}
+          PKG_FLAG: ${{ matrix.pkg_flag }}
         run: |
-          src="$RUNNER_TEMP/ghostty"
-          git init --quiet "$src"
-          git -C "$src" fetch --quiet --depth 1 https://github.com/ghostty-org/ghostty "$COMMIT"
-          git -C "$src" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
-          (cd "$src" && zig build -Demit-lib-vt -Demit-xcframework=false \
-            -Dtarget=aarch64-macos -Doptimize=ReleaseFast --prefix "$OUT")
-          test -f "$OUT/lib/libghostty-vt.a"
-          diff -rq "$OUT/include/ghostty" src/terminal/vendor/libghostty-vt/include/ghostty ||
-            echo '::warning::Built libghostty-vt headers differ from src/terminal/vendor/libghostty-vt/include'
+          if [ -n "$PKG_FLAG" ]; then
+            "$PY" dev.py package "$PKG_FLAG" --out "$RUNNER_TEMP/pkg-out"
+          else
+            "$PY" dev.py package --out "$RUNNER_TEMP/pkg-out"
+          fi
 
-      - name: Save libghostty-vt
-        if: steps.ghostty.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Upload rehearsal archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ steps.versions.outputs.ghostty_dir }}
-          key: libghostty-vt-aarch64-macos-${{ steps.versions.outputs.ghostty }}-zig${{ steps.versions.outputs.zig }}
+          name: package-check-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/pkg-out/SpanTui-*.zip
+            ${{ runner.temp }}/pkg-out/release-manifest.json
+          if-no-files-found: error
+          retention-days: 3
 
-      - name: Install Ninja
-        shell: bash
-        run: command -v ninja >/dev/null || brew install --quiet ninja
-
-      # Same archive scheme as the Windows job, under its own key prefix.
-      - name: Restore the compiler cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-macos-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: sccache-macos-
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v${{ steps.versions.outputs.sccache }}
-          disable_annotations: true
-
-      - name: Start sccache
-        shell: bash
-        run: |
-          echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
-          SCCACHE_DIR="$RUNNER_TEMP/sccache" "$SCCACHE_PATH" --start-server
-          "$SCCACHE_PATH" --show-stats
-
-      # SPANTUI_SCCACHE=external makes CMake launch sccache directly (the
-      # depfile-rewriting launcher is for local worktrees).
-      - name: Build and tests
-        shell: bash
-        env:
-          SPANTUI_SCCACHE: external
-          GHOSTTY_LIB: ${{ steps.versions.outputs.ghostty_dir }}/lib/libghostty-vt.a
-        run: |
-          export PATH="$(dirname "$SCCACHE_PATH"):$PATH"
-          cmake -S . -B target/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_PREFIX_PATH="$SPANTUI_QT_ROOT" \
-            -DSPANTUI_LIBGHOSTTY_VT_LIBRARY="$GHOSTTY_LIB" \
-            -DSPANTUI_DEBUG_INFO=OFF
-          cmake --build target/build
-          ctest --test-dir target/build --output-on-failure --timeout 300
-
-      - name: Compiler cache statistics
+      - name: Save sccache
         if: always()
-        shell: bash
-        run: '"$SCCACHE_PATH" --stop-server || true'
-
-      - name: Save the compiler cache
-        if: ${{ !cancelled() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/save-sccache
         with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          key-prefix: ${{ matrix.cache_prefix }}
+          key-suffix: pkg
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
 
-  # A push to master is the merge of a dev -> master pull request, whose
-  # version already passed the `version` job: once the commit is tested here
-  # (or `reuse` found its tree passed on dev), dev release packages it, signs
-  # the shell identity package and publishes the GitHub release vX.Y.Z.
-  # The signing key lives only in the secrets of the `release` environment,
-  # which admits master alone (deployment branch policy), so no pull request
-  # run can read it, whatever its workflow file says.
-  # tools/create-shell-signing-certificate.ps1 creates the certificate and
-  # the environment.
-  release:
-    needs: [reuse, windows]
+  # Official Release builds on push to master: Windows and macOS package in parallel,
+  # then a 10s Ubuntu `release` job collects both platforms and publishes vX.Y.Z.
+  release-windows:
+    needs: [reuse, lint, test]
     if: >-
-      ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/master' &&
-      (needs.windows.result == 'success' ||
-       (needs.windows.result == 'skipped' && needs.reuse.outputs.skip == 'true')) }}
+      ${{ !cancelled() &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          (needs.lint.result == 'success' || (needs.lint.result == 'skipped' && needs.reuse.outputs.skip == 'true')) &&
+          (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.reuse.outputs.skip == 'true')) }}
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 90
     environment: release
-    permissions:
-      contents: write
+    env:
+      SPANTUI_DEBUG_INFO: 'OFF'
+      SPANTUI_LINKER: auto
+      QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
     steps:
-      # The release gate compares HEAD with origin/master and reads origin's
-      # tags; the checkout keeps the token for both.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Qt and MinGW
-        uses: ./.github/actions/setup-qt
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-prefix: sccache-windows
+          cache-suffix: release
+          cache-size: 2G
 
-      # package-worker signs with the certificate SPANTUI_MSIX_CERT_THUMBPRINT
-      # names in Cert:\CurrentUser\My. The runner is discarded after the job;
-      # the last step removes the certificate anyway.
-      - name: Import the signing certificate
+      - name: Import signing certificate
         shell: pwsh
         env:
           PFX_BASE64: ${{ secrets.SHELL_SIGNING_PFX }}
           PFX_PASSWORD: ${{ secrets.SHELL_SIGNING_PFX_PASSWORD }}
         run: |
           if (-not $env:PFX_BASE64 -or -not $env:PFX_PASSWORD) {
-            Write-Host '::error::The release environment lacks SHELL_SIGNING_PFX or SHELL_SIGNING_PFX_PASSWORD; run tools/create-shell-signing-certificate.ps1 -BackupDir <folder> -Publish.'
+            Write-Host '::error::The release environment lacks SHELL_SIGNING_PFX or SHELL_SIGNING_PFX_PASSWORD; run `python dev.py vendor cert --backup-dir <folder> --publish`.'
             exit 1
           }
           $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'UserKeySet, PersistKeySet'
@@ -475,15 +348,22 @@ jobs:
           "SPANTUI_MSIX_CERT_THUMBPRINT=$($certificate.Thumbprint)" >> $env:GITHUB_ENV
           Write-Host "Signing certificate $($certificate.Subject) $($certificate.Thumbprint), valid until $($certificate.NotAfter.ToString('u'))"
 
-      - name: Package and publish the release
+      - name: Package Windows release
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          & .\dev.bat release
-          exit $LASTEXITCODE
+        run: python dev.py package --out "$env:RUNNER_TEMP\windows-release"
 
-      - name: Remove the signing certificate
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          path: |
+            ${{ runner.temp }}/windows-release/SpanTui-*-Setup.exe
+            ${{ runner.temp }}/windows-release/SpanTui-*-portable.zip
+            ${{ runner.temp }}/windows-release/release-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove signing certificate
         if: always()
         shell: pwsh
         run: |
@@ -493,3 +373,92 @@ jobs:
           $store.Certificates.Find('FindByThumbprint', $env:SPANTUI_MSIX_CERT_THUMBPRINT, $false) |
             ForEach-Object { $store.Remove($_) }
           $store.Close()
+
+      - name: Stop sccache
+        if: always()
+        uses: ./.github/actions/save-sccache
+        with:
+          key-prefix: sccache-windows
+          key-suffix: release
+          save: 'false'
+
+  release-macos:
+    needs: [reuse, lint, test]
+    if: >-
+      ${{ !cancelled() &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          (needs.lint.result == 'success' || (needs.lint.result == 'skipped' && needs.reuse.outputs.skip == 'true')) &&
+          (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.reuse.outputs.skip == 'true')) }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      SPANTUI_DEBUG_INFO: 'OFF'
+      QT_RCC_SOURCE_DATE_OVERRIDE: '946684800'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-prefix: sccache-macos
+          cache-suffix: release
+          cache-size: 1G
+
+      - name: Package macOS release
+        shell: bash
+        run: python3 dev.py package --out "$RUNNER_TEMP/macos-release"
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-release
+          path: ${{ runner.temp }}/macos-release/SpanTui-*-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Stop sccache
+        if: always()
+        uses: ./.github/actions/save-sccache
+        with:
+          key-prefix: sccache-macos
+          key-suffix: release
+          save: 'false'
+
+  release:
+    needs: [release-windows, release-macos]
+    if: >-
+      ${{ !cancelled() &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          needs.release-windows.result == 'success' &&
+          needs.release-macos.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-release
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=(dev.py release --publish-only)
+          for f in "$RUNNER_TEMP/release-assets"/*; do
+            [ -f "$f" ] && args+=(--asset "$f")
+          done
+          python3 "${args[@]}"

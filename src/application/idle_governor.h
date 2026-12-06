@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QTimer>
 
@@ -28,9 +29,11 @@ signals:
     void idleChanged();
 
 private:
+    void onInputTimeout();
     void recomputeIdle();
 
     QTimer m_inputTimer;
+    QElapsedTimer m_lastActivity;
     int m_inputTimeoutMs = 30000;
     bool m_applicationActive = true;
     bool m_inputTimedOut = false;

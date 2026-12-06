@@ -75,6 +75,8 @@ public:
 
     void setProbePort(quint16 port) { m_probePort = port; }
 
+    static int maxConcurrentProbes();
+
     Q_INVOKABLE void refresh();
 
 signals:
@@ -92,6 +94,7 @@ private:
 
     void finishQuery(QProcess *query, bool ran);
     void setState(const QString &state, const QString &error = {});
+    void pumpProbes();
     void probe(int deviceIndex);
     void finishProbe(quint64 generation, int deviceIndex, bool open);
     void cancelProbes();
@@ -104,7 +107,10 @@ private:
     QVector<Device> m_devices;
     QVector<int> m_rows;
     QPointer<QProcess> m_query;
+    QVector<int> m_probeQueue;
     QVector<QPointer<QTcpSocket>> m_probes;
+    int m_activeProbes = 0;
+    bool m_pumpingProbes = false;
     quint64 m_generation = 0;
     quint16 m_probePort = 22;
     bool m_sshOnly = true;

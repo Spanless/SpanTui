@@ -19,6 +19,7 @@ ListItem {
     property real statWidth: 0
 
     signal toggleRequested()
+    signal openRequested()
 
     readonly property string fileName: {
         const parts = path.split("/")
@@ -40,8 +41,26 @@ ListItem {
     readonly property bool directoryShown: showDirectory && directoryPath.length > 0
 
     cursorShape: Qt.PointingHandCursor
-    expandable: true
-    onToggled: root.toggleRequested()
+    expandable: false
+    toggleOnPress: false
+    onPathChanged: clickToggleTimer.stop()
+    onClicked: mouse => {
+        if (mouse.button === Qt.LeftButton)
+            clickToggleTimer.restart()
+    }
+    onDoubleClicked: mouse => {
+        if (mouse.button === Qt.LeftButton) {
+            clickToggleTimer.stop()
+            root.openRequested()
+        }
+    }
+
+    Timer {
+        id: clickToggleTimer
+        interval: Theme.durMid
+        repeat: false
+        onTriggered: root.toggleRequested()
+    }
 
     // Measure via TextMetrics: elided Text reports its elided width as implicitWidth.
     TextMetrics { id: nameMetrics; font: nameText.font; text: nameText.text }
@@ -58,7 +77,11 @@ ListItem {
             Layout.minimumWidth: Theme.iconSm
             Layout.preferredHeight: Theme.iconSm
             expanded: root.expanded
-            interactive: false
+            interactive: true
+            onToggled: {
+                clickToggleTimer.stop()
+                root.toggleRequested()
+            }
         }
         FileIcon {
             fileName: root.fileName
@@ -128,16 +151,13 @@ ListItem {
         }
     }
 
-    // Lazy Loader: instantiating a ToolTip per row hurts scroll performance.
-    Loader {
-        anchors.fill: parent
-        active: root.hovered && (nameText.truncated || oldText.truncated
-                                 || (dirText.visible && dirText.truncated))
-        sourceComponent: Item {
-            Tip {
-                visible: true
-                text: root.renamed ? root.oldPath + " → " + root.path : root.path
-            }
-        }
+    readonly property bool tipNeeded: nameText.truncated || oldText.truncated
+                                      || (dirText.visible && dirText.truncated)
+
+    HoverTip {
+        shown: root.hovered && root.tipNeeded
+        text: root.path.length > 0
+              ? (root.renamed ? root.oldPath + " → " + root.path : root.path)
+              : ""
     }
 }

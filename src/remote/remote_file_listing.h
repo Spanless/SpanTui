@@ -16,6 +16,8 @@ struct RemoteFileEntry {
     bool isLink = false;
     qint64 size = 0;
     qint64 modifiedSecs = 0;
+    QString sizeText;
+    QString modifiedText;
     QString permissions;
     QString owner;
     QString group;

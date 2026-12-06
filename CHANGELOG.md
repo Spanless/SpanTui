@@ -4,6 +4,14 @@ All notable changes to SpanTui are recorded here. Versions follow [Semantic Vers
 
 ## [Unreleased]
 
+## [0.1.3]
+
+- macOS (Apple Silicon, macOS 14.4 or later) is now released alongside Windows as `SpanTui-0.1.3-macos-arm64.zip`: ad-hoc signed and not notarized, so the first launch has to be allowed in System Settings > Privacy & Security. It updates by hand.
+- Workspace layout: arbitrary nested binary splits with drag-to-split on pane edges and center drag-to-swap between tiles.
+- Git diff tabs: double-clicking a file in Changes or Commit History opens a dedicated read-only split or unified diff tab inside an editor container alongside editable file tabs.
+- Rendering and UI responsiveness: terminals, code/diff viewports, and the Git commit graph share one GPU distance-field text and mesh pipeline; Git history, commit diffs, and refs moved to native incremental models; idle background VSync and timer spin are eliminated when minimized or hidden.
+- Reliability and security: isolated cross-thread font and SVG handling, hardened large-file async load/save and Markdown HTML URL validation, and trimmed Windows and macOS release packages.
+
 ## [0.1.2]
 
 - Edit files in the code view: typing, cut, copy and paste, undo and redo, and save (Ctrl+S, ⌘S on macOS); the file's tab marks unsaved changes, and saving keeps the line endings and UTF-8 BOM it was opened with. A file changed on disk while it has unsaved edits offers to reload it or keep your changes instead of overwriting either.

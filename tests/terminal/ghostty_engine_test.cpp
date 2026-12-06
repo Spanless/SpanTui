@@ -107,6 +107,7 @@ private slots:
     void encodesLegacyAndKittyKeys();
     void win32AndNegotiatedVtProtocolKeyMode();
     void wrapsBracketedPasteAndForwardsMouseFocus();
+    void adaptsOverscanForTallViewportAndExtractsStyledGraphemesAndLinks();
 };
 
 void GhosttyEngineTest::readsTextAndWideCells()
@@ -151,6 +152,9 @@ void GhosttyEngineTest::scrollsTheViewportThroughHistory()
     QCOMPARE(top.viewportRow, 0);
     QCOMPARE(viewportText(top).first(), QStringLiteral("line 0"));
     QCOMPARE(top.lines.size(), 8);
+    QVERIFY(!top.cursor.visible);
+    QCOMPARE(top.cursor.row, -1);
+    QCOMPARE(top.cursor.column, -1);
 
     terminal.engine.scrollViewportTo(3);
     QCOMPARE(viewportText(terminal.engine.frame()).first(), QStringLiteral("line 3"));
@@ -309,6 +313,52 @@ void GhosttyEngineTest::wrapsBracketedPasteAndForwardsMouseFocus()
     terminal.engine.setFocused(true);
     terminal.engine.setFocused(false);
     QCOMPARE(terminal.output, QByteArray("\x1b[I\x1b[O"));
+}
+
+void GhosttyEngineTest::adaptsOverscanForTallViewportAndExtractsStyledGraphemesAndLinks()
+{
+    Terminal tall(30, 40);
+    tall.feed(numberedLines(0, 100));
+    const Frame bottom = tall.engine.frame();
+    QVERIFY(bottom.scrollbar.atBottom());
+    QCOMPARE(bottom.viewportRow, 8);
+    QCOMPARE(bottom.lines.size(), 48);
+
+    tall.engine.scrollViewportTo(30);
+    const Frame scrolled = tall.engine.frame();
+    QCOMPARE(scrolled.viewportRow, 24);
+    QCOMPARE(scrolled.lines.size(), 88);
+
+    tall.engine.setWideOverscan(false);
+    const Frame narrow = tall.engine.frame();
+    QCOMPARE(narrow.viewportRow, 1);
+    QCOMPARE(narrow.lines.size(), 42);
+
+    Terminal styled(30, 4);
+    styled.feed("\x1b[1;3;4;38;2;10;20;30;48;2;40;50;60mAAA\x1b[0m"
+                "\x1b[48;2;70;80;90m \x1b[0m"
+                "e\xcc\x81"
+                "\x1b]8;;https://span.test\x07hhi\x1b]8;;\x07");
+    const Frame frame = styled.engine.frame();
+    const Line &line = frame.lines.at(frame.viewportRow);
+    QCOMPARE(line.cellText(0), QStringLiteral("A"));
+    QCOMPARE(line.cellText(1), QStringLiteral("A"));
+    QCOMPARE(line.cellText(2), QStringLiteral("A"));
+    QVERIFY(line.cells.at(2).style.bold());
+    QVERIFY(line.cells.at(2).style.italic());
+    QCOMPARE(line.cells.at(2).style.underline(), UnderlineStyle::Single);
+    QCOMPARE(line.cells.at(2).style.foreground.toQColor(), QColor(10, 20, 30));
+    QCOMPARE(line.cells.at(2).style.background.toQColor(), QColor(40, 50, 60));
+    QCOMPARE(line.cells.at(3).style.background.toQColor(), QColor(70, 80, 90));
+    QVERIFY(line.cells.at(4).isGraphemeCluster());
+    QCOMPARE(line.cellText(4), QStringLiteral("e\u0301"));
+    QCOMPARE(line.cellText(5), QStringLiteral("h"));
+    QCOMPARE(line.cellText(6), QStringLiteral("h"));
+    QCOMPARE(line.cellText(7), QStringLiteral("i"));
+    QCOMPARE(line.cellHyperlink(5), QStringLiteral("https://span.test"));
+    QCOMPARE(line.cellHyperlink(6), QStringLiteral("https://span.test"));
+    QCOMPARE(line.cellHyperlink(7), QStringLiteral("https://span.test"));
+    QCOMPARE(line.cellHyperlink(8), QString());
 }
 
 std::unique_ptr<QObject> createGhosttyEngineTest()

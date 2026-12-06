@@ -29,6 +29,19 @@ struct GitDiffBody {
 
     void append(GitDiffLine::Kind kind, int oldLine, int newLine, QString text);
     QVariantMap toVariant() const;
+
+private:
+    mutable QVariantMap m_cachedVariant;
+    mutable QString m_cachedError;
+    mutable qsizetype m_cachedLineCount = -1;
+    mutable int m_cachedAdditions = 0;
+    mutable int m_cachedDeletions = 0;
+    mutable int m_cachedTotalLines = 0;
+    mutable size_t m_cachedDigest = 0;
+    mutable bool m_cachedTruncated = false;
+    mutable bool m_cachedTooLarge = false;
+    mutable bool m_cachedBinary = false;
+    mutable bool m_cachedVariantValid = false;
 };
 using GitDiffBodyPtr = QSharedPointer<const GitDiffBody>;
 

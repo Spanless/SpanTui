@@ -58,6 +58,7 @@ class ProjectWorkspaceRegistryTest final : public QObject {
 private slots:
     void addAndRemoveProjectPersistsCanonicalPath();
     void missingFolderStaysRemovable();
+    void refreshProjectUpdatesOnlyTargetedProjectBranch();
     void worktreeNestsUnderMainProject();
     void mainProjectAdoptsListedWorktrees();
 };
@@ -110,9 +111,12 @@ void ProjectWorkspaceRegistryTest::missingFolderStaysRemovable()
 
         QSignalSpy changed(&registry, &QAbstractItemModel::dataChanged);
         registry.refreshFolders();
+        QTRY_VERIFY_WITH_TIMEOUT(!registry.refreshing(), 5000);
         QCOMPARE(changed.count(), 1);
         QVERIFY(!registry.isAvailable(project));
+        QVERIFY(!registry.data(registry.index(0), ProjectWorkspaceRegistry::AvailableRole).toBool());
         registry.refreshFolders();
+        QTRY_VERIFY_WITH_TIMEOUT(!registry.refreshing(), 5000);
         QCOMPARE(changed.count(), 1);
         QCOMPARE(registry.canonicalProjectPath(project), QString());
         QCOMPARE(registry.registeredPath(project), project);
@@ -120,9 +124,39 @@ void ProjectWorkspaceRegistryTest::missingFolderStaysRemovable()
 
     ProjectWorkspaceRegistry reloaded(databasePath);
     QCOMPARE(reloaded.count(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(!reloaded.refreshing(), 5000);
     QVERIFY(!reloaded.isAvailable(project));
+    QVERIFY(!reloaded.data(reloaded.index(0), ProjectWorkspaceRegistry::AvailableRole).toBool());
     QVERIFY(reloaded.removeProject(project));
     QCOMPARE(reloaded.count(), 0);
+}
+
+void ProjectWorkspaceRegistryTest::refreshProjectUpdatesOnlyTargetedProjectBranch()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString databasePath = dir.filePath(QStringLiteral("state.db"));
+    const QString alpha = makeProject(dir, QStringLiteral("alpha"));
+    const QString beta = makeProject(dir, QStringLiteral("beta"));
+    QVERIFY(writeText(alpha + QStringLiteral("/.git/HEAD"), "ref: refs/heads/main\n"));
+    QVERIFY(writeText(beta + QStringLiteral("/.git/HEAD"), "ref: refs/heads/main\n"));
+    prepareSchema(databasePath);
+
+    ProjectWorkspaceRegistry registry(databasePath);
+    QVERIFY(registry.addProject(alpha));
+    QVERIFY(registry.addProject(beta));
+    QCOMPARE(registry.data(registry.index(0), ProjectWorkspaceRegistry::BranchRole).toString(), QStringLiteral("main"));
+    QCOMPARE(registry.data(registry.index(1), ProjectWorkspaceRegistry::BranchRole).toString(), QStringLiteral("main"));
+
+    QVERIFY(writeText(alpha + QStringLiteral("/.git/HEAD"), "ref: refs/heads/release\n"));
+    QVERIFY(writeText(beta + QStringLiteral("/.git/HEAD"), "ref: refs/heads/other\n"));
+    QSignalSpy changed(&registry, &QAbstractItemModel::dataChanged);
+    registry.refreshProject(alpha);
+    QTRY_VERIFY_WITH_TIMEOUT(!registry.refreshing(), 5000);
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(registry.data(registry.index(0), ProjectWorkspaceRegistry::BranchRole).toString(),
+             QStringLiteral("release"));
+    QCOMPARE(registry.data(registry.index(1), ProjectWorkspaceRegistry::BranchRole).toString(), QStringLiteral("main"));
 }
 
 void ProjectWorkspaceRegistryTest::worktreeNestsUnderMainProject()

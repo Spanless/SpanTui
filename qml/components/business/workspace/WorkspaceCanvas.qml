@@ -18,6 +18,7 @@ Item {
     readonly property int layerPerimeter: 32
     readonly property int layerDragPreview: 35
     readonly property int layerDropTarget: 40
+    readonly property int layerDragShield: 45
     readonly property int layerDragGhost: 50
     readonly property int layerOverlayCatcher: 60
     readonly property int layerOverlay: 61
@@ -28,6 +29,12 @@ Item {
     readonly property real rightDockWidth: WorkspaceLayout.rightWidth
     readonly property real islandW: Math.max(0, width - islandX - rightDockWidth)
     readonly property real islandH: height
+    readonly property bool windowActive: Window.active
+
+    onWindowActiveChanged: {
+        if (!windowActive)
+            tileDrag.abort()
+    }
 
     function previewViewport(): void {
         WindowTransition.previewLocalViewport(Math.round(width), Math.round(height))
@@ -42,23 +49,22 @@ Item {
         function onEpochChanged(): void { root.previewViewport() }
     }
 
-    CanvasGeometry {
-        id: geometry
-        canvas: root
-        slotWidth: centerSlot.width
-        slotHeight: centerSlot.height
-    }
-
     CanvasSeamController {
         id: seams
         canvas: root
-        geometry: geometry
     }
 
     TileDragController {
         id: tileDrag
         canvas: root
-        geometry: geometry
+        islandX: root.islandX
+        islandY: root.islandY
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        enabled: tileDrag.active
+        onActivated: tileDrag.abort()
     }
 
     function overlayWidth(panelWidth: real): real {
@@ -166,58 +172,38 @@ Item {
                         hostZone: "center"
                         dragController: tileDrag
                         canvas: root
-                        zoneStacked: rowSpan !== 2
-                        width: geometry.filledColumnWidth(column)
-                        x: geometry.columnX(column)
-                        y: geometry.tileY(row, rowSpan, column)
-                        height: geometry.tileHeight(row, rowSpan, column)
+                        x: cell.x
+                        y: cell.y
+                        width: cell.width
+                        height: cell.height
                     }
                 }
 
                 Repeater {
-                    model: Math.max(0, WorkspaceLayout.centerColumnWidths.length - 1)
+                    model: WorkspaceLayout.centerSeams.length
                     delegate: CanvasSeamHandle {
                         required property int index
-                        x: geometry.columnX(index + 1) - width / 2
-                        width: Theme.handleW
-                        height: centerSlot.height
-                        z: root.layerColumnSeam
-                        edge: "right"
+                        readonly property var seam: WorkspaceLayout.centerSeams[index] || ({})
+                        readonly property bool vertical: Boolean(seam.vertical)
+                        orientation: vertical ? Qt.Vertical : Qt.Horizontal
+                        x: vertical ? Number(seam.x) - width / 2 : Number(seam.x)
+                        y: vertical ? Number(seam.y) : Number(seam.y) - height / 2
+                        width: vertical ? Theme.handleW : Number(seam.length)
+                        height: vertical ? Number(seam.length) : Theme.handleW
+                        z: vertical ? root.layerColumnSeam : root.layerRowSeam
+                        edge: vertical ? "right" : "bottom"
+                        enabled: Number(seam.maxPosition) > Number(seam.minPosition)
                         interactionAnimationsEnabled: root.interactionAnimationsEnabled
-                        onDragStarted: seams.beginColumnSeam(index)
-                        onDragged: delta => seams.updateColumnPreview(delta)
-                        onDragEnded: seams.commitColumnSeam()
-                    }
-                }
-
-                Repeater {
-                    model: WorkspaceLayout.centerColumnWidths.length
-                    delegate: CanvasSeamHandle {
-                        required property int index
-                        visible: {
-                            const _ = WorkspaceLayout.tilesRevision
-                            return WorkspaceLayout.centerColumnStacked(index)
-                        }
-                        enabled: visible
-                        orientation: Qt.Horizontal
-                        x: geometry.columnX(index)
-                        y: centerSlot.height * geometry.columnRowRatio(index) - height / 2
-                        width: geometry.filledColumnWidth(index)
-                        height: Theme.handleW
-                        z: root.layerRowSeam
-                        edge: "bottom"
-                        interactionAnimationsEnabled: root.interactionAnimationsEnabled
-                        onDragStarted: seams.beginRowSeam(index)
-                        onDragged: delta => seams.updateRowPreview(delta)
-                        onDragEnded: seams.commitRowSeam()
+                        onDragStarted: seams.beginCenterSeam(seam)
+                        onDragged: delta => seams.updateCenterPreview(delta)
+                        onDragEnded: seams.commitCenterSeam()
                     }
                 }
 
                 PixelLine {
-                    visible: seams.seamDragging && (seams.seamKind === "column"
-                                                    || seams.seamKind === "row")
+                    visible: seams.seamDragging && seams.seamKind === "center"
                     z: root.layerDragPreview
-                    vertical: seams.seamKind === "column"
+                    vertical: seams.previewLineVertical
                     x: seams.previewLineX - root.islandX
                     y: seams.previewLineY - root.islandY
                     width: vertical ? implicitWidth : seams.previewLineLength
@@ -227,7 +213,7 @@ Item {
 
                 CanvasDropTarget {
                     z: root.layerDropTarget
-                    canvas: root
+                    interactionAnimationsEnabled: root.interactionAnimationsEnabled
                     dragController: tileDrag
                 }
             }
@@ -317,9 +303,19 @@ Item {
         lineColor: Theme.border
     }
 
+    MouseArea {
+        anchors.fill: parent
+        z: root.layerDragShield
+        visible: tileDrag.active
+        acceptedButtons: Qt.NoButton
+        cursorShape: Qt.ClosedHandCursor
+    }
+
     CanvasDragGhost {
         z: root.layerDragGhost
+        canvas: root
         dragController: tileDrag
+        interactionAnimationsEnabled: root.interactionAnimationsEnabled
         devicePixelRatio: root.renderDpr
     }
 }

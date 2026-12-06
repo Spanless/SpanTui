@@ -171,11 +171,25 @@ void GitSmokeTest::readsRepositoryStatesAndLinkedWorktree()
                                  {QStringLiteral("tracked.txt"), QStringLiteral("untracked.txt")});
         GIT_TRY_COMPARE(bodyLines(QStringLiteral("changes"), QStringLiteral("tracked.txt")).size(), 2, 5000);
         GIT_TRY_COMPARE(bodyLines(QStringLiteral("changes"), QStringLiteral("untracked.txt")).size(), 1, 5000);
+        QVERIFY(service.hasWorkingChange(QStringLiteral("tracked.txt")));
+        QVERIFY(!service.hasWorkingChange(QStringLiteral("second.txt")));
+        const QVariantMap trackedBody =
+            service.diffLines(QStringLiteral("changes"), QStringLiteral("tracked.txt")).toMap();
+        QCOMPARE(trackedBody.value(QStringLiteral("additions")).toInt(), 1);
+        QCOMPARE(trackedBody.value(QStringLiteral("deletions")).toInt(), 1);
+        QVERIFY(!trackedBody.value(QStringLiteral("digest")).toString().isEmpty());
+        QCOMPARE(service.diffLines(QStringLiteral("changes"), QStringLiteral("tracked.txt"))
+                     .toMap()
+                     .value(QStringLiteral("digest"))
+                     .toString(),
+                 trackedBody.value(QStringLiteral("digest")).toString());
         QVERIFY(linesSpy.count() >= 1);
         QCOMPARE(linesSpy.constLast().at(0).toString(), QStringLiteral("changes"));
 
         const QString firstHash = service.history()->itemAt(0).value(QStringLiteral("hash")).toString();
+        const QString rootHash = service.history()->itemAt(1).value(QStringLiteral("hash")).toString();
         QVERIFY(!firstHash.isEmpty());
+        QVERIFY(!rootHash.isEmpty());
         QSignalSpy previewSpy(&service, &GitRepositoryService::commitPreviewReady);
         service.requestCommitPreview(firstHash);
         GIT_TRY_COMPARE(previewSpy.count(), 1, 5000);
@@ -187,13 +201,63 @@ void GitSmokeTest::readsRepositoryStatesAndLinkedWorktree()
         service.refresh();
         GIT_TRY_VERIFY(!service.commitViewLoading(), 5000);
         GIT_TRY_VERIFY(service.commitDiffFiles()->count() >= 1, 5000);
+        QCOMPARE(service.commitDiffFiles()->itemAt(0).value(QStringLiteral("path")).toString(),
+                 QStringLiteral("second.txt"));
+        QCOMPARE(service.commitDiffFiles()->itemAt(0).value(QStringLiteral("additions")).toInt(), 1);
         service.requestDiffLines(QStringLiteral("commit"),
                                  {QStringLiteral("tracked.txt"), QStringLiteral("second.txt")});
         GIT_TRY_COMPARE(bodyLines(QStringLiteral("commit"), QStringLiteral("second.txt")).size(), 1, 5000);
         QVERIFY(service.diffLines(QStringLiteral("commit"), QStringLiteral("tracked.txt")).isNull());
 
-        service.selectHistoryCommit(service.history()->itemAt(1).value(QStringLiteral("hash")).toString());
+        // Pinned commit diff survives switching selected commit and supports root commits.
+        QSignalSpy pinnedSpy(&service, &GitRepositoryService::commitFileDiffChanged);
+        service.requestCommitFileDiff(firstHash, QStringLiteral("second.txt"));
+        GIT_TRY_VERIFY(!service.commitFileDiff(firstHash, QStringLiteral("second.txt")).isNull(), 5000);
+        QCOMPARE(service.commitFileDiff(firstHash, QStringLiteral("second.txt"))
+                     .toMap()
+                     .value(QStringLiteral("lines"))
+                     .toList()
+                     .size(),
+                 1);
+
+        service.selectHistoryCommit(rootHash);
         QVERIFY(service.diffLines(QStringLiteral("commit"), QStringLiteral("second.txt")).isNull());
+        GIT_TRY_VERIFY(!service.commitViewLoading(), 5000);
+        GIT_TRY_COMPARE(service.commitDiffFiles()->count(), 1, 5000);
+        QCOMPARE(service.commitDiffFiles()->itemAt(0).value(QStringLiteral("path")).toString(),
+                 QStringLiteral("tracked.txt"));
+        QCOMPARE(service.commitDiffFiles()->itemAt(0).value(QStringLiteral("additions")).toInt(), 1);
+        QCOMPARE(service.commitFileDiff(firstHash, QStringLiteral("second.txt"))
+                     .toMap()
+                     .value(QStringLiteral("lines"))
+                     .toList()
+                     .size(),
+                 1);
+        service.requestCommitFileDiff(rootHash, QStringLiteral("tracked.txt"));
+        GIT_TRY_VERIFY(!service.commitFileDiff(rootHash, QStringLiteral("tracked.txt")).isNull(), 5000);
+        const QVariantMap rootDiff = service.commitFileDiff(rootHash, QStringLiteral("tracked.txt")).toMap();
+        QCOMPARE(rootDiff.value(QStringLiteral("lines")).toList().size(), 1);
+        QCOMPARE(rootDiff.value(QStringLiteral("additions")).toInt(), 1);
+        QVERIFY(!rootDiff.value(QStringLiteral("digest")).toString().isEmpty());
+        QVERIFY(pinnedSpy.count() >= 1);
+
+        const int extraLines = 15;
+        QByteArray largeUntracked;
+        largeUntracked.reserve((kGitDiffMaxLines + extraLines) * 8);
+        for (int i = 0; i < kGitDiffMaxLines + extraLines; ++i) largeUntracked += (i % 2 == 0) ? "line\r\n" : "line\n";
+        QVERIFY(writeFile(QDir(repository).filePath(QStringLiteral("large-untracked.txt")), largeUntracked));
+        service.refresh();
+        GIT_TRY_VERIFY(service.hasWorkingChange(QStringLiteral("large-untracked.txt")), 5000);
+        service.requestDiffLines(QStringLiteral("changes"), {QStringLiteral("large-untracked.txt")});
+        GIT_TRY_VERIFY(!service.diffLines(QStringLiteral("changes"), QStringLiteral("large-untracked.txt")).isNull(),
+                       5000);
+        const QVariantMap largeBody =
+            service.diffLines(QStringLiteral("changes"), QStringLiteral("large-untracked.txt")).toMap();
+        QCOMPARE(largeBody.value(QStringLiteral("lines")).toList().size(), kGitDiffMaxLines);
+        QCOMPARE(largeBody.value(QStringLiteral("additions")).toInt(), kGitDiffMaxLines + extraLines);
+        QCOMPARE(largeBody.value(QStringLiteral("totalLines")).toInt(), kGitDiffMaxLines + extraLines);
+        QVERIFY(largeBody.value(QStringLiteral("truncated")).toBool());
+        QVERIFY(!largeBody.value(QStringLiteral("digest")).toString().isEmpty());
 
         QVERIFY(run(repository, {QStringLiteral("checkout"), QStringLiteral("--detach")}).succeeded());
         service.refresh();

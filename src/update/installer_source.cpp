@@ -16,6 +16,9 @@ namespace {
 constexpr auto kStampFile = "spantui-build.json";
 constexpr auto kManifestFile = "release-manifest.json";
 constexpr auto kPlatformSlot = "windows-x64";
+constexpr auto kReleaseBundle = "SpanTui.app";
+constexpr auto kReleaseExecutable = "SpanTui";
+constexpr auto kPrimaryUninstaller = "unins000.exe";
 
 struct Package {
     QString directory;
@@ -59,6 +62,17 @@ InstallerSource::ImageKind InstallerSource::imageKind(const QString &imageDirect
     const QDir directory(imageDirectory);
     if (QFileInfo::exists(directory.filePath(span::core::ProductPaths::portableMarkerName()))) {
         return ImageKind::Portable;
+    }
+    if (QFileInfo(directory.filePath(QString::fromLatin1(kPrimaryUninstaller))).isFile()) {
+        return ImageKind::Installed;
+    }
+    // Release macOS bundle: SpanTui.app/Contents/MacOS/SpanTui; the dev bundle is SpanTui-test.app.
+    QDir contents(directory);
+    if (directory.dirName() == QStringLiteral("MacOS") && contents.cdUp()
+        && contents.dirName() == QStringLiteral("Contents") && contents.cdUp()
+        && contents.dirName() == QString::fromLatin1(kReleaseBundle)
+        && QFileInfo(directory.filePath(QString::fromLatin1(kReleaseExecutable))).isFile()) {
+        return ImageKind::ReleaseBundle;
     }
     if (!directory.entryList({QStringLiteral("unins*.exe")}, QDir::Files).isEmpty()) {
         return ImageKind::Installed;

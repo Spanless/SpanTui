@@ -229,10 +229,73 @@
     </message>
 </context>
 <context>
+    <name>DiffPreview</name>
+    <message>
+        <source>Git repository unavailable</source>
+        <translation>Git 仓库不可用</translation>
+    </message>
+    <message>
+        <source>Diff too large to display</source>
+        <translation>差异过大，无法显示</translation>
+    </message>
+    <message>
+        <source>Binary file differs</source>
+        <translation>二进制文件有差异</translation>
+    </message>
+    <message>
+        <source>No textual changes</source>
+        <translation>没有文本更改</translation>
+    </message>
+    <message>
+        <source>Showing the first %1 of %2 lines</source>
+        <translation>仅显示前 %1 行，共 %2 行</translation>
+    </message>
+    <message>
+        <source>Copy</source>
+        <translation>复制</translation>
+    </message>
+    <message>
+        <source>Select All</source>
+        <translation>全选</translation>
+    </message>
+    <message>
+        <source>Loading diff…</source>
+        <translation>正在加载差异…</translation>
+    </message>
+    <message>
+        <source>Copy commit hash</source>
+        <translation>复制提交哈希</translation>
+    </message>
+    <message>
+        <source>Working tree</source>
+        <translation>工作区</translation>
+    </message>
+</context>
+<context>
     <name>EditorHeaderRow</name>
     <message>
         <source>Editor</source>
         <translation>编辑器</translation>
+    </message>
+    <message>
+        <source>Diff</source>
+        <translation>差异</translation>
+    </message>
+    <message>
+        <source>Working tree</source>
+        <translation>工作区</translation>
+    </message>
+    <message>
+        <source>Unified diff</source>
+        <translation>统一差异</translation>
+    </message>
+    <message>
+        <source>Side-by-side diff</source>
+        <translation>并排差异</translation>
+    </message>
+    <message>
+        <source>Open file</source>
+        <translation>打开文件</translation>
     </message>
     <message>
         <source>Close</source>
@@ -305,8 +368,8 @@
         <translation>C:\…\target\release</translation>
     </message>
     <message>
-        <source>The folder that holds the version folders of dev.bat package, such as target\release or span-tui under the artifact root. SpanTui takes the newest version in it and, when it is newer, runs its installer.</source>
-        <translation>存放 dev.bat package 各版本文件夹的上级文件夹，例如 target\release 或制品根目录下的 span-tui。SpanTui 取其中最新的版本，比当前版本新时运行它的安装程序。</translation>
+        <source>The folder that holds the version folders of python dev.py package, such as target\release or span-tui under the artifact root. SpanTui takes the newest version in it and, when it is newer, runs its installer.</source>
+        <translation>存放 python dev.py package 各版本文件夹的上级文件夹，例如 target\release 或制品根目录下的 span-tui。SpanTui 取其中最新的版本，比当前版本新时运行它的安装程序。</translation>
     </message>
     <message>
         <source>When enabled, SpanTui only looks for new versions in the local build folder below and ignores GitHub releases.</source>
@@ -1644,24 +1707,12 @@ SpanTui 将下载并校验安装程序，然后退出；安装程序会显示安
 
 %1  →  %2
 
-A development build does not install updates.</source>
+%3</source>
         <translation>有新版本可用。
 
 %1  →  %2
 
-开发构建不安装更新。</translation>
-    </message>
-    <message>
-        <source>A new version is available.
-
-%1  →  %2
-
-Portable copies do not install updates: unpack the new portable package and move the data folder of this copy into it.</source>
-        <translation>有新版本可用。
-
-%1  →  %2
-
-便携版不安装更新：请解压新的便携包，再把当前副本的 data 文件夹移进去。</translation>
+%3</translation>
     </message>
     <message>
         <source>A newer local package is available.
@@ -3415,6 +3466,10 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
         <translation>便携版需手动更新：解压新的便携包，再把 data 文件夹移进去。</translation>
     </message>
     <message>
+        <source>macOS copies update by hand: download %1 from the release page and replace SpanTui.app with the app inside it. Your data stays in %2.</source>
+        <translation>macOS 版需手动更新：从发行页下载 %1，用其中的应用替换 SpanTui.app。数据仍保留在 %2。</translation>
+    </message>
+    <message>
         <source>The installer does not match the digest its source lists.</source>
         <translation>安装程序与来源列出的摘要不符。</translation>
     </message>
@@ -3424,6 +3479,14 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
     <message>
         <source>Pane</source>
         <translation>面板</translation>
+    </message>
+    <message>
+        <source>Terminal</source>
+        <translation>终端</translation>
+    </message>
+    <message>
+        <source>Editor</source>
+        <translation>编辑器</translation>
     </message>
 </context>
 <context>
@@ -3623,6 +3686,10 @@ SpanTui 将复制并校验安装程序，然后退出；安装程序会显示安
     <message>
         <source>Open a project folder first.</source>
         <translation>请先打开一个项目文件夹。</translation>
+    </message>
+    <message>
+        <source>Invalid commit id.</source>
+        <translation>无效的提交 ID。</translation>
     </message>
 </context>
 <context>

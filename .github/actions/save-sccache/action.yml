@@ -1,0 +1,33 @@
+name: Save sccache
+description: Stop sccache server (printing stats) and optionally save the cache archive.
+
+inputs:
+  key-prefix:
+    description: Cache key prefix matching setup-sccache.
+    required: true
+  key-suffix:
+    description: Per-phase suffix matching setup-sccache (e.g. test or pkg).
+    default: test
+  save:
+    description: Set to 'true' to save the cache archive.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Stop sccache and print statistics
+      shell: pwsh
+      run: |
+        if ($env:SCCACHE_PATH -and (Test-Path $env:SCCACHE_PATH)) {
+          & $env:SCCACHE_PATH --stop-server
+        } elseif (Get-Command sccache -ErrorAction SilentlyContinue) {
+          sccache --stop-server
+        }
+        exit 0
+
+    - name: Save compiler cache
+      if: ${{ !cancelled() && inputs.save == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/sccache
+        key: ${{ inputs.key-prefix }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.key-suffix }}

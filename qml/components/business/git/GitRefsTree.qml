@@ -12,130 +12,33 @@ Item {
     readonly property GitRepository gitRepository: repository
 
     property string query: ""
-    readonly property bool filtering: query.trim().length > 0
+    readonly property bool filtering: refsModel.filtering
     property bool localExpanded: true
     property bool otherWorktreeExpanded: true
     property bool remoteExpanded: true
     property bool tagExpanded: true
-    property var remoteGroupExpansion: ({})
 
     signal dismissRequested()
 
-    // GitItemModel updates rows via dataChanged; QML cannot observe itemAt(), so
-    // bumping branchesRevision/worktreesRevision forces derived arrays to rebuild.
-    property int branchesRevision: 0
-    property int worktreesRevision: 0
-    Connections {
-        target: root.gitRepository ? root.gitRepository.branches : null
-        ignoreUnknownSignals: true
-        function onDataChanged() { root.branchesRevision += 1 }
-        function onModelReset() { root.branchesRevision += 1 }
-        function onRowsInserted() { root.branchesRevision += 1 }
-        function onRowsRemoved() { root.branchesRevision += 1 }
+    GitRefsListModel {
+        id: refsModel
+        active: root.visible
+        repository: root.gitRepository
+        query: root.query
+        localExpanded: root.localExpanded
+        otherWorktreeExpanded: root.otherWorktreeExpanded
+        remoteExpanded: root.remoteExpanded
+        tagExpanded: root.tagExpanded
     }
-    Connections {
-        target: root.gitRepository ? root.gitRepository.worktrees : null
-        ignoreUnknownSignals: true
-        function onDataChanged() { root.worktreesRevision += 1 }
-        function onModelReset() { root.worktreesRevision += 1 }
-        function onRowsInserted() { root.worktreesRevision += 1 }
-        function onRowsRemoved() { root.worktreesRevision += 1 }
-    }
+
+    readonly property bool hasRows: refsModel.hasRows
+    readonly property real contentTotalHeight: refsModel.sectionRowCount * Theme.sizeSm
+        + refsModel.sectionGapCount * Theme.spaceSm + refsModel.itemRowCount * Theme.sizeMd
 
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
-
-    readonly property var worktreeChanges: gitRepository ? gitRepository.worktreeChanges : ({})
-
-    readonly property var allWorktrees: {
-        const _worktrees = root.worktreesRevision
-        const model = gitRepository ? gitRepository.worktrees : null
-        const count = model ? model.count : 0
-        const list = []
-        if (count < 2)
-            return list
-        for (let i = 0; i < count; ++i) {
-            const it = model.itemAt(i)
-            if (it)
-                list.push(it)
-        }
-        return list
-    }
-
-    readonly property var worktreeByBranch: {
-        const map = ({})
-        for (const it of root.allWorktrees) {
-            if (!it.bare && !it.detached && String(it.branch || "").length > 0)
-                map[it.branch] = it
-        }
-        return map
-    }
-
-    readonly property var localBranchNames: {
-        const _branches = root.branchesRevision
-        const names = ({})
-        const model = gitRepository ? gitRepository.branches : null
-        const count = model ? model.count : 0
-        for (let i = 0; i < count; ++i) {
-            const it = model.itemAt(i)
-            if (it && it.kind === "local")
-                names[it.name] = true
-        }
-        return names
-    }
-
-    readonly property var localBranches: {
-        const _q = root.query
-        const _branches = root.branchesRevision
-        const _trees = root.worktreeByBranch
-        return root.collectRefs("local")
-    }
-
-    readonly property var otherWorktrees: {
-        const _q = root.query
-        const names = root.localBranchNames
-        const list = []
-        for (const it of root.allWorktrees) {
-            const branch = String(it.branch || "")
-            const onLocalBranch = !it.bare && !it.detached && branch.length > 0 && names[branch] === true
-            if (!onLocalBranch && root.worktreeMatches(it))
-                list.push(it)
-        }
-        return list
-    }
-
-    readonly property var remoteBranches: {
-        const _q = root.query
-        const _branches = root.branchesRevision
-        const groups = []
-        const byGroup = ({})
-        for (const item of root.collectRefs("remote")) {
-            const group = String(item.group)
-            if (byGroup[group] === undefined) {
-                byGroup[group] = []
-                groups.push(group)
-            }
-            byGroup[group].push(item)
-        }
-        let list = []
-        for (const group of groups)
-            list = list.concat(byGroup[group])
-        return list
-    }
-
-    readonly property var tagBranches: {
-        const _q = root.query
-        const _branches = root.branchesRevision
-        return root.collectRefs("tag")
-    }
-
-    readonly property bool hasLocal: localBranches.length > 0
-    readonly property bool hasOtherWorktrees: otherWorktrees.length > 0
-    readonly property bool hasRemote: remoteBranches.length > 0
-    readonly property bool hasTags: tagBranches.length > 0
-    readonly property bool hasRows: hasLocal || hasOtherWorktrees || hasRemote || hasTags
-
     readonly property bool refreshing: gitRepository ? gitRepository.refsRefreshing : false
     property bool refreshShown: refreshing
+    property real _savedScrollY: -1
 
     implicitHeight: refsLayout.implicitHeight
 
@@ -148,6 +51,26 @@ Item {
         }
     }
 
+    onVisibleChanged: {
+        if (!visible)
+            tipRow = null
+    }
+
+    Connections {
+        target: refsModel
+        function onModelAboutToBeReset(): void {
+            root.tipRow = null
+            root._savedScrollY = refsModel.shouldPreserveScroll() ? refsView.contentY : -1
+        }
+        function onModelReset(): void {
+            if (root._savedScrollY > 0) {
+                const maxY = Math.max(0, root.contentTotalHeight + Theme.scrollPad * 2 - refsView.height)
+                refsView.contentY = Math.min(root._savedScrollY, maxY)
+            }
+            root._savedScrollY = -1
+        }
+    }
+
     Timer {
         id: refreshHold
         interval: Theme.durSlow
@@ -157,91 +80,33 @@ Item {
         }
     }
 
-    function clearFilterAndFocus() {
-        query = ""
-        refFilter.text = ""
+    function ensureFresh(): void {
+        refsModel.ensureFresh()
+    }
+
+    function toggleRemoteGroup(group: string): void {
+        refsModel.toggleRemoteGroup(group)
+    }
+
+    function clearFilterAndFocus(): void {
+        if (query.length > 0)
+            query = ""
+        if (refFilter.text.length > 0)
+            refFilter.text = ""
         refFilter.field.forceActiveFocus()
     }
 
-    function collectRefs(kind) {
-        const list = []
-        const model = gitRepository ? gitRepository.branches : null
-        const count = model ? model.count : 0
-        for (let i = 0; i < count; ++i) {
-            const it = model.itemAt(i)
-            if (it && root.refMatches(it, kind))
-                list.push(it)
-        }
-        return list
-    }
-
-    function textMatches(fields) {
-        const normalized = query.trim().toLowerCase()
-        if (normalized.length === 0)
-            return true
-        for (const field of fields) {
-            if (String(field || "").toLowerCase().indexOf(normalized) >= 0)
-                return true
-        }
-        return false
-    }
-
-    function refMatches(item, kind) {
-        if (item.kind !== kind)
-            return false
-        const tree = kind === "local" ? worktreeFor(item.name) : null
-        return textMatches(tree ? [item.name, tree.name, tree.displayPath] : [item.name])
-    }
-
-    function worktreeMatches(item) {
-        return textMatches([item.name, item.branch, item.displayPath])
-    }
-
-    function worktreeFor(branch) {
-        const tree = worktreeByBranch[String(branch)]
-        return tree ? tree : null
-    }
-
-    function remoteGroupIsExpanded(group) {
-        return remoteGroupExpansion[String(group)] !== false
-    }
-
-    function toggleRemoteGroup(group) {
-        const key = String(group)
-        const next = Object.assign({}, remoteGroupExpansion)
-        next[key] = !remoteGroupIsExpanded(key)
-        remoteGroupExpansion = next
-    }
-
-    function remoteLeafName(item) {
-        const name = String(item.name || "")
-        const group = String(item.group || "")
-        const prefix = group + "/"
-        return group.length > 0 && name.startsWith(prefix)
-                ? name.substring(prefix.length) : name
-    }
-
-    function worktreeBranchLabel(item) {
-        if (item.bare)
+    function worktreeBranchLabel(bare: bool, detached: bool, branch: string, head: string): string {
+        if (bare)
             return qsTr("bare")
-        if (item.detached || String(item.branch || "").length === 0)
-            return String(item.head || "").length > 0 ? qsTr("detached %1").arg(item.head)
-                                                      : qsTr("detached")
-        return item.branch
-    }
-
-    function worktreeDirty(item) {
-        const changes = root.worktreeChanges
-        return item ? changes[item.path] : undefined
-    }
-
-    function canOpenWorktree(item) {
-        return item !== null && !item.bare && !item.prunable && String(item.path || "").length > 0
+        if (detached || branch.length === 0)
+            return head.length > 0 ? qsTr("detached %1").arg(head) : qsTr("detached")
+        return branch
     }
 
     property Item tipRow: null
     property string tipText: ""
-    function hoverTip(row, hovered, text) {
+    function hoverTip(row: Item, hovered: bool, text: string): void {
         if (hovered && text.length > 0) {
             tipRow = row
             tipText = text
@@ -250,129 +115,143 @@ Item {
         }
     }
 
-    function trackingTip(item) {
-        const upstream = String(item.upstream || "")
-        if (!item.hasUpstream)
+    function trackingTip(upstream: string, hasUpstream: bool, upstreamGone: bool,
+                         ahead: int, behind: int): string {
+        if (!hasUpstream)
             return qsTr("No upstream branch: never pushed, or not set to track one.")
-        if (item.upstreamGone)
+        if (upstreamGone)
             return qsTr("Upstream %1 is gone: deleted on the remote and pruned here.").arg(upstream)
-        const counts = item.ahead > 0 || item.behind > 0
-            ? qsTr("Tracks %1: ↑%2 not pushed, ↓%3 not pulled.").arg(upstream).arg(item.ahead).arg(item.behind)
+        const counts = ahead > 0 || behind > 0
+            ? qsTr("Tracks %1: ↑%2 not pushed, ↓%3 not pulled.").arg(upstream).arg(ahead).arg(behind)
             : qsTr("Up to date with %1.").arg(upstream)
         return counts + "\n" + qsTr("As of the last fetch; this popup never fetches.")
     }
 
-    function worktreeTip(item) {
-        const lines = [String(item.displayPath || "")]
-        if (item.main)
+    function worktreeTip(displayPath: string, main: bool, locked: bool, lockReason: string,
+                         prunable: bool, dirty: bool): string {
+        const lines = [displayPath]
+        if (main)
             lines.push(qsTr("Main worktree"))
-        if (item.locked)
-            lines.push(String(item.lockReason || "").length > 0 ? qsTr("Locked: %1").arg(item.lockReason)
-                                                                : qsTr("Locked"))
-        if (item.prunable)
+        if (locked)
+            lines.push(lockReason.length > 0 ? qsTr("Locked: %1").arg(lockReason) : qsTr("Locked"))
+        if (prunable)
             lines.push(qsTr("Its folder is missing."))
-        if (worktreeDirty(item) === true)
+        if (dirty)
             lines.push(qsTr("Uncommitted changes to tracked files."))
         return lines.join("\n")
     }
 
-    function localTip(item, tree) {
-        const lines = [trackingTip(item)]
-        if (tree)
-            lines.push(worktreeTip(tree))
+    function localTip(upstream: string, hasUpstream: bool, upstreamGone: bool,
+                      ahead: int, behind: int, hasWorktree: bool, displayPath: string,
+                      main: bool, locked: bool, lockReason: string,
+                      prunable: bool, dirty: bool): string {
+        const lines = [trackingTip(upstream, hasUpstream, upstreamGone, ahead, behind)]
+        if (hasWorktree)
+            lines.push(worktreeTip(displayPath, main, locked, lockReason, prunable, dirty))
         return lines.join("\n")
     }
 
-    function copyText(text) {
-        if (!text)
+    function copyText(text: string): void {
+        if (text.length === 0)
             return
-        Clipboard.copyText(String(text))
+        Clipboard.copyText(text)
         dismissRequested()
     }
 
-    function openWorktree(item, newTerminal) {
-        if (!canOpenWorktree(item))
+    function openWorktree(path: string, canOpen: bool, newTerminal: bool): void {
+        if (!canOpen || path.length === 0)
             return
-        if (WorkspaceController.openProjectFolder(item.path, newTerminal === true).length > 0)
+        if (WorkspaceController.openProjectFolder(path, newTerminal).length > 0)
             dismissRequested()
     }
 
-    function revealPath(path) {
-        const text = String(path)
-        Qt.openUrlExternally(text.startsWith("file:") ? text
-                                                      : "file:///" + text.replace(/\\/g, "/"))
+    function revealPath(path: string): void {
+        Qt.openUrlExternally(path.startsWith("file:") ? path
+                                                      : "file:///" + path.replace(/\\/g, "/"))
         dismissRequested()
     }
 
-    function worktreeActions(tree) {
+    function worktreeActions(path: string, displayPath: string, current: bool,
+                             prunable: bool, canOpen: bool): var {
         return [
             { text: qsTr("Open as project"), icon: "folder-open",
-              enabled: canOpenWorktree(tree) && !tree.current,
-              action: function() { root.openWorktree(tree, false) } },
+              enabled: canOpen && !current,
+              action: function() { root.openWorktree(path, canOpen, false) } },
             { text: qsTr("Open in new terminal"), icon: "terminal",
-              enabled: canOpenWorktree(tree),
-              action: function() { root.openWorktree(tree, true) } },
+              enabled: canOpen,
+              action: function() { root.openWorktree(path, canOpen, true) } },
             { text: qsTr("Open in File Explorer"), icon: "external-link",
-              enabled: !tree.prunable,
-              action: function() { root.revealPath(tree.path) } },
+              enabled: !prunable,
+              action: function() { root.revealPath(path) } },
             { text: qsTr("Copy path"), icon: "copy",
-              action: function() { root.copyText(tree.displayPath) } }
+              action: function() { root.copyText(displayPath) } }
         ]
     }
 
-    function commitAction(hash) {
-        const id = String(hash || "")
-        return { text: qsTr("Copy commit hash"), icon: "git-commit", enabled: id.length > 0,
-                 action: function() { root.copyText(id) } }
+    function commitAction(hash: string): var {
+        return { text: qsTr("Copy commit hash"), icon: "git-commit", enabled: hash.length > 0,
+                 action: function() { root.copyText(hash) } }
     }
 
-    function openLocalMenu(source, x, y, item, tree) {
-        const name = String(item.name)
-        let actions = []
-        if (tree)
-            actions = worktreeActions(tree).concat([{ separator: true }])
+    function openLocalMenu(source: Item, x: real, y: real, name: string, objectId: string,
+                           hasWorktree: bool, wtPath: string, wtDisplayPath: string,
+                           wtCurrent: bool, wtPrunable: bool, canOpen: bool): void {
+        const actions = []
+        if (hasWorktree) {
+            const wtActions = worktreeActions(wtPath, wtDisplayPath, wtCurrent, wtPrunable, canOpen)
+            for (let i = 0; i < wtActions.length; ++i)
+                actions.push(wtActions[i])
+            actions.push({ separator: true })
+        }
         actions.push({ text: qsTr("Copy branch name"), icon: "copy",
                        action: function() { root.copyText(name) } })
-        actions.push(commitAction(item.objectId))
+        actions.push(commitAction(objectId))
         contextMenu.openAt(source, x, y, actions)
     }
 
-    function openOtherWorktreeMenu(source, x, y, item) {
-        contextMenu.openAt(source, x, y,
-                           worktreeActions(item).concat([{ separator: true },
-                                                         commitAction(item.headId)]))
+    function openOtherWorktreeMenu(source: Item, x: real, y: real, objectId: string,
+                                   wtPath: string, wtDisplayPath: string, wtCurrent: bool,
+                                   wtPrunable: bool, canOpen: bool): void {
+        const actions = worktreeActions(wtPath, wtDisplayPath, wtCurrent, wtPrunable, canOpen)
+        actions.push({ separator: true })
+        actions.push(commitAction(objectId))
+        contextMenu.openAt(source, x, y, actions)
     }
 
-    function openRemoteMenu(source, x, y, item) {
-        const name = String(item.name)
+    function openRemoteMenu(source: Item, x: real, y: real, name: string, objectId: string): void {
         contextMenu.openAt(source, x, y, [
             { text: qsTr("Copy branch name"), icon: "copy",
               action: function() { root.copyText(name) } },
-            commitAction(item.objectId)
+            commitAction(objectId)
         ])
     }
 
-    function openTagMenu(source, x, y, item) {
-        const name = String(item.name)
+    function openTagMenu(source: Item, x: real, y: real, name: string, objectId: string): void {
         contextMenu.openAt(source, x, y, [
             { text: qsTr("Copy tag name"), icon: "copy",
               action: function() { root.copyText(name) } },
-            commitAction(String(item.commitId || "").length > 0 ? item.commitId : item.objectId)
+            commitAction(objectId)
         ])
     }
 
-    function localClicked(row, mouse, item, tree) {
-        if (mouse.button === Qt.LeftButton && tree && !tree.current && canOpenWorktree(tree))
-            openWorktree(tree, false)
+    function localClicked(row: Item, mouse: var, name: string, objectId: string,
+                          hasWorktree: bool, wtPath: string, wtDisplayPath: string,
+                          wtCurrent: bool, wtPrunable: bool, canOpen: bool): void {
+        if (mouse.button === Qt.LeftButton && hasWorktree && !wtCurrent && canOpen)
+            openWorktree(wtPath, canOpen, false)
         else
-            openLocalMenu(row, mouse.x, mouse.y, item, tree)
+            openLocalMenu(row, mouse.x, mouse.y, name, objectId,
+                          hasWorktree, wtPath, wtDisplayPath, wtCurrent, wtPrunable, canOpen)
     }
 
-    function otherWorktreeClicked(row, mouse, item) {
-        if (mouse.button === Qt.LeftButton && !item.current && canOpenWorktree(item))
-            openWorktree(item, false)
+    function otherWorktreeClicked(row: Item, mouse: var, objectId: string,
+                                  wtPath: string, wtDisplayPath: string, wtCurrent: bool,
+                                  wtPrunable: bool, canOpen: bool): void {
+        if (mouse.button === Qt.LeftButton && !wtCurrent && canOpen)
+            openWorktree(wtPath, canOpen, false)
         else
-            openOtherWorktreeMenu(row, mouse.x, mouse.y, item)
+            openOtherWorktreeMenu(row, mouse.x, mouse.y, objectId,
+                                  wtPath, wtDisplayPath, wtCurrent, wtPrunable, canOpen)
     }
 
     AppContextMenu { id: contextMenu }
@@ -397,18 +276,19 @@ Item {
 
     component WorktreeMark: RowLayout {
         id: mark
-        property var tree: null
+        property bool prunable: false
+        property bool current: false
+        property bool dirty: false
         spacing: Theme.spaceSm
         Icon {
             Layout.alignment: Qt.AlignVCenter
             name: "folder"
             size: Theme.iconSm
-            color: !mark.tree ? Theme.muted
-                 : mark.tree.prunable ? Theme.danger
-                 : mark.tree.current ? Theme.accent : Theme.muted
+            color: mark.prunable ? Theme.danger
+                 : mark.current ? Theme.accent : Theme.muted
         }
         DirtyDot {
-            visible: root.worktreeDirty(mark.tree) === true
+            visible: mark.dirty
         }
     }
 
@@ -441,7 +321,8 @@ Item {
                     iconName: "refresh"
                     tip: qsTr("Refresh branches, tags and worktrees")
                     visible: !root.refreshShown
-                    onClicked: root.gitRepository.refreshRefs()
+                    enabled: root.gitRepository !== null
+                    onClicked: if (root.gitRepository) root.gitRepository.refreshRefs()
                 }
 
                 LoadingSpinner {
@@ -461,262 +342,296 @@ Item {
                                      : qsTr("They appear after the first commit.")
         }
 
-        DesktopScrollView {
+        DesktopListView {
             id: refsView
             visible: root.hasRows
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.preferredHeight: Math.max(Theme.sizeMd * 3,
-                                             refsColumn.implicitHeight
-                                             + topPadding + bottomPadding)
+                                             root.contentTotalHeight + Theme.scrollPad * 2)
             Layout.bottomMargin: Theme.spaceSm
+            topMargin: Theme.scrollPad
+            bottomMargin: Theme.scrollPad
             clip: true
-            contentWidth: availableWidth
+            reuseItems: true
             scrollBarEndInset: Theme.radiusLg
-            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            model: refsModel
 
-            Column {
-                id: refsColumn
-                width: refsView.availableWidth
+            delegate: Item {
+                id: refDelegate
+                required property string rowKind
+                required property string sectionId
+                required property bool topGap
+                required property bool expanded
+                required property string name
+                required property string leafName
+                required property string groupName
+                required property string objectId
+                required property bool current
+                required property string upstream
+                required property bool hasUpstream
+                required property bool upstreamGone
+                required property int ahead
+                required property int behind
+                required property bool hasWorktree
+                required property string worktreePath
+                required property string worktreeDisplayPath
+                required property string worktreeBranch
+                required property string worktreeHead
+                required property bool worktreeDetached
+                required property bool worktreeBare
+                required property bool worktreeMain
+                required property bool worktreeCurrent
+                required property bool worktreeLocked
+                required property string worktreeLockReason
+                required property bool worktreePrunable
+                required property bool worktreeDirty
+                required property bool canOpenWorktree
 
-                RefsSectionHeader {
-                    width: parent.width
-                    visible: root.hasLocal
-                    text: qsTr("Local")
-                    expanded: root.localExpanded || root.filtering
-                    onToggled: root.localExpanded = !root.localExpanded
+                width: refsView.width
+                height: rowKind === "section"
+                        ? Theme.sizeSm + (topGap ? Theme.spaceSm : 0)
+                        : Theme.sizeMd
+
+                ListView.onPooled: {
+                    if (root.tipRow && (root.tipRow === refDelegate || root.tipRow === rowLoader.item))
+                        root.tipRow = null
                 }
-                TreeExpandHost {
-                    visible: root.hasLocal
-                    expanded: root.localExpanded || root.filtering
-                    hasContent: localRepeater.count > 0
-                    Repeater {
-                        id: localRepeater
-                        model: root.localBranches
-                        delegate: ListItem {
-                            id: localRefRow
-                            required property var modelData
-                            readonly property var item: modelData
-                            readonly property var tree: root.worktreeFor(item.name)
-                            readonly property bool tracking: item.hasUpstream && !item.upstreamGone
-                            width: refsColumn.width
-                            selected: localRefRow.item.current
-                            onClicked: mouse => root.localClicked(
-                                           localRefRow, mouse, localRefRow.item, localRefRow.tree)
-                            onHoveredChanged: root.hoverTip(
-                                localRefRow, hovered, root.localTip(localRefRow.item, localRefRow.tree))
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: Theme.treeDepthStep
-                                anchors.rightMargin: Theme.spaceMd
-                                spacing: Theme.spaceSm
-                                z: Theme.zRaised
-                                Icon {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    name: "git-branch"
-                                    size: Theme.iconMd
-                                    color: localRefRow.item.current ? Theme.accent : Theme.muted
-                                }
-                                UiText {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    text: localRefRow.item.name
-                                    size: "md"
-                                    emphasis: localRefRow.item.current
-                                    elide: Text.ElideRight
-                                }
-                                MonoText {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    visible: localRefRow.tracking && localRefRow.item.ahead > 0
-                                    text: "↑" + localRefRow.item.ahead
-                                    px: Theme.uiSm
-                                    color: Theme.gitAdded
-                                }
-                                MonoText {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    visible: localRefRow.tracking && localRefRow.item.behind > 0
-                                    text: "↓" + localRefRow.item.behind
-                                    px: Theme.uiSm
-                                    color: Theme.gitModified
-                                }
-                                Icon {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    visible: !localRefRow.tracking
-                                    name: localRefRow.item.upstreamGone === true ? "alert" : "arrow-up"
-                                    size: Theme.iconSm
-                                    color: localRefRow.item.upstreamGone === true ? Theme.warning : Theme.muted
-                                }
-                                WorktreeMark {
-                                    visible: localRefRow.tree !== null
-                                    tree: localRefRow.tree
-                                }
+
+                Loader {
+                    id: rowLoader
+                    anchors.fill: parent
+                    anchors.leftMargin: Theme.scrollPad
+                    anchors.rightMargin: Theme.scrollPad
+                    sourceComponent: {
+                        if (refDelegate.rowKind === "section")
+                            return sectionRowComponent
+                        if (refDelegate.rowKind === "local")
+                            return localRowComponent
+                        if (refDelegate.rowKind === "worktree")
+                            return worktreeRowComponent
+                        if (refDelegate.rowKind === "remoteGroup")
+                            return remoteGroupRowComponent
+                        if (refDelegate.rowKind === "remote")
+                            return remoteRowComponent
+                        if (refDelegate.rowKind === "tag")
+                            return tagRowComponent
+                        return null
+                    }
+                }
+
+                Component {
+                    id: sectionRowComponent
+                    Item {
+                        RefsSectionHeader {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            text: refDelegate.sectionId === "local" ? qsTr("Local")
+                                : refDelegate.sectionId === "worktrees" ? qsTr("Other worktrees")
+                                : refDelegate.sectionId === "remote" ? qsTr("Remote")
+                                : qsTr("Tags")
+                            expanded: refDelegate.expanded
+                            onToggled: {
+                                if (refDelegate.sectionId === "local")
+                                    root.localExpanded = !root.localExpanded
+                                else if (refDelegate.sectionId === "worktrees")
+                                    root.otherWorktreeExpanded = !root.otherWorktreeExpanded
+                                else if (refDelegate.sectionId === "remote")
+                                    root.remoteExpanded = !root.remoteExpanded
+                                else if (refDelegate.sectionId === "tags")
+                                    root.tagExpanded = !root.tagExpanded
                             }
                         }
                     }
                 }
 
-                Item {
-                    width: parent.width
-                    height: Theme.spaceSm
-                    visible: root.hasOtherWorktrees && root.hasLocal
-                }
-                RefsSectionHeader {
-                    width: parent.width
-                    visible: root.hasOtherWorktrees
-                    text: qsTr("Other worktrees")
-                    expanded: root.otherWorktreeExpanded || root.filtering
-                    onToggled: root.otherWorktreeExpanded = !root.otherWorktreeExpanded
-                }
-                TreeExpandHost {
-                    visible: root.hasOtherWorktrees
-                    expanded: root.otherWorktreeExpanded || root.filtering
-                    hasContent: otherWorktreeRepeater.count > 0
-                    Repeater {
-                        id: otherWorktreeRepeater
-                        model: root.otherWorktrees
-                        delegate: ListItem {
-                            id: worktreeRow
-                            required property var modelData
-                            readonly property var item: modelData
-                            width: refsColumn.width
-                            selected: worktreeRow.item.current
-                            onClicked: mouse => root.otherWorktreeClicked(
-                                           worktreeRow, mouse, worktreeRow.item)
-                            onHoveredChanged: root.hoverTip(
-                                worktreeRow, hovered, root.worktreeTip(worktreeRow.item))
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: Theme.treeDepthStep
-                                anchors.rightMargin: Theme.spaceMd
-                                spacing: Theme.spaceSm
-                                z: Theme.zRaised
-                                Icon {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    name: "folder"
-                                    size: Theme.iconMd
-                                    color: worktreeRow.item.prunable ? Theme.danger
-                                         : worktreeRow.item.current ? Theme.accent : Theme.muted
-                                }
-                                UiText {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    text: String(worktreeRow.item.name || worktreeRow.item.displayPath || "")
-                                    size: "md"
-                                    emphasis: worktreeRow.item.current
-                                    elide: Text.ElideRight
-                                }
-                                UiText {
-                                    Layout.maximumWidth: Math.round(worktreeRow.width / 2)
-                                    text: root.worktreeBranchLabel(worktreeRow.item)
-                                    size: "sm"
-                                    tone: "muted"
-                                    elide: Text.ElideRight
-                                }
-                                DirtyDot {
-                                    visible: root.worktreeDirty(worktreeRow.item) === true
-                                }
+                Component {
+                    id: localRowComponent
+                    ListItem {
+                        id: localRefRow
+                        readonly property bool tracking: refDelegate.hasUpstream && !refDelegate.upstreamGone
+                        selected: refDelegate.current
+                        onClicked: mouse => root.localClicked(
+                            localRefRow, mouse, refDelegate.name, refDelegate.objectId,
+                            refDelegate.hasWorktree, refDelegate.worktreePath,
+                            refDelegate.worktreeDisplayPath, refDelegate.worktreeCurrent,
+                            refDelegate.worktreePrunable, refDelegate.canOpenWorktree)
+                        onHoveredChanged: root.hoverTip(
+                            localRefRow, hovered && refDelegate.rowKind === "local",
+                            refDelegate.rowKind === "local"
+                                ? root.localTip(refDelegate.upstream, refDelegate.hasUpstream,
+                                                refDelegate.upstreamGone, refDelegate.ahead,
+                                                refDelegate.behind, refDelegate.hasWorktree,
+                                                refDelegate.worktreeDisplayPath,
+                                                refDelegate.worktreeMain, refDelegate.worktreeLocked,
+                                                refDelegate.worktreeLockReason,
+                                                refDelegate.worktreePrunable,
+                                                refDelegate.worktreeDirty)
+                                : "")
+                        Component.onDestruction: if (root.tipRow === localRefRow) root.tipRow = null
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.treeDepthStep
+                            anchors.rightMargin: Theme.spaceMd
+                            spacing: Theme.spaceSm
+                            z: Theme.zRaised
+                            Icon {
+                                Layout.alignment: Qt.AlignVCenter
+                                name: "git-branch"
+                                size: Theme.iconMd
+                                color: localRefRow.selected ? Theme.accent : Theme.muted
+                            }
+                            UiText {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: refDelegate.name
+                                size: "md"
+                                emphasis: localRefRow.selected
+                                elide: Text.ElideRight
+                            }
+                            MonoText {
+                                Layout.alignment: Qt.AlignVCenter
+                                visible: localRefRow.tracking && refDelegate.ahead > 0
+                                text: refDelegate.ahead > 0 ? "↑" + refDelegate.ahead : ""
+                                px: Theme.uiSm
+                                color: Theme.gitAdded
+                            }
+                            MonoText {
+                                Layout.alignment: Qt.AlignVCenter
+                                visible: localRefRow.tracking && refDelegate.behind > 0
+                                text: refDelegate.behind > 0 ? "↓" + refDelegate.behind : ""
+                                px: Theme.uiSm
+                                color: Theme.gitModified
+                            }
+                            Icon {
+                                Layout.alignment: Qt.AlignVCenter
+                                visible: !localRefRow.tracking
+                                name: refDelegate.upstreamGone ? "alert" : "arrow-up"
+                                size: Theme.iconSm
+                                color: refDelegate.upstreamGone ? Theme.warning : Theme.muted
+                            }
+                            WorktreeMark {
+                                visible: refDelegate.hasWorktree
+                                prunable: refDelegate.worktreePrunable
+                                current: refDelegate.worktreeCurrent
+                                dirty: refDelegate.worktreeDirty
                             }
                         }
                     }
                 }
 
-                Item {
-                    width: parent.width
-                    height: Theme.spaceSm
-                    visible: root.hasRemote && (root.hasLocal || root.hasOtherWorktrees)
-                }
-                RefsSectionHeader {
-                    width: parent.width
-                    visible: root.hasRemote
-                    text: qsTr("Remote")
-                    expanded: root.remoteExpanded || root.filtering
-                    onToggled: root.remoteExpanded = !root.remoteExpanded
-                }
-                TreeExpandHost {
-                    visible: root.hasRemote
-                    expanded: root.remoteExpanded || root.filtering
-                    hasContent: remoteRepeater.count > 0
-                    Repeater {
-                        id: remoteRepeater
-                        model: root.remoteBranches
-                        delegate: Column {
-                            id: remoteRefRow
-                            required property int index
-                            required property var modelData
-                            readonly property var item: modelData
-                            readonly property bool firstInGroup: {
-                                if (index === 0)
-                                    return true
-                                const prev = remoteRepeater.model[index - 1]
-                                return !prev || String(prev.group) !== String(item.group)
+                Component {
+                    id: worktreeRowComponent
+                    ListItem {
+                        id: worktreeRow
+                        selected: refDelegate.current
+                        onClicked: mouse => root.otherWorktreeClicked(
+                            worktreeRow, mouse, refDelegate.objectId, refDelegate.worktreePath,
+                            refDelegate.worktreeDisplayPath, refDelegate.worktreeCurrent,
+                            refDelegate.worktreePrunable, refDelegate.canOpenWorktree)
+                        onHoveredChanged: root.hoverTip(
+                            worktreeRow, hovered && refDelegate.rowKind === "worktree",
+                            refDelegate.rowKind === "worktree"
+                                ? root.worktreeTip(refDelegate.worktreeDisplayPath,
+                                                   refDelegate.worktreeMain,
+                                                   refDelegate.worktreeLocked,
+                                                   refDelegate.worktreeLockReason,
+                                                   refDelegate.worktreePrunable,
+                                                   refDelegate.worktreeDirty)
+                                : "")
+                        Component.onDestruction: if (root.tipRow === worktreeRow) root.tipRow = null
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.treeDepthStep
+                            anchors.rightMargin: Theme.spaceMd
+                            spacing: Theme.spaceSm
+                            z: Theme.zRaised
+                            Icon {
+                                Layout.alignment: Qt.AlignVCenter
+                                name: "folder"
+                                size: Theme.iconMd
+                                color: refDelegate.worktreePrunable ? Theme.danger
+                                     : refDelegate.current ? Theme.accent : Theme.muted
                             }
-                            readonly property bool groupOpen: root.filtering
-                                || root.remoteGroupIsExpanded(item.group)
-                            width: refsColumn.width
-                            TreeGroupHeader {
-                                width: parent.width
-                                visible: remoteRefRow.firstInGroup
-                                height: visible ? Theme.sizeMd : 0
-                                text: String(remoteRefRow.item.group || qsTr("Remote"))
-                                iconName: "git-remote"
-                                depth: 1
-                                expanded: remoteRefRow.groupOpen
-                                onToggled: root.toggleRemoteGroup(remoteRefRow.item.group)
+                            UiText {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: refDelegate.name
+                                size: "md"
+                                emphasis: worktreeRow.selected
+                                elide: Text.ElideRight
                             }
-                            TreeExpandHost {
-                                expanded: remoteRefRow.groupOpen
-                                ListItem {
-                                    id: remoteItem
-                                    width: parent.width
-                                    onClicked: mouse => root.openRemoteMenu(
-                                                   remoteItem, mouse.x, mouse.y, remoteRefRow.item)
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: Theme.treeDepthStep * 2
-                                        spacing: Theme.spaceSm
-                                        z: Theme.zRaised
-                                        Icon { name: "git-branch"; size: Theme.iconMd; color: Theme.gitModified }
-                                        UiText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: root.remoteLeafName(remoteRefRow.item); size: "md"; elide: Text.ElideRight }
-                                    }
-                                }
+                            UiText {
+                                Layout.maximumWidth: Math.round(worktreeRow.width / 2)
+                                text: root.worktreeBranchLabel(
+                                    refDelegate.worktreeBare, refDelegate.worktreeDetached,
+                                    refDelegate.worktreeBranch, refDelegate.worktreeHead)
+                                size: "sm"
+                                tone: "muted"
+                                elide: Text.ElideRight
+                            }
+                            DirtyDot {
+                                visible: refDelegate.worktreeDirty
                             }
                         }
                     }
                 }
 
-                Item {
-                    width: parent.width
-                    height: Theme.spaceSm
-                    visible: root.hasTags && (root.hasLocal || root.hasOtherWorktrees || root.hasRemote)
+                Component {
+                    id: remoteGroupRowComponent
+                    TreeGroupHeader {
+                        text: refDelegate.groupName.length > 0 ? refDelegate.groupName : qsTr("Remote")
+                        iconName: "git-remote"
+                        depth: 1
+                        expanded: refDelegate.expanded
+                        onToggled: root.toggleRemoteGroup(refDelegate.groupName)
+                    }
                 }
-                RefsSectionHeader {
-                    width: parent.width
-                    visible: root.hasTags
-                    text: qsTr("Tags")
-                    expanded: root.tagExpanded || root.filtering
-                    onToggled: root.tagExpanded = !root.tagExpanded
+
+                Component {
+                    id: remoteRowComponent
+                    ListItem {
+                        id: remoteItem
+                        onClicked: mouse => root.openRemoteMenu(
+                            remoteItem, mouse.x, mouse.y, refDelegate.name, refDelegate.objectId)
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.treeDepthStep * 2
+                            spacing: Theme.spaceSm
+                            z: Theme.zRaised
+                            Icon { name: "git-branch"; size: Theme.iconMd; color: Theme.gitModified }
+                            UiText {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: refDelegate.leafName
+                                size: "md"
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
                 }
-                TreeExpandHost {
-                    visible: root.hasTags
-                    expanded: root.tagExpanded || root.filtering
-                    hasContent: tagRepeater.count > 0
-                    Repeater {
-                        id: tagRepeater
-                        model: root.tagBranches
-                        delegate: ListItem {
-                            id: tagRefRow
-                            required property var modelData
-                            readonly property var item: modelData
-                            width: refsColumn.width
-                            onClicked: mouse => root.openTagMenu(
-                                           tagRefRow, mouse.x, mouse.y, tagRefRow.item)
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: Theme.treeDepthStep
-                                spacing: Theme.spaceSm
-                                z: Theme.zRaised
-                                Icon { name: "tag"; size: Theme.iconMd; color: Theme.gitRenamed }
-                                UiText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: tagRefRow.item.name; size: "md"; elide: Text.ElideRight }
+
+                Component {
+                    id: tagRowComponent
+                    ListItem {
+                        id: tagRefRow
+                        onClicked: mouse => root.openTagMenu(
+                            tagRefRow, mouse.x, mouse.y, refDelegate.name, refDelegate.objectId)
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.treeDepthStep
+                            spacing: Theme.spaceSm
+                            z: Theme.zRaised
+                            Icon { name: "tag"; size: Theme.iconMd; color: Theme.gitRenamed }
+                            UiText {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: refDelegate.name
+                                size: "md"
+                                elide: Text.ElideRight
                             }
                         }
                     }

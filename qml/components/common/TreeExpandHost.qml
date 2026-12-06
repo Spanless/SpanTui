@@ -15,7 +15,7 @@ Item {
     property real reveal: 0
 
     width: parent ? parent.width : 0
-    clip: true
+    clip: reveal > 0 && reveal < 1
     height: reveal * contentHeight
     implicitHeight: height
     implicitWidth: width
@@ -50,6 +50,7 @@ Item {
         id: content
         width: parent.width
         spacing: root.spacing
+        visible: root.open || root.reveal > 0
         y: -(1 - root.reveal) * Theme.spaceSm
         opacity: root.height > 0.5 ? 1 : 0 // style-ok: half-grown collapse threshold
     }

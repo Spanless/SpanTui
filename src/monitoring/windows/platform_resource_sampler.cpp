@@ -3,7 +3,11 @@
 #include "monitoring/gpu_engine_metrics.h"
 
 #include <QSet>
+#include <QStringView>
 #include <QVector>
+
+#include <algorithm>
+#include <utility>
 
 #include <windows.h>
 #include <psapi.h>
@@ -12,6 +16,8 @@
 #include <pdhmsg.h>
 
 namespace {
+
+constexpr qint64 kMinCpuSampleElapsedMs = 200;
 
 qint64 fileTimesToMilliseconds(const FILETIME &kernel, const FILETIME &user)
 {
@@ -73,6 +79,11 @@ bool sampleProcess(DWORD processId, ProcessUsage *out)
         out->workingSetBytes = qint64(counters.WorkingSetSize);
     }
     return true;
+}
+
+bool hasValidJobPids(const ResourceSampleProvider::SessionTarget &target)
+{
+    return std::any_of(target.jobPids.cbegin(), target.jobPids.cend(), [](quint32 pid) { return pid != 0; });
 }
 
 QHash<DWORD, QVector<DWORD>> snapshotProcessChildren()
@@ -170,7 +181,9 @@ QVector<GpuEngineReading> collectGpuReadings(void *query, void *counter, bool *s
             continue;
         }
         GpuEngineReading reading;
-        reading.pid = parseGpuEnginePid(QString::fromWCharArray(items[i].szName));
+        if (items[i].szName) {
+            reading.pid = parseGpuEnginePid(QStringView(items[i].szName));
+        }
         reading.utilization = items[i].FmtValue.doubleValue;
         if (reading.pid != 0) {
             out.push_back(reading);
@@ -188,6 +201,16 @@ public:
         }
     }
 
+    void setGpuSamplingEnabled(bool enabled) override
+    {
+        m_gpuSamplingEnabled = enabled;
+        if (!m_gpuSamplingEnabled && m_gpuPdhQuery) {
+            PdhCloseQuery(static_cast<PDH_HQUERY>(m_gpuPdhQuery));
+            m_gpuPdhQuery = nullptr;
+            m_gpuPdhCounter = nullptr;
+        }
+    }
+
     Result sample(const QVector<SessionTarget> &targets, const QHash<QString, SessionSample> &previousSessions,
                   qint64 elapsedMs) override
     {
@@ -201,27 +224,46 @@ public:
 
         m_lastProcessCpuMs = cpuMs;
 
-        ensureGpuQuery(&m_gpuPdhQuery, &m_gpuPdhCounter);
-        bool gpuQuerySucceeded = false;
-        const QVector<GpuEngineReading> gpuReadings =
-            collectGpuReadings(m_gpuPdhQuery, m_gpuPdhCounter, &gpuQuerySucceeded);
-        result.gpuCounterStatus = gpuQuerySucceeded
-            ? GpuCounterStatus::Ready
-            : (m_gpuPdhQuery && m_gpuPdhCounter ? GpuCounterStatus::QueryFailed : GpuCounterStatus::NotInitialized);
-        result.gpuPercent = gpuPercentForPids(gpuReadings, {quint32(GetCurrentProcessId())});
+        QVector<GpuEngineReading> gpuReadings;
+        if (m_gpuSamplingEnabled) {
+            ensureGpuQuery(&m_gpuPdhQuery, &m_gpuPdhCounter);
+            bool gpuQuerySucceeded = false;
+            gpuReadings = collectGpuReadings(m_gpuPdhQuery, m_gpuPdhCounter, &gpuQuerySucceeded);
+            result.gpuCounterStatus = gpuQuerySucceeded
+                ? GpuCounterStatus::Ready
+                : (m_gpuPdhQuery && m_gpuPdhCounter ? GpuCounterStatus::QueryFailed : GpuCounterStatus::NotInitialized);
+            result.gpuPercent = gpuPercentForPids(gpuReadings, {quint32(GetCurrentProcessId())});
+        } else {
+            result.gpuCounterStatus = GpuCounterStatus::NotInitialized;
+        }
 
-        const QHash<DWORD, QVector<DWORD>> children = snapshotProcessChildren();
+        bool needsSnapshot = false;
         for (const SessionTarget &target : targets) {
-            SessionSample session = previousSessions.value(target.id);
+            if (target.rootPid != 0 && target.running && !hasValidJobPids(target)) {
+                needsSnapshot = true;
+                break;
+            }
+        }
+        const QHash<DWORD, QVector<DWORD>> children =
+            needsSnapshot ? snapshotProcessChildren() : QHash<DWORD, QVector<DWORD>>{};
+
+        const qint64 nowMs = ResourceSampleProvider::monotonicNowMs();
+        for (const SessionTarget &target : targets) {
+            const SessionSample previous = previousSessions.value(target.id);
             if (target.rootPid == 0 || !target.running) {
                 result.sessions.insert(target.id, SessionSample{});
                 continue;
             }
-            QSet<DWORD> tree = collectProcessTree(DWORD(target.rootPid), children);
-            for (quint32 processId : target.jobPids) {
-                if (processId != 0) {
-                    tree.insert(DWORD(processId));
+            QSet<DWORD> tree;
+            if (hasValidJobPids(target)) {
+                tree.insert(DWORD(target.rootPid));
+                for (quint32 processId : target.jobPids) {
+                    if (processId != 0) {
+                        tree.insert(DWORD(processId));
+                    }
                 }
+            } else {
+                tree = collectProcessTree(DWORD(target.rootPid), children);
             }
 
             QHash<quint32, qint64> nextCpuByPid;
@@ -238,31 +280,50 @@ public:
                 totalPrivate += one.privateBytes;
                 totalWorking += one.workingSetBytes;
                 nextCpuByPid.insert(quint32(processId), one.cpuMs);
-                const auto previous = session.lastCpuByPid.constFind(quint32(processId));
-                if (previous != session.lastCpuByPid.cend() && one.cpuMs >= previous.value()) {
-                    cpuDeltaMs += one.cpuMs - previous.value();
+                const auto prevCpu = previous.lastCpuByPid.constFind(quint32(processId));
+                if (prevCpu != previous.lastCpuByPid.cend() && one.cpuMs >= prevCpu.value()) {
+                    cpuDeltaMs += one.cpuMs - prevCpu.value();
                 }
             }
+            SessionSample session;
             session.privateBytes = totalPrivate;
             session.workingSetBytes = totalWorking;
-            session.lastCpuByPid = nextCpuByPid;
-            QSet<quint32> gpuPids;
-            for (DWORD processId : tree) {
-                gpuPids.insert(quint32(processId));
+            if (m_gpuSamplingEnabled && !gpuReadings.isEmpty()) {
+                QSet<quint32> gpuPids;
+                for (DWORD processId : tree) {
+                    gpuPids.insert(quint32(processId));
+                }
+                session.gpuPercent = gpuPercentForPids(gpuReadings, gpuPids);
+            } else {
+                session.gpuPercent = 0;
             }
-            session.gpuPercent = gpuPercentForPids(gpuReadings, gpuPids);
-            session.cpuPercent = elapsedMs > 0 && any
-                ? qBound(0.0, 100.0 * double(cpuDeltaMs) / double(elapsedMs) / double(processors), 100.0)
-                : 0.0;
+            const qint64 sessionElapsedMs = previous.sampledAtMs > 0 ? nowMs - previous.sampledAtMs : 0;
+            if (!any) {
+                session.cpuPercent = 0.0;
+                session.lastCpuByPid = std::move(nextCpuByPid);
+                session.sampledAtMs = 0;
+            } else if (previous.sampledAtMs > 0 && sessionElapsedMs < kMinCpuSampleElapsedMs) {
+                // Keep prior CPU% and baseline across sub-quantum refreshes.
+                session.cpuPercent = previous.cpuPercent;
+                session.lastCpuByPid = previous.lastCpuByPid;
+                session.sampledAtMs = previous.sampledAtMs;
+            } else {
+                session.cpuPercent = sessionElapsedMs > 0
+                    ? qBound(0.0, 100.0 * double(cpuDeltaMs) / double(sessionElapsedMs) / double(processors), 100.0)
+                    : 0.0;
+                session.lastCpuByPid = std::move(nextCpuByPid);
+                session.sampledAtMs = nowMs;
+            }
 
             session.valid = any;
-            result.sessions.insert(target.id, session);
+            result.sessions.insert(target.id, std::move(session));
         }
         return result;
     }
 
 private:
     qint64 m_lastProcessCpuMs = 0;
+    bool m_gpuSamplingEnabled = false;
     void *m_gpuPdhQuery = nullptr;
     void *m_gpuPdhCounter = nullptr;
 };

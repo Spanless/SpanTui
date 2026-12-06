@@ -1,4 +1,5 @@
 #include "application/single_instance_router.h"
+#include "platform/instance_lock.h"
 #include "platform/local_endpoint.h"
 
 #include <QCoreApplication>
@@ -74,6 +75,7 @@ private slots:
     void failsWhenPrimaryNeverAcknowledges();
     void retriedRequestActivatesOnce();
     void destructionDoesNotWaitForAcceptThread();
+    void primaryHandoffKeepsReplacementEndpointAliveAndAbortsPendingClient();
 };
 
 void SingleInstanceRouterTest::coldPrimaryStillAcceptsForward()
@@ -125,6 +127,8 @@ void SingleInstanceRouterTest::rejectsMissingDirectoryWithoutBecomingPrimary()
 void SingleInstanceRouterTest::failsWhenPrimaryNeverAcknowledges()
 {
     const QString endpoint = uniqueEndpoint();
+    span::platform::InstanceLock primaryLock;
+    QVERIFY(primaryLock.tryAcquire(endpoint));
     QThread serverThread;
     auto *silent = new QLocalServer;
     silent->setSocketOptions(QLocalServer::UserAccessOption);
@@ -185,6 +189,38 @@ void SingleInstanceRouterTest::destructionDoesNotWaitForAcceptThread()
     destruction.start();
     delete router;
     QVERIFY2(destruction.elapsed() < 100, "SingleInstanceRouter destruction waited for accept thread");
+}
+
+void SingleInstanceRouterTest::primaryHandoffKeepsReplacementEndpointAliveAndAbortsPendingClient()
+{
+    const QString endpoint = uniqueEndpoint();
+    auto primary1 = std::make_unique<SingleInstanceRouter>(nullptr, endpoint);
+    QString error;
+    QCOMPARE(primary1->startOrForward(QString(), &error), SingleInstanceRouter::StartResult::Primary);
+
+    QLocalSocket pendingClient;
+    pendingClient.connectToServer(localEndpointAddress(endpoint));
+    QVERIFY(pendingClient.waitForConnected(2000));
+    const QByteArray partial(R"({"version":1,"projectPath":""})");
+    QCOMPARE(pendingClient.write(partial), partial.size());
+    pendingClient.flush();
+
+    QElapsedTimer teardown;
+    teardown.start();
+    primary1.reset();
+    QVERIFY2(teardown.elapsed() < 100, "SingleInstanceRouter teardown with open client waited too long");
+    QVERIFY(QTest::qWaitFor([&]() { return pendingClient.state() == QLocalSocket::UnconnectedState; }, 2000));
+    QVERIFY(!pendingClient.readAll().contains("accepted"));
+
+    SingleInstanceRouter primary2(nullptr, endpoint);
+    QCOMPARE(primary2.startOrForward(QString(), &error), SingleInstanceRouter::StartResult::Primary);
+    QSignalSpy activation(&primary2, &SingleInstanceRouter::activationRequested);
+
+    const QByteArray request(R"({"version":1,"projectPath":"","requestId":"handoff-1"})"
+                             "\n");
+    const QByteArray response = exchange(endpoint, request);
+    QVERIFY2(response.contains(R"("accepted":true)"), response.constData());
+    QTRY_COMPARE_WITH_TIMEOUT(activation.count(), 1, 3000);
 }
 
 namespace spantui::test {

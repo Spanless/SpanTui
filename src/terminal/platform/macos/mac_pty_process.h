@@ -21,6 +21,8 @@ public:
     bool write(const QByteArray &bytes, TerminalInputKind kind = TerminalInputKind::User) override;
     bool cancelPendingWritesAndInterrupt() override;
     void requestResize(int columns, int rows) override;
+    bool prefersNonBlockingOutput() const override;
+    void setReadPaused(bool paused) override;
     void stop() override;
     bool isRunning() const override;
     qsizetype pendingWriteBytes() const override;

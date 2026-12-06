@@ -10,8 +10,10 @@ Item {
     required property DocumentManager documentManager
     required property GitRepository gitRepository
     property bool editingMarkdown: false
+    property string diffMode: "split"
     signal documentActivated()
     signal fileLinkActivated(url target)
+    signal openFileRequested(string path, int line, int column)
 
     // Freeze width during splitter drag so TextEdit Markdown reflow does not run per frame.
     property bool resizeDeferred: false
@@ -26,23 +28,50 @@ Item {
     readonly property real layoutHeight: layoutFrozen && frozenLayoutHeight > 0
                                          ? frozenLayoutHeight : documentBody.height
     readonly property bool hasDocument: documentManager && documentManager.activeIndex >= 0
-    readonly property bool showingMarkdownPreview: hasDocument && documentManager.activeMarkdown && !editingMarkdown
+    readonly property bool showingDiff: hasDocument && documentManager.activeIsDiff
+    readonly property bool showingMarkdownPreview: hasDocument && !showingDiff
+                                                   && documentManager.activeMarkdown && !editingMarkdown
+    readonly property bool showingCode: hasDocument && !showingMarkdownPreview && !showingDiff
+
+    property bool _codeVisited: false
+    property bool _diffVisited: false
+    property bool _markdownVisited: false
+
+    function _latchActiveView(): void {
+        if (showingCode)
+            _codeVisited = true
+        if (showingDiff)
+            _diffVisited = true
+        if (showingMarkdownPreview)
+            _markdownVisited = true
+    }
+
+    onShowingCodeChanged: if (showingCode) _codeVisited = true
+    onShowingDiffChanged: if (showingDiff) _diffVisited = true
+    onShowingMarkdownPreviewChanged: if (showingMarkdownPreview) _markdownVisited = true
+    Component.onCompleted: _latchActiveView()
 
     function openFind(): void {
-        if (editorSurface.visible)
-            editorSurface.activeSearch()
+        if (root.showingCode) {
+            root._codeVisited = true
+            if (editorSurfaceLoader.item && editorSurfaceLoader.visible)
+                editorSurfaceLoader.item.activeSearch()
+        }
     }
 
     function saveDocument(): void {
-        if (editorSurface.visible)
-            editorSurface.saveDocument()
-        else if (root.documentManager)
+        if (editorSurfaceLoader.item && editorSurfaceLoader.visible)
+            editorSurfaceLoader.item.saveDocument()
+        else if (root.documentManager && !root.showingDiff)
             root.documentManager.saveActiveDocument()
     }
 
     function focusEditor(): void {
-        if (editorSurface.visible)
-            editorSurface.focusPreview()
+        root._latchActiveView()
+        if (diffSurfaceLoader.visible && diffSurfaceLoader.item)
+            diffSurfaceLoader.item.focusPreview()
+        else if (editorSurfaceLoader.visible && editorSurfaceLoader.item)
+            editorSurfaceLoader.item.focusPreview()
     }
 
     function freezeLayout(): void {
@@ -79,13 +108,13 @@ Item {
 
         InlineBanner {
             Layout.fillWidth: true
-            active: root.hasDocument && root.documentManager.activeMissing
+            active: root.hasDocument && !root.showingDiff && root.documentManager.activeMissing
             text: qsTr("The file is missing on disk.")
         }
 
         InlineBanner {
             Layout.fillWidth: true
-            active: root.hasDocument && root.documentManager.activeConflict
+            active: root.hasDocument && !root.showingDiff && root.documentManager.activeConflict
             tone: "warning"
             text: qsTr("This file changed on disk while you have unsaved edits.")
             secondaryActionText: qsTr("Keep edits")
@@ -96,14 +125,18 @@ Item {
 
         InlineBanner {
             Layout.fillWidth: true
-            active: root.hasDocument && markdownPreview.visible
-                    && markdownPreview.remoteImageCount > 0
-                    && !markdownPreview.remoteImagesAllowed
+            active: root.hasDocument && !root.showingDiff && markdownPreviewLoader.visible
+                    && markdownPreviewLoader.item !== null
+                    && markdownPreviewLoader.item.remoteImageCount > 0
+                    && !markdownPreviewLoader.item.remoteImagesAllowed
             tone: "info"
             text: qsTr("This document has %n remote image(s). Loading them reveals your IP address to external servers.",
-                       "", markdownPreview.remoteImageCount)
+                       "", markdownPreviewLoader.item ? markdownPreviewLoader.item.remoteImageCount : 0)
             actionText: qsTr("Load")
-            onActionTriggered: markdownPreview.allowRemoteImages()
+            onActionTriggered: {
+                if (markdownPreviewLoader.item)
+                    markdownPreviewLoader.item.allowRemoteImages()
+            }
         }
 
         Item {
@@ -120,24 +153,50 @@ Item {
                 x: 0
                 y: 0
 
-                CodePreview {
-                    id: editorSurface
-                    documentIndex: root.documentManager ? root.documentManager.activeIndex : -1
-                    manager: root.documentManager
-                    repository: root.gitRepository
-                    documentActive: root.hasDocument && visible
+                Loader {
+                    id: editorSurfaceLoader
                     anchors.fill: parent
-                    visible: root.hasDocument && !root.showingMarkdownPreview
+                    active: root._codeVisited
+                    visible: root.showingCode
+                    sourceComponent: Component {
+                        CodePreview {
+                            documentIndex: root.documentManager && !root.showingDiff ? root.documentManager.activeIndex : -1
+                            manager: root.documentManager
+                            repository: root.gitRepository
+                            documentActive: root.hasDocument && visible
+                        }
+                    }
                 }
 
-                MarkdownPreview {
-                    id: markdownPreview
+                Loader {
+                    id: diffSurfaceLoader
                     anchors.fill: parent
+                    active: root._diffVisited
+                    visible: root.showingDiff
+                    sourceComponent: Component {
+                        DiffPreview {
+                            manager: root.documentManager
+                            repository: root.gitRepository
+                            mode: root.diffMode
+                            diffActive: root.showingDiff
+                            onOpenFileRequested: (path, line, column) => root.openFileRequested(path, line, column)
+                        }
+                    }
+                }
+
+                Loader {
+                    id: markdownPreviewLoader
+                    anchors.fill: parent
+                    active: root._markdownVisited
                     visible: root.showingMarkdownPreview
-                    previewActive: visible
-                    markdown: root.showingMarkdownPreview && root.documentManager ? root.documentManager.activeText : ""
-                    documentBaseUrl: root.documentManager ? root.documentManager.activeBaseUrl : ""
-                    onFileLinkActivated: function(target) { root.fileLinkActivated(target) }
+                    sourceComponent: Component {
+                        MarkdownPreview {
+                            previewActive: visible
+                            markdown: root.showingMarkdownPreview && root.documentManager ? root.documentManager.activeText : ""
+                            documentBaseUrl: root.documentManager ? root.documentManager.activeBaseUrl : ""
+                            onFileLinkActivated: function(target) { root.fileLinkActivated(target) }
+                        }
+                    }
                 }
             }
         }
@@ -156,9 +215,7 @@ Item {
         target: root.documentManager
         function onDocumentActivated(): void {
             root.documentActivated()
-            if (editorSurface.visible) {
-                editorSurface.focusPreview()
-            }
+            root.focusEditor()
         }
     }
 }

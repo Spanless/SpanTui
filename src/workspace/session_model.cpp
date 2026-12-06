@@ -12,6 +12,36 @@
 
 using span::workspace::Scope;
 
+namespace {
+
+constexpr int kMaxNormalizedPathCacheEntries = 512;
+
+QString resolveCanonicalOrClean(const QString &path, bool *canonicalized)
+{
+    if (canonicalized) {
+        *canonicalized = false;
+    }
+    if (path.isEmpty()) {
+        return {};
+    }
+    if (Scope::fromKey(path).isRemoteHost()) {
+        return path;
+    }
+    const QFileInfo info(path);
+    if (info.exists()) {
+        const QString canonical = info.canonicalFilePath();
+        if (!canonical.isEmpty()) {
+            if (canonicalized) {
+                *canonicalized = true;
+            }
+            return canonical;
+        }
+    }
+    return QDir::cleanPath(path);
+}
+
+} // namespace
+
 SessionModel::SessionModel(QObject *parent) : QAbstractListModel(parent) {}
 
 QString SessionModel::displayName(const QString &storedName)
@@ -25,7 +55,12 @@ QString SessionModel::displayName(const QString &storedName)
     return storedName;
 }
 
-QString SessionModel::normalizePath(const QString &path)
+QString SessionModel::resolvePath(const QString &path)
+{
+    return resolveCanonicalOrClean(path, nullptr);
+}
+
+QString SessionModel::normalizedPath(const QString &path) const
 {
     if (path.isEmpty()) {
         return {};
@@ -33,11 +68,29 @@ QString SessionModel::normalizePath(const QString &path)
     if (Scope::fromKey(path).isRemoteHost()) {
         return path;
     }
-    const QFileInfo info(path);
-    if (info.exists()) {
-        return info.canonicalFilePath();
+    if (const auto it = m_normalizedPathCache.constFind(path); it != m_normalizedPathCache.constEnd()) {
+        return it.value();
     }
-    return QDir::cleanPath(path);
+    bool canonicalized = false;
+    const QString resolved = resolveCanonicalOrClean(path, &canonicalized);
+    if (canonicalized) {
+        rememberNormalizedPath(path, resolved);
+    }
+    return resolved;
+}
+
+void SessionModel::rememberNormalizedPath(const QString &raw, const QString &resolved) const
+{
+    if (raw.isEmpty() || resolved.isEmpty()) {
+        return;
+    }
+    if (m_normalizedPathCache.size() >= kMaxNormalizedPathCacheEntries) {
+        m_normalizedPathCache.clear();
+    }
+    m_normalizedPathCache.insert(raw, resolved);
+    if (resolved != raw) {
+        m_normalizedPathCache.insert(resolved, resolved);
+    }
 }
 
 int SessionModel::indexForId(const QString &id) const
@@ -164,7 +217,10 @@ int SessionModel::count() const
 
 int SessionModel::countForProject(const QString &projectPath) const
 {
-    const QString path = normalizePath(projectPath);
+    if (m_sessions.isEmpty() || projectPath.isEmpty()) {
+        return 0;
+    }
+    const QString path = normalizedPath(projectPath);
     if (path.isEmpty()) {
         return 0;
     }
@@ -177,14 +233,13 @@ int SessionModel::countForProject(const QString &projectPath) const
     return total;
 }
 
-int SessionModel::firstIndexForProject(const QString &projectPath) const
+int SessionModel::firstIndexForProject(const QString &normalizedProjectPath) const
 {
-    const QString path = normalizePath(projectPath);
-    if (path.isEmpty()) {
+    if (normalizedProjectPath.isEmpty()) {
         return -1;
     }
     for (int i = 0; i < m_sessions.size(); ++i) {
-        if (m_sessions.at(i).projectPath == path) {
+        if (m_sessions.at(i).projectPath == normalizedProjectPath) {
             return i;
         }
     }
@@ -193,7 +248,10 @@ int SessionModel::firstIndexForProject(const QString &projectPath) const
 
 int SessionModel::activeIndexForProject(const QString &projectPath) const
 {
-    const QString path = normalizePath(projectPath);
+    if (m_sessions.isEmpty() || projectPath.isEmpty()) {
+        return -1;
+    }
+    const QString path = normalizedPath(projectPath);
     if (path.isEmpty()) {
         return -1;
     }
@@ -210,8 +268,11 @@ int SessionModel::activeIndexForProject(const QString &projectPath) const
 
 QVariantList SessionModel::sessionsForProject(const QString &projectPath) const
 {
-    const QString path = normalizePath(projectPath);
     QVariantList result;
+    if (m_sessions.isEmpty() || projectPath.isEmpty()) {
+        return result;
+    }
+    const QString path = normalizedPath(projectPath);
     if (path.isEmpty()) {
         return result;
     }
@@ -261,13 +322,14 @@ void SessionModel::load(const QVector<SessionRecord> &records)
     beginResetModel();
     m_sessions.clear();
     m_lastActiveIdByProject.clear();
+    m_normalizedPathCache.clear();
     m_activeIndex = -1;
     for (const SessionRecord &record : records) {
         Session session;
         session.id = record.id;
         session.name = record.name;
         session.cwd = record.cwd;
-        session.projectPath = normalizePath(record.projectPath);
+        session.projectPath = normalizedPath(record.projectPath);
         session.shellProfile = record.shellProfile;
         if (session.id.isEmpty()) {
             session.id = QString::number(QDateTime::currentMSecsSinceEpoch()) + QStringLiteral("-")
@@ -281,7 +343,7 @@ void SessionModel::load(const QVector<SessionRecord> &records)
             session.cwd = projectPath.isEmpty() ? QDir::homePath() : projectPath;
         }
         if (session.projectPath.isEmpty()) {
-            session.projectPath = normalizePath(session.cwd);
+            session.projectPath = normalizedPath(session.cwd);
         }
         if (record.projectActive && !session.projectPath.isEmpty()) {
             m_lastActiveIdByProject.insert(session.projectPath, session.id);
@@ -324,9 +386,17 @@ QString SessionModel::insertSession(const QString &name, const QString &cwd, con
     session.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     session.name = name.isEmpty() ? QStringLiteral("Terminal %1").arg(row + 1) : name;
     session.cwd = cwd.isEmpty() ? QDir::homePath() : cwd;
-    session.projectPath = normalizePath(projectPath.isEmpty() ? session.cwd : projectPath);
+    const QString rawProject = projectPath.isEmpty() ? session.cwd : projectPath;
+    bool canonicalized = false;
+    session.projectPath = resolveCanonicalOrClean(rawProject, &canonicalized);
+    if (canonicalized) {
+        rememberNormalizedPath(rawProject, session.projectPath);
+    }
     if (session.projectPath.isEmpty()) {
-        session.projectPath = normalizePath(session.cwd);
+        session.projectPath = resolveCanonicalOrClean(session.cwd, &canonicalized);
+        if (canonicalized) {
+            rememberNormalizedPath(session.cwd, session.projectPath);
+        }
     }
     session.initialCommandLine = initialCommandLine.trimmed();
     session.shellProfile = shellProfile;

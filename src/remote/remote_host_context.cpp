@@ -23,4 +23,18 @@ void RemoteHostContext::reconfigure(const SshEndpoint &endpoint, const QHash<QSt
     m_fileModel->configure(endpoint, environment, keyChanged);
 }
 
+void RemoteHostContext::setIdle(bool idle)
+{
+    if (m_systemMonitor) {
+        m_systemMonitor->setIdle(idle);
+    }
+}
+
+void RemoteHostContext::setPaused(bool paused)
+{
+    if (m_systemMonitor) {
+        m_systemMonitor->setPaused(paused);
+    }
+}
+
 } // namespace span::remote

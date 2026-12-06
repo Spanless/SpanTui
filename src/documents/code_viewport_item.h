@@ -1,5 +1,6 @@
 #pragma once
 
+#include "documents/code_viewport_scene_graph.h"
 #include "documents/editor_controller.h"
 
 #include <QColor>
@@ -7,7 +8,8 @@
 #include <QFont>
 #include <QHash>
 #include <QPointer>
-#include <QQuickPaintedItem>
+#include <QQuickItem>
+#include <QTextCharFormat>
 #include <QTimer>
 #include <QVariantList>
 #include <QVector>
@@ -16,7 +18,11 @@
 
 class QTextLayout;
 
-class CodeViewportItem : public QQuickPaintedItem {
+namespace span::graphics {
+class GlyphRunCache;
+}
+
+class CodeViewportItem : public QQuickItem {
     Q_OBJECT
     Q_PROPERTY(QString mode READ mode WRITE setMode NOTIFY modeChanged FINAL)
     Q_PROPERTY(EditorController *controller READ controller WRITE setController NOTIFY controllerChanged FINAL)
@@ -139,7 +145,6 @@ public:
     Q_INVOKABLE void pasteClipboard();
     Q_INVOKABLE void selectAll();
 
-    void paint(QPainter *painter) override;
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
 
 signals:
@@ -164,13 +169,26 @@ protected:
     void focusOutEvent(QFocusEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
     void hoverMoveEvent(QHoverEvent *event) override;
     void inputMethodEvent(QInputMethodEvent *event) override;
     void itemChange(ItemChange change, const ItemChangeData &value) override;
+    void updatePolish() override;
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
 
 private:
+    enum DirtyFlag : quint32 {
+        DirtyNone = 0,
+        DirtyCursor = 1u << 0,
+        DirtyScroll = 1u << 1,
+        DirtyRows = 1u << 2,
+        DirtyChrome = 1u << 3,
+        DirtyCache = 1u << 4,
+    };
+
     struct UnifiedRow {
         QString kind;
         int oldLine = 0;
@@ -193,12 +211,45 @@ private:
         int side = 0;
     };
 
+    struct CachedLine;
+    struct PreparedTextRow;
+
+    struct GutterDigitGlyph {
+        QRectF quad;
+        QRectF texels;
+        qreal advance = 0.0;
+        bool field = false;
+        bool color = false;
+        bool valid = false;
+    };
+
+    struct GutterDigitSet {
+        std::shared_ptr<const span::graphics::GlyphAtlas> atlas;
+        GutterDigitGlyph digits[10];
+    };
+
+    void scheduleRepaint(quint32 flags);
     void rebuildDiffRows();
     void updateMetrics();
     void recomputeContentBounds();
     void clampScroll();
     void invalidateLayoutCache();
+    std::shared_ptr<CachedLine> cachedLine(int row, int side, const QString &text) const;
+    std::shared_ptr<CachedLine> cachedLineSlice(int row, int side, const QString &fullText, int sliceStart,
+                                                int sliceEnd) const;
     std::shared_ptr<QTextLayout> layoutForLine(int row, int side, const QString &text) const;
+    const PreparedTextRow &preparedCodeRow(int row, int side, const QString &text, const QColor &color,
+                                           qreal textTopOffset, int sliceStart = 0, int sliceEnd = -1);
+    const GutterDigitSet &ensureGutterDigits(bool active);
+    void appendGutterNumber(span::graphics::GlyphBatch &batch, int lineNumber, bool active, const QColor &color,
+                            qreal rightEdge, qreal baselineY, qreal dpr);
+    qreal caretXForEditorLine(int row, const QString &lineStr, int colIndex, qreal viewLeftX, qreal viewRightX) const;
+    void prepareEditorScene(qreal dpr, qreal hairline, bool rebuildRows, bool rebuildChrome, bool updateCursor);
+    void prepareUnifiedDiffScene(qreal dpr, qreal hairline, bool rebuildRows, bool rebuildChrome);
+    void prepareSplitDiffScene(qreal dpr, qreal hairline, bool rebuildRows, bool rebuildChrome);
+    void updateEditorCursor(qreal dpr, qreal scrollY, qreal codeScrollX, int firstRow, int lastRow);
+    void buildGutterChrome(CodeViewportLayerData &layer, qreal seamX, qreal height, qreal hairline,
+                           const std::shared_ptr<const span::graphics::GlyphAtlas> &atlas);
     int effectiveTabWidth() const;
     qreal topPadding() const;
     qreal bottomPadding() const;
@@ -206,18 +257,15 @@ private:
     qreal codeRightPadding() const;
     qreal gutterWidthForMode() const;
     int editorOffsetAtPoint(const QPointF &pos) const;
-    DiffHit diffHitAtPoint(const QPointF &pos) const;
+    DiffHit diffHitAtPoint(const QPointF &pos, int lockedSide = -1) const;
     QString selectedDiffText() const;
     bool hasDiffSelection() const;
     void clearDiffSelection();
-    void paintEditor(QPainter *painter, qreal dpr, qreal hairline);
-    void paintUnifiedDiff(QPainter *painter, qreal dpr, qreal hairline);
-    void paintSplitDiff(QPainter *painter, qreal dpr, qreal hairline);
-    void paintIndentGuides(QPainter *painter, qreal codeOriginX, qreal rowY, int indentCols, int activeGuideLevel,
-                           bool isActiveBlock, qreal hairline) const;
-    void paintGutterShadow(QPainter *painter, qreal seamX, qreal top, qreal height, qreal hairline) const;
+    bool clearPreedit();
+    void syncInputMethodState();
     void resetCursorBlink();
     void syncBlinkTimer();
+    void resetPointerInteraction();
     void stepAutoScroll();
 
     QString m_mode = QStringLiteral("editor");
@@ -231,6 +279,8 @@ private:
     bool m_interactiveLines = false;
 
     QFont m_codeFont;
+    QFont m_normalGutterFont;
+    QFont m_activeGutterFont;
     qreal m_lineHeightMultiplier = 1.5;
     int m_tabWidth = 4;
     int m_maxImplicitHeight = 280;
@@ -239,6 +289,7 @@ private:
 
     qreal m_lineHeight = 22.0;
     qreal m_fontHeight = 16.0;
+    qreal m_codeAscent = 13.0;
     qreal m_spaceAdvance = 7.8;
     qreal m_digitAdvance = 7.8;
     qreal m_pinnedLeftInset = 54.0;
@@ -263,7 +314,28 @@ private:
     QColor m_diffAddTintColor = QColor(112, 199, 154, 42);
     QColor m_diffDeleteTintColor = QColor(240, 131, 143, 42);
 
-    mutable QHash<quint64, std::shared_ptr<QTextLayout>> m_layoutCache;
+    mutable QHash<quint64, std::shared_ptr<CachedLine>> m_layoutCache;
+    std::shared_ptr<span::graphics::GlyphRunCache> m_glyphCache;
+    QHash<quint64, PreparedTextRow> m_preparedCodeRows;
+    mutable quint64 m_cacheUseTick = 0;
+    quint64 m_layoutConfigEpoch = 1;
+    GutterDigitSet m_gutterDigits[2];
+
+    CodeViewportSceneState m_sceneState;
+    quint64 m_layerRevision = 1;
+    quint32 m_dirty = DirtyRows | DirtyChrome | DirtyCursor;
+    qreal m_preparedDpr = 0.0;
+    int m_builtFirstRow = -1;
+    int m_builtLastRow = -1;
+    int m_builtCursorLine = -1;
+    bool m_builtHasSelection = false;
+    bool m_builtHasLongLine = false;
+    qreal m_builtViewLeftX = 0.0;
+    qreal m_builtViewRightX = 0.0;
+    bool m_builtGutterShadow = false;
+    bool m_preparedValid = false;
+    int m_lastReportedRowCount = -1;
+    qreal m_lastReportedLineHeight = 0.0;
 
     bool m_dragging = false;
     bool m_gutterDragging = false;
@@ -283,7 +355,17 @@ private:
     int m_diffCursorRow = -1;
     int m_diffCursorCol = 0;
 
+    struct PreeditFormat {
+        int start = 0;
+        int length = 0;
+        QTextCharFormat format;
+    };
+
     QString m_preeditText;
+    QVector<PreeditFormat> m_preeditFormats;
+    int m_preeditCursorPos = 0;
+    bool m_preeditCursorVisible = true;
+    QColor m_preeditCursorColor;
 
     QTimer m_blinkTimer;
     QElapsedTimer m_lastInputTimer;

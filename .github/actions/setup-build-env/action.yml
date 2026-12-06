@@ -1,0 +1,35 @@
+name: Set up build environment
+description: Provision Qt, macOS libghostty-vt + Ninja (when on macOS), and sccache for any CI job.
+
+inputs:
+  cache-prefix:
+    description: sccache cache key prefix (e.g. sccache-windows or sccache-macos).
+    required: true
+  cache-suffix:
+    description: Per-phase cache suffix (e.g. test or pkg).
+    default: test
+  cache-size:
+    description: Maximum local sccache size.
+    default: 2G
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Qt
+      uses: ./.github/actions/setup-qt
+
+    - name: Set up macOS libghostty-vt
+      if: runner.os == 'macOS'
+      uses: ./.github/actions/setup-ghostty
+
+    - name: Ensure Ninja on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: command -v ninja >/dev/null || brew install --quiet ninja
+
+    - name: Set up sccache
+      uses: ./.github/actions/setup-sccache
+      with:
+        key-prefix: ${{ inputs.cache-prefix }}
+        key-suffix: ${{ inputs.cache-suffix }}
+        cache-size: ${{ inputs.cache-size }}

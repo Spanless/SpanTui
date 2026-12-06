@@ -23,11 +23,13 @@ Popup {
 
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
     readonly property bool reduceMotion: Appearance.reduceMotion
+    readonly property Item overlayHost: Overlay.overlay
+    property var _trackedAncestors: []
 
     signal opening(var source)
     signal popupClosed()
 
-    function openBelow(item) {
+    function openBelow(item: Item): void {
         if (!_beginOpen(item))
             return
         anchorItem = item
@@ -37,7 +39,7 @@ Popup {
         open()
     }
 
-    function placeAt(item, localX, localY) {
+    function placeAt(item: Item, localX: real, localY: real): void {
         if (!_beginOpen(item))
             return
         anchorItem = null
@@ -50,13 +52,13 @@ Popup {
 
     // Gate on visible, not opened: opened flips after the enter transition, causing
     // a visible jump once first-frame polish settles implicit sizes.
-    function reposition() {
+    function reposition(): void {
         if (!visible || !anchorItem)
             return
         _placeBelow()
     }
 
-    function _beginOpen(item) {
+    function _beginOpen(item: Item): bool {
         if (toggleGuard.shouldSkip(item))
             return false
         if (opened && toggleGuard.lastSource === item) {
@@ -70,26 +72,28 @@ Popup {
         return true
     }
 
-    function _applyAutoSize() {
-        if (!autoSizeToContent)
+    function _applyAutoSize(): void {
+        if (!autoSizeToContent || !Overlay.overlay)
             return
         width = PixelGrid.snapSize(implicitWidth, renderDpr)
         height = Math.min(PixelGrid.snapSize(implicitHeight, renderDpr),
                           Overlay.overlay.height - maxHeightMargin)
     }
 
-    function _placeBelow() {
+    function _placeBelow(): void {
         const overlay = Overlay.overlay
+        if (!overlay || !anchorItem || !anchorItem.parent)
+            return
         const w = width
         const h = height
-        var px
+        let px = 0.0
         if (anchorAlign === "right")
             px = anchorItem.mapToItem(overlay, anchorItem.width - w, 0).x
         else if (anchorAlign === "center")
             px = anchorItem.mapToItem(overlay, anchorItem.width / 2 - w / 2, 0).x
         else
             px = anchorItem.mapToItem(overlay, 0, 0).x
-        var py = anchorItem.mapToItem(overlay, 0,
+        let py = anchorItem.mapToItem(overlay, 0,
                                       anchorItem.height + anchorGap).y
         if (anchorFlip && py + h > overlay.height - edgeMargin) {
             const anchorTop = anchorItem.mapToItem(overlay, 0, 0)
@@ -98,12 +102,49 @@ Popup {
         _clampTo(px, py)
     }
 
-    function _clampTo(px, py) {
+    function _clampTo(px: real, py: real): void {
         const overlay = Overlay.overlay
+        if (!overlay)
+            return
         x = Math.max(edgeMargin,
                      Math.min(px, overlay.width - width - edgeMargin))
         y = Math.max(edgeMargin,
                      Math.min(py, overlay.height - height - edgeMargin))
+    }
+
+    function _clearAncestorTracking(): void {
+        const items = _trackedAncestors
+        _trackedAncestors = []
+        for (let i = 0; i < items.length; ++i) {
+            const item = items[i]
+            if (!item || !item.xChanged)
+                continue
+            item.xChanged.disconnect(root.reposition)
+            item.yChanged.disconnect(root.reposition)
+            item.parentChanged.disconnect(root._onAncestorParentChanged)
+        }
+    }
+
+    function _syncAncestorTracking(): void {
+        _clearAncestorTracking()
+        if (!visible || !followAnchor || !anchorItem)
+            return
+        const overlay = overlayHost
+        const tracked = []
+        let node = anchorItem.parent
+        while (node && node !== overlay) {
+            node.xChanged.connect(root.reposition)
+            node.yChanged.connect(root.reposition)
+            node.parentChanged.connect(root._onAncestorParentChanged)
+            tracked.push(node)
+            node = node.parent
+        }
+        _trackedAncestors = tracked
+    }
+
+    function _onAncestorParentChanged(): void {
+        _syncAncestorTracking()
+        reposition()
     }
 
     PopupToggleGuard { id: toggleGuard }
@@ -142,15 +183,57 @@ Popup {
         root.popupClosed()
     }
     // Destruction while open can skip closed; a dead top entry would block lower popups.
-    Component.onDestruction: PopupLayerStack.remove(root)
+    Component.onDestruction: {
+        PopupLayerStack.remove(root)
+        _clearAncestorTracking()
+    }
+    onVisibleChanged: {
+        _syncAncestorTracking()
+        if (visible && followAnchor && anchorItem)
+            Qt.callLater(reposition)
+    }
+    onFollowAnchorChanged: {
+        _syncAncestorTracking()
+        if (visible && followAnchor && anchorItem)
+            reposition()
+    }
+    onAnchorItemChanged: {
+        _syncAncestorTracking()
+        if (visible && followAnchor && anchorItem)
+            reposition()
+    }
+    onOverlayHostChanged: {
+        _syncAncestorTracking()
+        if (visible && followAnchor && anchorItem)
+            reposition()
+    }
     onWidthChanged: if (followAnchor)
                         reposition()
     onHeightChanged: if (followAnchor)
                          reposition()
+    onAnchorAlignChanged: if (followAnchor)
+                              reposition()
+    onAnchorFlipChanged: if (followAnchor)
+                             reposition()
+    onAnchorGapChanged: if (followAnchor)
+                            reposition()
+    onEdgeMarginChanged: if (followAnchor)
+                             reposition()
+    onRenderDprChanged: if (followAnchor)
+                            reposition()
 
-    // Ancestor movement emits no geometry signal to the popup, so track per frame.
-    FrameAnimation {
-        running: root.visible && root.followAnchor && root.anchorItem !== null
-        onTriggered: root.reposition()
+    Connections {
+        target: root.visible && root.followAnchor ? root.anchorItem : null
+        function onXChanged(): void { root.reposition() }
+        function onYChanged(): void { root.reposition() }
+        function onWidthChanged(): void { root.reposition() }
+        function onHeightChanged(): void { root.reposition() }
+        function onParentChanged(): void { root._onAncestorParentChanged() }
+    }
+
+    Connections {
+        target: root.visible && root.followAnchor && root.anchorItem !== null ? root.overlayHost : null
+        function onWidthChanged(): void { root.reposition() }
+        function onHeightChanged(): void { root.reposition() }
     }
 }

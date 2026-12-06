@@ -19,6 +19,15 @@ struct HistoryPage {
     GitRepositoryService::HistoryGraph graph;
 };
 
+struct ParsedStatus {
+    QVariantMap state;
+    QVariantList staged;
+    QVariantList working;
+    QHash<QString, QString> statuses;
+    QSet<QString> ignoredPaths;
+    bool hasTrackedChanges = false;
+};
+
 bool sameGraphRow(const QVariantMap &a, const QVariantMap &b)
 {
     for (const char *key : {"hash", "parents", "nodeLane", "nodeColor", "laneCount", "graphSegments"}) {
@@ -59,9 +68,14 @@ void GitRepositoryService::followOnIfUnblocked(bool includeBranches,
     startNext();
 }
 
-void GitRepositoryService::refreshStatus(bool includeBranches, bool reportBusy) {
+void GitRepositoryService::refreshStatus(bool includeBranches, bool reportBusy)
+{
     // --ignored=matching collapses ignored dirs instead of expanding them under -uall.
+    const bool workTreeWasDirty = m_workTreeDirty;
     m_workTreeDirty = false;
+    if (workTreeWasDirty || reportBusy) {
+        m_workTreeDiffBodiesDirty = true;
+    }
     runGit(
         {QStringLiteral("status"), QStringLiteral("--porcelain=v2"), QStringLiteral("-z"), QStringLiteral("--branch"),
          QStringLiteral("--untracked-files=all"), QStringLiteral("--ignored=matching")},
@@ -69,54 +83,117 @@ void GitRepositoryService::refreshStatus(bool includeBranches, bool reportBusy) 
         [this, includeBranches, reportBusy](bool ok, const QByteArray &out, const QByteArray &err) {
             if (!ok) {
                 m_workTreeDirty = true;
+                m_workTreeDiffBodiesDirty = true;
                 if (reportBusy) setError(cleanError(err));
                 return;
             }
-            QVariantList staged, working;
-            QHash<QString, QString> statuses;
-            const QVariantMap state = parseStatus(out, &staged, &working, &statuses);
-            const QString branch = state.value(QStringLiteral("branch")).toString();
-            const bool repositoryStateChanged = branch != m_currentBranch;
-            const bool statusesChanged = statuses != m_statuses;
-            m_currentBranch = branch;
-            m_headUnborn = state.value(QStringLiteral("unborn")).toBool();
-            m_lastHeadIdentity = headIdentity();
-            rebuildCommitChanges(staged, working);
-            m_statuses = std::move(statuses);
-            if (!m_idle) refreshDiffStats();
-            if (repositoryStateChanged) emit repositoryChanged();
-            if (statusesChanged) emit statusMapChanged();
-            if (includeBranches) {
-                followOnIfUnblocked(true, [this, reportBusy]() { refreshBranches(reportBusy); });
+            const quint64 generation = m_git.generation();
+            const quint64 parseGen = ++m_statusParseGeneration;
+            m_statusParsing = true;
+            if (reportBusy) {
+                m_statusParseReportBusy = true;
+                emit busyChanged();
             }
+            auto *watcher = new QFutureWatcher<ParsedStatus>(this);
+            connect(watcher, &QFutureWatcher<ParsedStatus>::finished, this,
+                    [this, watcher, generation, parseGen, includeBranches, reportBusy]() {
+                        ParsedStatus parsed = watcher->result();
+                        watcher->deleteLater();
+                        if (generation != m_git.generation() || parseGen != m_statusParseGeneration) {
+                            if (parseGen == m_statusParseGeneration) {
+                                m_statusParsing = false;
+                                if (std::exchange(m_statusParseReportBusy, false)) emit busyChanged();
+                            }
+                            return;
+                        }
+                        m_statusParsing = false;
+                        const QString branch = parsed.state.value(QStringLiteral("branch")).toString();
+                        const bool repositoryStateChanged = branch != m_currentBranch;
+                        const bool statusesChanged = parsed.statuses != m_statuses;
+                        const QString nextHead = headIdentity();
+                        const bool headChanged = nextHead != m_lastHeadIdentity;
+                        m_currentBranch = branch;
+                        m_headUnborn = parsed.state.value(QStringLiteral("unborn")).toBool();
+                        m_lastHeadIdentity = nextHead;
+                        const bool commitChangesChanged = rebuildCommitChanges(parsed.staged, parsed.working);
+                        m_statuses = std::move(parsed.statuses);
+                        m_ignoredPaths = std::move(parsed.ignoredPaths);
+                        const bool statusOrTreeChanged = statusesChanged || commitChangesChanged || headChanged;
+                        if (statusOrTreeChanged) {
+                            m_workTreeDiffBodiesDirty = true;
+                        }
+                        if (!m_idle) {
+                            const bool hasWorkTreeDiffs = parsed.hasTrackedChanges || !parsed.working.isEmpty();
+                            const bool hasCachedDiffBodies = m_diffBodies[int(DiffScope::Changes)].store.size() > 0;
+                            const bool shouldRefreshDiffBodies =
+                                m_workTreeDiffBodiesDirty && (hasWorkTreeDiffs || hasCachedDiffBodies);
+                            if (!shouldRefreshDiffBodies) {
+                                m_workTreeDiffBodiesDirty = m_workTreeDirty;
+                            }
+                            refreshDiffStats(parsed.hasTrackedChanges, shouldRefreshDiffBodies);
+                        }
+                        if (repositoryStateChanged) emit repositoryChanged();
+                        if (statusesChanged) emit statusMapChanged();
+                        if (includeBranches) {
+                            followOnIfUnblocked(true, [this, reportBusy]() { refreshBranches(reportBusy); });
+                        }
+                        if (std::exchange(m_statusParseReportBusy, false)) emit busyChanged();
+                    });
+            watcher->setFuture(QtConcurrent::run([out]() {
+                ParsedStatus result;
+                result.state = parseStatus(out, &result.staged, &result.working, &result.statuses);
+                result.hasTrackedChanges = !result.staged.isEmpty();
+                if (!result.hasTrackedChanges) {
+                    for (const QVariant &value : std::as_const(result.working)) {
+                        if (!value.toMap().value(QStringLiteral("untracked")).toBool()) {
+                            result.hasTrackedChanges = true;
+                            break;
+                        }
+                    }
+                }
+                for (auto it = result.statuses.cbegin(); it != result.statuses.cend(); ++it) {
+                    if (it.value() == QLatin1String("ignored")) result.ignoredPaths.insert(it.key());
+                }
+                return result;
+            }));
         },
         reportBusy);
 }
-void GitRepositoryService::refreshDiffStats() {
-    if (m_headUnborn) {
+
+void GitRepositoryService::refreshDiffStats(bool hasTrackedChanges, bool shouldRefreshDiffBodies)
+{
+    if (m_headUnborn || !hasTrackedChanges) {
         setDiffStats(0, 0, {});
         countUntrackedStats(0, 0, {});
-        refreshWorktreeDiffBodies();
+        if (shouldRefreshDiffBodies) {
+            m_workTreeDiffBodiesDirty = m_workTreeDirty;
+            refreshWorktreeDiffBodies();
+        }
         return;
     }
-    const bool started = runGit({QStringLiteral("diff"), QStringLiteral("HEAD"), QStringLiteral("--numstat")},
-           QStringLiteral("diff-stats"),
-           [this](bool ok, const QByteArray &out, const QByteArray &) {
-        int add = 0, del = 0;
-        QHash<QString, QPair<int, int>> stats;
-        if (ok) {
-            const auto parsed = parseNumstat(out);
-            for (auto it = parsed.cbegin(); it != parsed.cend(); ++it) {
-                add += it.value().additions;
-                del += it.value().deletions;
-                stats[it.key()] = {it.value().additions, it.value().deletions};
+    const bool started = runGit(
+        {QStringLiteral("diff"), QStringLiteral("HEAD"), QStringLiteral("--numstat")}, QStringLiteral("diff-stats"),
+        [this, shouldRefreshDiffBodies](bool ok, const QByteArray &out, const QByteArray &) {
+            int add = 0, del = 0;
+            QHash<QString, QPair<int, int>> stats;
+            if (ok) {
+                const auto parsed = parseNumstat(out);
+                for (auto it = parsed.cbegin(); it != parsed.cend(); ++it) {
+                    add += it.value().additions;
+                    del += it.value().deletions;
+                    stats[it.key()] = {it.value().additions, it.value().deletions};
+                }
             }
-        }
-        setDiffStats(add, del, stats);
-        countUntrackedStats(add, del, stats);
-        refreshWorktreeDiffBodies();
-    }, false);
-    if (!started) {
+            setDiffStats(add, del, stats);
+            countUntrackedStats(add, del, stats);
+            if (shouldRefreshDiffBodies) {
+                m_workTreeDiffBodiesDirty = m_workTreeDirty;
+                refreshWorktreeDiffBodies();
+            }
+        },
+        false);
+    if (!started && shouldRefreshDiffBodies) {
+        m_workTreeDiffBodiesDirty = m_workTreeDirty;
         refreshWorktreeDiffBodies();
     }
 }
@@ -252,33 +329,54 @@ void GitRepositoryService::refreshBranches(bool reportBusy) {
                 settleRefsRead(RefsRead::Branches);
                 return;
             }
-            QVariantList branches = parseBranches(out);
-            const auto placements = [](const QVariantList &refs) {
-                QHash<QString, QPair<QString, bool>> result;
-                for (const QVariant &value : refs) {
-                    const QVariantMap ref = value.toMap();
-                    result.insert(ref.value(QStringLiteral("fullRef")).toString(),
-                                  {refCommit(ref), ref.value(QStringLiteral("current")).toBool()});
-                }
-                return result;
-            };
-            const auto before = placements(m_branches.items());
-            const auto after = placements(branches);
-            for (auto it = before.cbegin(); it != before.cend(); ++it) {
-                if (after.value(it.key()) != it.value()) {
-                    m_historyRefTargets.insert(it.value().first);
-                    m_historyRefTargets.insert(after.value(it.key()).first);
-                }
+            const quint64 generation = m_git.generation();
+            const quint64 parseGen = ++m_branchesParseGeneration;
+            if (reportBusy) {
+                m_branchesParseReportBusy = true;
+                emit busyChanged();
             }
-            for (auto it = after.cbegin(); it != after.cend(); ++it) {
-                if (!before.contains(it.key())) m_historyRefTargets.insert(it.value().first);
-            }
-            m_historyRefTargets.remove(QString());
-            if (m_branches.replace(std::move(branches))) m_historyStale = true;
-            settleRefsRead(RefsRead::Branches);
-            if (m_historyStale || m_history.rowCount() == 0) {
-                followOnIfUnblocked(true, [this, reportBusy]() { loadHistory(reportBusy); });
-            }
+            auto *watcher = new QFutureWatcher<QVariantList>(this);
+            connect(watcher, &QFutureWatcher<QVariantList>::finished, this,
+                    [this, watcher, epoch, generation, parseGen, reportBusy]() {
+                        QVariantList branches = watcher->result();
+                        watcher->deleteLater();
+                        if (epoch != m_refsEpoch || generation != m_git.generation()
+                            || parseGen != m_branchesParseGeneration) {
+                            if (parseGen == m_branchesParseGeneration
+                                && std::exchange(m_branchesParseReportBusy, false)) {
+                                emit busyChanged();
+                            }
+                            return;
+                        }
+                        const auto placements = [](const QVariantList &refs) {
+                            QHash<QString, QPair<QString, bool>> result;
+                            for (const QVariant &value : refs) {
+                                const QVariantMap ref = value.toMap();
+                                result.insert(ref.value(QStringLiteral("fullRef")).toString(),
+                                              {refCommit(ref), ref.value(QStringLiteral("current")).toBool()});
+                            }
+                            return result;
+                        };
+                        const auto before = placements(m_branches.items());
+                        const auto after = placements(branches);
+                        for (auto it = before.cbegin(); it != before.cend(); ++it) {
+                            if (after.value(it.key()) != it.value()) {
+                                m_historyRefTargets.insert(it.value().first);
+                                m_historyRefTargets.insert(after.value(it.key()).first);
+                            }
+                        }
+                        for (auto it = after.cbegin(); it != after.cend(); ++it) {
+                            if (!before.contains(it.key())) m_historyRefTargets.insert(it.value().first);
+                        }
+                        m_historyRefTargets.remove(QString());
+                        if (m_branches.replace(std::move(branches))) m_historyStale = true;
+                        settleRefsRead(RefsRead::Branches);
+                        if (m_historyStale || m_history.rowCount() == 0) {
+                            followOnIfUnblocked(true, [this, reportBusy]() { loadHistory(reportBusy); });
+                        }
+                        if (std::exchange(m_branchesParseReportBusy, false)) emit busyChanged();
+                    });
+            watcher->setFuture(QtConcurrent::run([out]() { return parseBranches(out); }));
         },
         reportBusy);
     if (!started) settleRefsRead(RefsRead::Branches);
@@ -401,7 +499,7 @@ void GitRepositoryService::applyFirstHistoryPage(QVariantList rows, const Histor
         }
         if (oldHeadRow >= 0 && !refsBelow && historyPrefixOnly(rows, oldHeadRow)) {
             m_history.prepend(rows.mid(0, oldHeadRow));
-            for (int row = oldHeadRow; row < rows.size(); ++row) m_history.setItem(row, rows.at(row));
+            m_history.setItems(oldHeadRow, rows.mid(oldHeadRow));
             m_historyBaseOffset += oldHeadRow;
             return;
         }
@@ -486,6 +584,11 @@ void GitRepositoryService::clearRepository() {
     m_pollTimer.stop();
     m_refreshCoalesce.stop();
     ++m_historyRequestGeneration;
+    ++m_statusParseGeneration;
+    ++m_branchesParseGeneration;
+    m_statusParsing = false;
+    const bool hadParseBusy =
+        std::exchange(m_statusParseReportBusy, false) || std::exchange(m_branchesParseReportBusy, false);
     resetHistoryPaging();
     m_commitPreviews.clear();
     m_untrackedFiles.reset();
@@ -512,6 +615,7 @@ void GitRepositoryService::clearRepository() {
         m_repositoryAppearWatcher.removePaths(m_repositoryAppearWatcher.directories());
     m_workTreeWatcher.stop();
     m_workTreeDirty = true;
+    m_workTreeDiffBodiesDirty = false;
     m_repositoryRoot.clear(); m_gitDirectory.clear(); m_gitCommonDirectory.clear();
     m_currentBranch.clear();
     m_selectedCommit.clear(); m_selectedCommitDetails.clear();
@@ -520,13 +624,18 @@ void GitRepositoryService::clearRepository() {
     m_diffBodyInFlight = false;
     resetDiffBodies(DiffScope::Changes);
     resetDiffBodies(DiffScope::Commit);
-    m_available = false; m_statuses.clear(); m_headUnborn = false;
+    resetPinnedCommitDiffs();
+    m_available = false;
+    m_statuses.clear();
+    m_ignoredPaths.clear();
+    m_headUnborn = false;
     m_branches.clear();
     m_worktrees.clear();
     m_history.clear();
     m_commitChanges.clear();
     m_commitDiffFiles.clear();
     setDiffStats(0, 0);
+    if (hadParseBusy) emit busyChanged();
     emit repositoryChanged(); emit selectedCommitChanged();
     emit statusMapChanged();
 }
@@ -560,10 +669,10 @@ void GitRepositoryService::scheduleRefresh(bool includeBranches) {
         m_refreshCoalesce.start();
 }
 
-void GitRepositoryService::flushPendingRefresh() {
-    if (!m_available || m_git.laneRunning(GitLane::Status)) {
-        if (m_available && m_git.laneRunning(GitLane::Status))
-            m_refreshCoalesce.start();
+void GitRepositoryService::flushPendingRefresh()
+{
+    if (!m_available || m_git.laneRunning(GitLane::Status) || m_statusParsing) {
+        if (m_available && (m_git.laneRunning(GitLane::Status) || m_statusParsing)) m_refreshCoalesce.start();
         return;
     }
     const bool includeBranches = m_pendingIncludeBranches;

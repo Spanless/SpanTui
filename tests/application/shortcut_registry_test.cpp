@@ -77,6 +77,9 @@ void ShortcutRegistryTest::rejectsUnacceptableSequences()
     Preferences state;
     QVERIFY(openAt(state, path));
     ShortcutRegistry registry(&state.workspace);
+    QCOMPARE(registry.commandKey(), span::platform::hasCommandKey());
+    QCOMPARE(registry.nativeMenuBar(), span::platform::hasNativeMenuBar());
+    QVERIFY(!registry.nativeMenuBar());
     QCOMPARE(registry.sequence(QStringLiteral("terminal.find")), hostDefault("Ctrl+F", "Ctrl+Shift+F"));
     QCOMPARE(registry.sequence(QStringLiteral("editor.find")), QStringLiteral("Ctrl+F"));
 

@@ -68,6 +68,7 @@ Item {
                 anchors.rightMargin: Theme.spaceSm
                 horizontalAlignment: TextInput.AlignHCenter
                 verticalAlignment: TextInput.AlignVCenter
+                renderType: Text.QtRendering
                 color: Theme.text
                 selectionColor: Theme.textSelection
                 selectedTextColor: Theme.text
@@ -147,9 +148,9 @@ Item {
             onClicked: cell.clicked()
         }
 
-        Tip {
+        HoverTip {
+            shown: cellMouse.containsMouse
             text: cell.tip
-            visible: cell.tip.length > 0 && cellMouse.containsMouse
         }
     }
 }

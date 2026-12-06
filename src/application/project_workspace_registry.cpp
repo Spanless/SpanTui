@@ -7,12 +7,15 @@
 #include <QDir>
 #include <QUrl>
 #include <QFileInfo>
+#include <QMap>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QUuid>
+#include <QtConcurrent>
 
 #include <algorithm>
+#include <utility>
 
 namespace span::application {
 
@@ -43,6 +46,17 @@ ProjectWorkspaceRegistry::ProjectWorkspaceRegistry(QString databasePath,
 
 ProjectWorkspaceRegistry::~ProjectWorkspaceRegistry()
 {
+    m_canceled->store(true, std::memory_order_relaxed);
+    for (const auto &watcher : std::as_const(m_probeWatchers)) {
+        if (watcher) {
+            watcher->disconnect(this);
+        }
+    }
+    m_probeWatchers.clear();
+    for (QFuture<QVector<FolderProbe>> &probe : m_activeProbes) {
+        probe.waitForFinished();
+    }
+    m_activeProbes.clear();
     {
         QSqlDatabase db = QSqlDatabase::database(m_connectionName, false);
         if (db.isValid()) {
@@ -150,7 +164,7 @@ bool ProjectWorkspaceRegistry::contains(const QString &projectPath) const
 bool ProjectWorkspaceRegistry::isAvailable(const QString &projectPath) const
 {
     const Project *found = project(locate(projectPath));
-    return found && found->available;
+    return found && QFileInfo(found->path).isDir();
 }
 
 QString ProjectWorkspaceRegistry::parentProject(const QString &projectPath) const
@@ -174,7 +188,7 @@ QStringList ProjectWorkspaceRegistry::worktreePaths(const QString &projectPath) 
 bool ProjectWorkspaceRegistry::isGitRepository(const QString &projectPath) const
 {
     const Project *found = project(locate(projectPath));
-    return found && found->available && span::git::isWorktreeRoot(found->path);
+    return found && QFileInfo(found->path).isDir() && span::git::isWorktreeRoot(found->path);
 }
 
 QVariantList ProjectWorkspaceRegistry::unlistedWorktrees(const QString &projectPath) const
@@ -230,6 +244,7 @@ bool ProjectWorkspaceRegistry::addProject(const QString &path)
             owner.expanded = true;
             upsert(owner);
         }
+        m_pathProbeGeneration.insert(added.path, ++m_nextProbeGeneration);
         notifyRow(parent.row, {ExpandedRole, WorktreesRole});
         emit projectsChanged();
         return true;
@@ -258,6 +273,7 @@ bool ProjectWorkspaceRegistry::addProject(const QString &path)
         endRemoveRows();
     }
     sortWorktrees(added.worktrees);
+    m_pathProbeGeneration.insert(added.path, ++m_nextProbeGeneration);
     beginInsertRows({}, m_projects.size(), m_projects.size());
     m_projects.append(added);
     endInsertRows();
@@ -278,6 +294,8 @@ bool ProjectWorkspaceRegistry::removeProject(const QString &projectPath)
             return false;
         }
         dropContext(path);
+        m_pathProbeGeneration.remove(path);
+        m_singleRefreshQueued.remove(path);
         owner.worktrees.removeAt(location.worktree);
         notifyRow(location.row, {WorktreesRole});
         emit projectsChanged();
@@ -288,8 +306,12 @@ bool ProjectWorkspaceRegistry::removeProject(const QString &projectPath)
         return false;
     }
     dropContext(removed.path);
+    m_pathProbeGeneration.remove(removed.path);
+    m_singleRefreshQueued.remove(removed.path);
     for (const Project &worktree : removed.worktrees) {
         dropContext(worktree.path);
+        m_pathProbeGeneration.remove(worktree.path);
+        m_singleRefreshQueued.remove(worktree.path);
     }
     beginRemoveRows({}, location.row, location.row);
     m_projects.removeAt(location.row);
@@ -317,27 +339,109 @@ bool ProjectWorkspaceRegistry::setExpanded(const QString &projectPath, bool expa
 
 void ProjectWorkspaceRegistry::refreshFolders()
 {
-    const auto reread = [](Project &project) {
-        const bool available = QFileInfo(project.path).isDir();
-        const QString branch = span::git::headLabelOf(project.path);
-        const bool changed = project.available != available || project.branch != branch;
-        project.available = available;
-        project.branch = branch;
-        return changed;
-    };
-    for (int row = 0; row < m_projects.size(); ++row) {
-        Project &owner = m_projects[row];
-        QList<int> roles;
-        if (reread(owner)) {
-            roles << AvailableRole << BranchRole;
-        }
-        for (Project &worktree : owner.worktrees) {
-            if (reread(worktree) && !roles.contains(WorktreesRole)) {
-                roles.append(WorktreesRole);
+    if (m_fullRefreshRunning) {
+        m_fullRefreshQueued = true;
+        return;
+    }
+    const QStringList paths = projectPaths();
+    if (paths.isEmpty()) {
+        return;
+    }
+    m_fullRefreshRunning = true;
+    startProbe(paths, true);
+}
+
+void ProjectWorkspaceRegistry::refreshProject(const QString &projectPath)
+{
+    const Project *found = project(locate(projectPath));
+    if (!found) {
+        return;
+    }
+    const QString path = found->path;
+    if (m_singleRefreshRunning.contains(path)) {
+        m_singleRefreshQueued.insert(path);
+        return;
+    }
+    m_singleRefreshRunning.insert(path);
+    startProbe({path}, false);
+}
+
+void ProjectWorkspaceRegistry::startProbe(const QStringList &paths, bool fullRefresh)
+{
+    const quint64 generation = ++m_nextProbeGeneration;
+    for (const QString &path : paths) {
+        m_pathProbeGeneration.insert(path, generation);
+    }
+    const QString singlePath = fullRefresh ? QString() : paths.value(0);
+    auto *watcher = new QFutureWatcher<QVector<FolderProbe>>(this);
+    m_probeWatchers.append(watcher);
+    connect(watcher, &QFutureWatcher<QVector<FolderProbe>>::finished, this,
+            [this, watcher, generation, fullRefresh, singlePath]() {
+                const QVector<FolderProbe> results = watcher->result();
+                m_probeWatchers.removeIf([watcher](const auto &entry) { return !entry || entry == watcher; });
+                watcher->deleteLater();
+                m_activeProbes.removeIf(
+                    [](const QFuture<QVector<FolderProbe>> &future) { return future.isFinished(); });
+                applyProbeResults(generation, results, fullRefresh, singlePath);
+            });
+    const QFuture<QVector<FolderProbe>> future = QtConcurrent::run([paths, canceled = m_canceled]() {
+        QVector<FolderProbe> results;
+        results.reserve(paths.size());
+        for (const QString &path : paths) {
+            if (canceled->load(std::memory_order_relaxed)) {
+                return QVector<FolderProbe>{};
             }
+            FolderProbe probe;
+            probe.path = path;
+            probe.available = QFileInfo(path).isDir();
+            probe.branch = probe.available ? span::git::headLabelOf(path) : QString();
+            results.append(std::move(probe));
         }
-        if (!roles.isEmpty()) {
-            notifyRow(row, roles);
+        return results;
+    });
+    m_activeProbes.append(future);
+    watcher->setFuture(future);
+}
+
+void ProjectWorkspaceRegistry::applyProbeResults(quint64 generation, const QVector<FolderProbe> &results,
+                                                 bool fullRefresh, const QString &singlePath)
+{
+    if (m_canceled->load(std::memory_order_relaxed)) {
+        return;
+    }
+    QMap<int, QList<int>> dirtyRows;
+    for (const FolderProbe &probe : results) {
+        if (m_pathProbeGeneration.value(probe.path) != generation) {
+            continue;
+        }
+        const Location loc = locate(probe.path);
+        Project *target = project(loc);
+        if (!target || (target->available == probe.available && target->branch == probe.branch)) {
+            continue;
+        }
+        target->available = probe.available;
+        target->branch = probe.branch;
+        QList<int> &roles = dirtyRows[loc.row];
+        if (loc.worktree < 0) {
+            if (!roles.contains(AvailableRole)) roles.append(AvailableRole);
+            if (!roles.contains(BranchRole)) roles.append(BranchRole);
+        } else if (!roles.contains(WorktreesRole)) {
+            roles.append(WorktreesRole);
+        }
+    }
+    for (auto it = dirtyRows.cbegin(); it != dirtyRows.cend(); ++it) {
+        notifyRow(it.key(), it.value());
+    }
+    if (fullRefresh) {
+        m_fullRefreshRunning = false;
+        if (m_fullRefreshQueued) {
+            m_fullRefreshQueued = false;
+            refreshFolders();
+        }
+    } else if (!singlePath.isEmpty()) {
+        m_singleRefreshRunning.remove(singlePath);
+        if (m_singleRefreshQueued.remove(singlePath)) {
+            refreshProject(singlePath);
         }
     }
 }
@@ -358,7 +462,7 @@ ProjectContext *ProjectWorkspaceRegistry::contextForProject(const QString &proje
     context->setForeground(m_foregroundProjects.contains(canonical));
     context->setGitEnabled(m_gitEnabled);
     connect(context->gitRepository(), &GitRepositoryService::repositoryChanged, this,
-            &ProjectWorkspaceRegistry::refreshFolders);
+            [this, canonical]() { refreshProject(canonical); });
     m_contexts.insert(canonical, context);
     emit contextCreated(context);
     return context;
@@ -473,6 +577,9 @@ bool ProjectWorkspaceRegistry::load()
         emit errorOccurred(db.lastError().text());
         return false;
     }
+    QSqlQuery pragma(db);
+    pragma.exec(span::core::kSqliteBusyTimeoutPragma);
+    pragma.exec(QStringLiteral("pragma synchronous=NORMAL"));
     QSqlQuery query(db);
     if (!query.exec(QStringLiteral("select name,path,expanded,parent_path "
                                    "from projects order by last_opened desc,id asc"))) {
@@ -486,8 +593,6 @@ bool ProjectWorkspaceRegistry::load()
         project.path = query.value(1).toString();
         project.expanded = query.value(2).toBool();
         project.parentPath = query.value(3).toString();
-        project.available = QFileInfo(project.path).isDir();
-        project.branch = span::git::headLabelOf(project.path);
         (project.parentPath.isEmpty() ? m_projects : worktrees).append(project);
     }
     for (Project &worktree : worktrees) {
@@ -501,6 +606,9 @@ bool ProjectWorkspaceRegistry::load()
     }
     for (Project &project : m_projects) {
         sortWorktrees(project.worktrees);
+    }
+    if (!m_projects.isEmpty()) {
+        refreshFolders();
     }
     return true;
 }

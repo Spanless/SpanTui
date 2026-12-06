@@ -25,7 +25,7 @@ struct RemoteSystemSample {
     QString loadAverage;
 };
 
-QString remoteSystemSampleScript();
+QString remoteSystemSampleScript(bool includeDisk = true);
 std::optional<RemoteSystemSample> parseRemoteSystemSample(const QByteArray &payload);
 
 class RemoteSystemMonitor final : public QObject {
@@ -57,13 +57,20 @@ public:
     QString loadAverage() const { return m_current.loadAverage; }
 
     bool active() const { return m_timer.isActive(); }
+    bool idle() const { return m_idle; }
+    bool paused() const { return m_paused; }
+    int effectiveIntervalMs() const;
     void setInterval(int milliseconds);
+    void setIdle(bool idle);
+    void setPaused(bool paused);
     Q_INVOKABLE void setConsumerVisible(QObject *consumer, bool visible);
 
 signals:
     void sampleChanged();
 
 private:
+    bool shouldBeActive() const;
+    void applyEffectiveInterval();
     void setActive(bool active);
     void poll();
     void handleReply(quint64 id, int exitCode, const QByteArray &payload);
@@ -75,7 +82,12 @@ private:
     QHash<QObject *, QMetaObject::Connection> m_visibleConsumers;
     QTimer m_timer;
     QElapsedTimer m_sampleClock;
+    int m_baseIntervalMs = 3000;
+    bool m_idle = false;
+    bool m_paused = false;
+    int m_ticksUntilDiskSample = 0;
     quint64 m_pending = 0;
+    bool m_pendingIncludedDisk = false;
     bool m_unsupported = false;
     bool m_available = false;
     bool m_networkAvailable = false;

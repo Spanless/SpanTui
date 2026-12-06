@@ -30,7 +30,7 @@ SpanTui 本身以 MIT License 发布（见仓库根目录 `LICENSE`，发行包�
 
 ## 3. Qt 6 框架
 
-- **组件说明**：GUI、网络、QML、Quick 控件、SQL（仅 SQLite 驱动）与 SVG 渲染。随包模块来自 qtbase、qtdeclarative、qtsvg、qtimageformats 与 qttranslations。
+- **组件说明**：GUI、网络、QML、Quick 控件、SQL（仅 SQLite 驱动）与 SVG 渲染。随包模块来自 qtbase、qtdeclarative、qtsvg 与 qtimageformats；Qt 自身的翻译文件（qttranslations）不随包分发。
 - **版本**：以发行包 `licenses/Qt/*.spdx` 中记录的版本为准（当前构建使用 Qt 6.12.0）。
 - **分发方式**：打包流水线通过 `windeployqt` 部署 Qt 动态链接库（DLL）及 QML 插件，SpanTui 以动态链接方式使用 Qt；用户可以用自行构建或修改的同版本兼容 Qt DLL 替换包内文件。唯一静态链接的 Qt 部分是 `EntryPointPrivate`（BSD-3-Clause）。
 - **开源许可证**：GNU LGPL v3（`licenses/LGPL-3.0.txt`；LGPL v3 以 GPL v3 为基础，正文见 `licenses/GPL-3.0.txt`）。仓库内副本位于 `docs/legal/licenses/`。
@@ -53,8 +53,8 @@ SpanTui 本身以 MIT License 发布（见仓库根目录 `LICENSE`，发行包�
 
 ## 5. D3Dcompiler_47.dll
 
-- **组件说明**：Direct3D 着色器编译器，由 `windeployqt` 随 Qt 运行库部署，供 Qt Quick 的 D3D 渲染后端使用。
-- **许可**：Microsoft 可再分发组件，按 Windows SDK 的可再分发条款随应用分发。
+- **组件说明**：Direct3D 着色器编译器，供 Qt Quick 的 D3D 渲染后端与 OpenConsole 使用。
+- **不随包分发**：Windows 10 起为系统组件（`System32`），打包时以 `windeployqt --no-system-d3d-compiler` 跳过，运行时由系统提供。
 
 ---
 
@@ -103,4 +103,4 @@ SpanTui 本身以 MIT License 发布（见仓库根目录 `LICENSE`，发行包�
 
 ## 9. 应用图标与着色器
 
-`assets/icons/`、`assets/brand/` 中的 SVG/ICO 图标与 `shaders/` 中的着色器为 SpanTui 自绘或自写，随项目以 MIT License 发布。唯一的第三方来源：终端文字的距离场着色（`shaders/terminal_cell.frag` 的灰度阈值、`shaders/terminal_cell_subpixel.frag` 的子像素采样与合成）及其阈值函数（`src/terminal/render/terminal_cell_material.cpp` 的 `TerminalFieldText`）按 Qt Quick 距离场文字的着色器（`distancefieldtext.frag`、`hiqsubpixeldistancefieldtext.frag`）与 `QT_DF_*` 默认参数改写，版权归 The Qt Company Ltd.，许可证同 §3（LGPL-3.0）。
+`assets/icons/`、`assets/brand/` 中的 SVG/ICO 图标与 `shaders/` 中的着色器为 SpanTui 自绘或自写，随项目以 MIT License 发布。唯一的第三方来源：共享文字的距离场着色（`shaders/glyph_quad.frag` 的灰度阈值、`shaders/glyph_quad_subpixel.frag` 的子像素采样与合成）及其阈值函数（`src/graphics/glyph_material.cpp` 的 `FieldText`）按 Qt Quick 距离场文字的着色器（`distancefieldtext.frag`、`hiqsubpixeldistancefieldtext.frag`）与 `QT_DF_*` 默认参数改写，版权归 The Qt Company Ltd.，许可证同 §3（LGPL-3.0）。

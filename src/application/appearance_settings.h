@@ -3,6 +3,7 @@
 #include "application/application_constants.h"
 
 #include <QFont>
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QVariantList>
@@ -185,6 +186,7 @@ private:
     void setEffectiveDarkInputs(const QString &themeMode, bool systemDark);
     void store(const QString &key, const QString &value);
     void ensureFontCaches() const;
+    void invalidateResolvedFonts() const;
 
     QPointer<SettingsStore> m_store;
     QString m_language = defaultLanguage();
@@ -199,6 +201,7 @@ private:
     mutable bool m_fontCacheReady = false;
     mutable QStringList m_allFonts;
     mutable QStringList m_fixedPitchFonts;
+    mutable QHash<quint64, QFont> m_resolvedLaneFonts;
 };
 
 }

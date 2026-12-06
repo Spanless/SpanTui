@@ -13,6 +13,10 @@ namespace span::terminal {
 class TerminalManager;
 }
 
+namespace span::workspace {
+class WorkspaceLayout;
+}
+
 namespace span::application {
 class AppearanceSettings;
 class ProjectWorkspaceRegistry;
@@ -23,6 +27,12 @@ class WorkspaceController;
 namespace span::application::runtime {
 
 struct InternalLaunchOptions;
+
+struct WorkspaceVisualHarnessContext {
+    AppearanceSettings *appearance = nullptr;
+    span::workspace::WorkspaceLayout *layout = nullptr;
+    QString expectedGraphicsNotice;
+};
 
 int runGalleryApplication(QGuiApplication &app, const InternalLaunchOptions &options);
 
@@ -57,7 +67,6 @@ void createVisualHarnessTerminals(
 
 void configureGalleryWindow(const InternalLaunchOptions &options, QQuickWindow *window);
 
-void configureWorkspaceShotWindow(
-    const InternalLaunchOptions &options, QQuickWindow *window);
-
+void configureWorkspaceShotWindow(const InternalLaunchOptions &options, QQuickWindow *window,
+                                  const WorkspaceVisualHarnessContext &context = {});
 }

@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -15,67 +17,19 @@ Item {
     property string emptyText: qsTr("No changed files")
     property string mode: "unified"
     property bool grouped: false
-    property int modelRevision: 0
-    property var expandedPaths: ({})
-    property var collapsedDirs: ({})
     property bool fastScroll: false
 
-    readonly property var summary: {
-        const revision = root.modelRevision
-        const entries = []
-        const groups = ({})
-        let additions = 0
-        let deletions = 0
-        let single = 0
-        let pair = 0
-        const measure = (adds, dels) => {
-            const plus = adds > 0 ? String(adds).length + 1 : 0
-            const minus = dels > 0 ? String(dels).length + 1 : 0
-            if (plus > 0 && minus > 0)
-                pair = Math.max(pair, plus + minus)
-            else
-                single = Math.max(single, plus + minus)
-        }
-        const count = root.model ? root.model.count : 0
-        for (let index = 0; index < count; ++index) {
-            const item = root.model.itemAt(index)
-            if (!item || !item.path)
-                continue
-            const slash = item.path.lastIndexOf("/")
-            const dir = slash > 0 ? item.path.substring(0, slash) : ""
-            const adds = Number(item.additions || 0)
-            const dels = Number(item.deletions || 0)
-            entries.push({ index: index, dir: dir, path: item.path, item: item })
-            measure(adds, dels)
-            if (!groups[dir])
-                groups[dir] = { additions: 0, deletions: 0 }
-            groups[dir].additions += adds
-            groups[dir].deletions += dels
-            additions += adds
-            deletions += dels
-        }
-        if (root.grouped) {
-            entries.sort((a, b) => {
-                const left = a.dir === b.dir ? a.path : a.dir
-                const right = a.dir === b.dir ? b.path : b.dir
-                return left < right ? -1 : left > right ? 1 : 0
-            })
-            for (const dir in groups)
-                measure(groups[dir].additions, groups[dir].deletions)
-        }
-        return {
-            entries: entries,
-            groups: groups,
-            additions: additions,
-            deletions: deletions,
-            statSingleChars: single,
-            statPairChars: pair
-        }
+    GitCommitDiffRowModel {
+        id: diffRows
+        active: root.visible
+        sourceModel: root.model
+        grouped: root.grouped
     }
+
     readonly property real statWidth: Math.ceil(Math.max(
-        root.summary.statSingleChars * statGlyph.advanceWidth,
-        root.summary.statPairChars > 0
-            ? root.summary.statPairChars * statGlyph.advanceWidth + Theme.spaceSm
+        diffRows.statSingleChars * statGlyph.advanceWidth,
+        diffRows.statPairChars > 0
+            ? diffRows.statPairChars * statGlyph.advanceWidth + Theme.spaceSm
             : 0))
     TextMetrics {
         id: statGlyph
@@ -85,95 +39,69 @@ Item {
     TextMetrics { id: countFullMetrics; font: countText.font; text: countText.fullText }
     TextMetrics { id: countNumberMetrics; font: countText.font; text: String(root.fileCount) }
 
-    readonly property int fileCount: summary.entries.length
-    readonly property bool anyExpanded: Object.keys(root.expandedPaths).length > 0
-
-    readonly property var rows: {
-        const entries = root.summary.entries
-        const out = []
-        let dir = null
-        for (let i = 0; i < entries.length; ++i) {
-            const entry = entries[i]
-            if (root.grouped && entry.dir !== dir) {
-                dir = entry.dir
-                out.push({ header: true, dir: dir, item: null })
-            }
-            out.push({ header: false, dir: dir, item: entry.item })
-        }
-        return out
-    }
+    readonly property int fileCount: diffRows.fileCount
+    readonly property bool anyExpanded: diffRows.anyExpanded
 
     property var pendingBodies: ({})
     signal bodiesChanged(var paths)
 
-    function requestBody(path) {
-        if (!path)
+    function requestBody(path: string): void {
+        if (path.length === 0)
             return
         root.pendingBodies[path] = true
         Qt.callLater(root.flushBodyRequests)
     }
-    function flushBodyRequests() {
+
+    function flushBodyRequests(): void {
         const paths = Object.keys(root.pendingBodies)
         root.pendingBodies = ({})
         if (paths.length > 0 && root.gitRepository)
             root.gitRepository.requestDiffLines(root.scope, paths)
     }
+
+    onModelChanged: root.pendingBodies = ({})
+
+    Connections {
+        target: root.model
+        ignoreUnknownSignals: true
+        function onModelReset(): void { root.pendingBodies = ({}) }
+    }
+
     Connections {
         target: root.gitRepository
         ignoreUnknownSignals: true
-        function onDiffLinesChanged(scope, paths) {
+        function onDiffLinesChanged(scope: string, paths: var): void {
             if (scope === root.scope)
                 root.bodiesChanged(paths)
         }
     }
 
-    function setAllExpanded(expanded) {
-        const next = ({})
-        if (expanded) {
-            const entries = root.summary.entries
-            for (let i = 0; i < entries.length; ++i)
-                next[entries[i].path] = true
-            root.collapsedDirs = ({})
-        }
-        root.expandedPaths = next
+    function setAllExpanded(expanded: bool): void {
+        diffRows.setAllExpanded(expanded)
     }
 
-    function togglePath(path) {
-        if (!path)
+    function togglePath(path: string): void {
+        diffRows.togglePath(path)
+    }
+
+    function toggleDir(dir: string): void {
+        diffRows.toggleDir(dir)
+    }
+
+    function openFileDiff(path: string, oldPath: string, status: string): void {
+        if (path.length === 0 || !root.gitRepository
+                || root.gitRepository.projectPath.length === 0)
             return
-        const next = Object.assign({}, root.expandedPaths)
-        if (next[path])
-            delete next[path]
-        else
-            next[path] = true
-        root.expandedPaths = next
-    }
-
-    function toggleDir(dir) {
-        const next = Object.assign({}, root.collapsedDirs)
-        if (next[dir])
-            delete next[dir]
-        else
-            next[dir] = true
-        root.collapsedDirs = next
-    }
-
-    function resetModelState() {
-        ++root.modelRevision
-        root.expandedPaths = ({})
-        root.collapsedDirs = ({})
-        root.pendingBodies = ({})
-    }
-    function bumpRevision() { ++root.modelRevision }
-
-    onModelChanged: resetModelState()
-
-    Connections {
-        target: root.model
-        function onModelReset() { root.resetModelState() }
-        function onRowsInserted() { Qt.callLater(root.bumpRevision) }
-        function onRowsRemoved() { Qt.callLater(root.bumpRevision) }
-        function onDataChanged() { Qt.callLater(root.bumpRevision) }
+        const commitHash = root.scope === "commit" ? root.gitRepository.selectedCommit : ""
+        if (root.scope === "commit" && commitHash.length === 0)
+            return
+        WorkspaceController.openDiff(
+            root.gitRepository.projectPath,
+            root.scope,
+            path,
+            commitHash,
+            oldPath,
+            status.length > 0 ? status : "modified")
     }
 
     ColumnLayout {
@@ -213,8 +141,8 @@ Item {
                 DiffStat {
                     Layout.alignment: Qt.AlignVCenter
                     Layout.minimumWidth: implicitWidth
-                    additions: root.summary.additions
-                    deletions: root.summary.deletions
+                    additions: diffRows.totalAdditions
+                    deletions: diffRows.totalDeletions
                 }
                 SegmentedControl {
                     size: "sm"
@@ -255,7 +183,7 @@ Item {
                 id: fileList
                 anchors.fill: parent
                 anchors.rightMargin: -Theme.spaceMd
-                model: root.rows.length
+                model: diffRows
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 reuseItems: true
@@ -278,26 +206,27 @@ Item {
 
                 delegate: Item {
                     id: section
-                    required property int index
-                    readonly property var row: root.rows[index] || null
-                    readonly property bool isHeader: Boolean(row && row.header)
-                    readonly property bool dirOpen: Boolean(row && !root.collapsedDirs[row.dir])
-                    readonly property var fileItem: row && !row.header ? row.item : null
-                    readonly property bool expanded: Boolean(fileItem
-                                                             && root.expandedPaths[fileItem.path])
-                    readonly property string filePath: fileItem ? fileItem.path || "" : ""
-                    readonly property bool binary: Boolean(fileItem && fileItem.binary)
-                    property bool live: false
-                    readonly property bool wantsBody: expanded && !binary && live
+                    required property bool isHeader
+                    required property string dirPath
+                    required property string filePath
+                    required property string oldPath
+                    required property string gitStatus
+                    required property int additions
+                    required property int deletions
+                    required property bool binary
+                    required property bool dirOpen
+                    required property bool expanded
 
-                    readonly property bool shown: isHeader || dirOpen
+                    property bool live: false
+                    property bool pooled: false
+                    readonly property bool wantsBody: expanded && !isHeader && !binary && live && !pooled
 
                     // Copy lines: the service cache may evict entries at any time.
                     property var body: null
                     readonly property bool bodyShown: wantsBody && body !== null
                         && !body.tooLarge && body.error.length === 0
 
-                    function syncBody() {
+                    function syncBody(): void {
                         if (!section.wantsBody || !root.gitRepository) {
                             section.body = null
                             return
@@ -315,28 +244,31 @@ Item {
                     }
                     Component.onCompleted: section.live = !root.fastScroll
                     ListView.onPooled: {
+                        section.pooled = true
                         section.live = false
                         section.body = null
                     }
-                    ListView.onReused: section.live = !root.fastScroll
+                    ListView.onReused: {
+                        section.pooled = false
+                        section.live = !root.fastScroll
+                    }
                     Connections {
-                        target: section.live ? null : root
-                        function onFastScrollChanged() {
+                        target: (!section.live && !section.pooled) ? root : null
+                        function onFastScrollChanged(): void {
                             if (!root.fastScroll)
                                 section.live = true
                         }
                     }
                     Connections {
                         target: section.wantsBody ? root : null
-                        function onBodiesChanged(paths) {
+                        function onBodiesChanged(paths: var): void {
                             if (paths.length === 0 || paths.indexOf(section.filePath) >= 0)
                                 section.syncBody()
                         }
                     }
 
                     width: fileList.width - Theme.spaceMd
-                    visible: shown
-                    height: !shown ? 0 : rowLoader.height + (detail.active ? detail.height : 0)
+                    height: rowLoader.height + (detail.active ? detail.height : 0)
 
                     Loader {
                         id: rowLoader
@@ -347,15 +279,14 @@ Item {
                     Component {
                         id: dirRowComponent
                         DiffDirRow {
-                            path: section.row ? section.row.dir : ""
-                            additions: section.group ? section.group.additions : 0
-                            deletions: section.group ? section.group.deletions : 0
+                            path: section.dirPath
+                            additions: section.additions
+                            deletions: section.deletions
                             expanded: section.dirOpen
                             statWidth: root.statWidth
-                            onToggleRequested: root.toggleDir(section.row ? section.row.dir : "")
+                            onToggleRequested: diffRows.toggleDir(section.dirPath)
                         }
                     }
-                    readonly property var group: isHeader ? root.summary.groups[row.dir] || null : null
 
                     Component {
                         id: fileRowComponent
@@ -364,16 +295,15 @@ Item {
                             showDirectory: !root.grouped
                             statWidth: root.statWidth
                             path: section.filePath
-                            oldPath: section.fileItem ? section.fileItem.oldPath || "" : ""
-                            gitStatus: section.fileItem ? section.fileItem.status || "modified"
-                                                        : "modified"
-                            additions: Number(section.fileItem
-                                              ? section.fileItem.additions || 0 : 0)
-                            deletions: Number(section.fileItem
-                                              ? section.fileItem.deletions || 0 : 0)
+                            oldPath: section.oldPath
+                            gitStatus: section.gitStatus
+                            additions: section.additions
+                            deletions: section.deletions
                             binary: section.binary
                             expanded: section.expanded
-                            onToggleRequested: root.togglePath(section.filePath)
+                            onToggleRequested: diffRows.togglePath(section.filePath)
+                            onOpenRequested: root.openFileDiff(
+                                section.filePath, section.oldPath, section.gitStatus)
                         }
                     }
 
@@ -382,7 +312,7 @@ Item {
                         anchors.top: rowLoader.bottom
                         x: Theme.spaceSm
                         width: parent.width - Theme.spaceSm * 2
-                        active: section.expanded && !section.isHeader
+                        active: section.expanded && !section.isHeader && !section.pooled
                         sourceComponent: Column {
                             Item {
                                 id: diffLoading

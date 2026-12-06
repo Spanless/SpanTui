@@ -7,4 +7,9 @@ bool hasCommandKey()
     return false;
 }
 
+bool hasNativeMenuBar()
+{
+    return false;
+}
+
 } // namespace span::platform

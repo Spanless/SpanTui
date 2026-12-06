@@ -2,9 +2,9 @@
 
 ## Verification / 验证
 
-- [ ] `tools\agent-check.ps1` prints `AGENT_CHECK_OK`
-- [ ] `dev.bat build`
-- [ ] `dev.bat test -R <affected tests>`
+- [ ] `python dev.py check --changed` prints `CHECK_OK`
+- [ ] `python dev.py build`
+- [ ] `python dev.py test -R <affected tests>`
 - [ ] Owning docs and `translations/SpanTui_zh_CN.ts` updated, or explained why not
 
 ## UI changes / 界面改动

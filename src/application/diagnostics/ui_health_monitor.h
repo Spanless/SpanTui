@@ -33,6 +33,7 @@ public:
     ~UiHealthMonitor() override;
 
     void start();
+    void setIdle(bool idle);
 
 private:
     struct Snapshot;
@@ -56,6 +57,7 @@ private:
     QTimer m_heartbeatTimer;
     std::shared_ptr<Snapshot> m_snapshot;
     std::atomic_bool m_started{false};
+    bool m_idle = false;
 };
 
 }

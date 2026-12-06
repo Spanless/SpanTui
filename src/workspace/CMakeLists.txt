@@ -4,11 +4,11 @@ add_library(SpanWorkspace STATIC
     file_tree_model.cpp
     file_tree_model.h
     file_tree_storage.cpp
+    layout_tree.cpp
+    layout_tree.h
     scope.h
     session_model.cpp
     session_model.h
-    tile_grid.cpp
-    tile_grid.h
     workspace_constants.h
     workspace_layout.cpp
     workspace_layout.h

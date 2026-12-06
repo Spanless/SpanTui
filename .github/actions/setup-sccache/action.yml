@@ -1,0 +1,54 @@
+name: Set up sccache
+description: Restore the platform compiler cache archive, install pinned sccache, and start its server.
+
+inputs:
+  key-prefix:
+    description: Cache key prefix (e.g. sccache-windows or sccache-macos).
+    required: true
+  key-suffix:
+    description: Per-phase suffix (e.g. test or pkg) so multiple jobs in one run do not collide.
+    default: test
+  cache-size:
+    description: Maximum local sccache directory size.
+    default: 2G
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned sccache version
+      id: ver
+      shell: pwsh
+      run: |
+        $v = Get-Content tools/toolchain-versions.json -Raw | ConvertFrom-Json
+        "sccache=$($v.sccache)" >> $env:GITHUB_OUTPUT
+
+    - name: Restore compiler cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/sccache
+        key: ${{ inputs.key-prefix }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.key-suffix }}
+        restore-keys: ${{ inputs.key-prefix }}-
+
+    - name: Install pinned sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v${{ steps.ver.outputs.sccache }}
+        disable_annotations: true
+
+    - name: Start sccache server
+      shell: pwsh
+      env:
+        CACHE_SIZE: ${{ inputs.cache-size }}
+      run: |
+        $dir = Join-Path $env:RUNNER_TEMP 'sccache'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        "SCCACHE_DIR=$dir" >> $env:GITHUB_ENV
+        "SCCACHE_CACHE_SIZE=$env:CACHE_SIZE" >> $env:GITHUB_ENV
+        "SCCACHE_IDLE_TIMEOUT=0" >> $env:GITHUB_ENV
+        "SPANTUI_SCCACHE=external" >> $env:GITHUB_ENV
+        Split-Path -Parent $env:SCCACHE_PATH >> $env:GITHUB_PATH
+        $env:SCCACHE_DIR = $dir
+        $env:SCCACHE_CACHE_SIZE = $env:CACHE_SIZE
+        $env:SCCACHE_IDLE_TIMEOUT = '0'
+        & $env:SCCACHE_PATH --start-server
+        & $env:SCCACHE_PATH --show-stats

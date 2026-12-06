@@ -58,7 +58,9 @@ Item {
     property bool findOpen: false
 
     function openFind(): void {
-        const selected = terminalView.selectedText().split("\n")[0]
+        const raw = terminalView.selectedText()
+        const nl = raw.indexOf("\n")
+        const selected = nl >= 0 ? raw.slice(0, nl) : raw
         root.findOpen = true
         findBar.focusSearch(selected)
         if (findBar.text.length > 0)
@@ -102,21 +104,26 @@ Item {
             anchors.bottomMargin: Theme.spaceMd
             orientation: Qt.Vertical
             centered: true
-            policy: terminalView.scrollbackLines > 0 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
-            onTerminalScrollOffsetChanged: pulse()
+            policy: terminalScrollbackLines > 0 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            onTerminalScrollOffsetChanged: {
+                if (policy !== ScrollBar.AlwaysOn && policy !== ScrollBar.AlwaysOff)
+                    pulse()
+            }
             readonly property real viewportRows: terminalView.cellHeight > 0
                                                   ? terminalView.height / terminalView.cellHeight : 1
-            readonly property real totalRows: Math.max(1, terminalView.scrollbackLines + viewportRows)
+            readonly property real totalRows: Math.max(1, terminalScrollbackLines + viewportRows)
             readonly property real terminalScrollbackLines: terminalView.scrollbackLines
             readonly property real terminalScrollOffset: terminalView.scrollOffset
-            size: Math.min(1, viewportRows / totalRows)
+            size: terminalScrollbackLines > 0 ? Math.min(1, viewportRows / totalRows) : 1
 
             Binding {
                 target: historyScrollBar
                 property: "position"
-                value: Math.max(0, Math.min(historyScrollBar.terminalScrollbackLines / historyScrollBar.totalRows,
-                                  (historyScrollBar.terminalScrollbackLines - historyScrollBar.terminalScrollOffset) / historyScrollBar.totalRows))
-                when: !historyScrollBar.pressed
+                value: historyScrollBar.terminalScrollOffset <= 0
+                       ? Math.max(0, 1 - historyScrollBar.size)
+                       : Math.max(0, Math.min(historyScrollBar.terminalScrollbackLines / historyScrollBar.totalRows,
+                                              (historyScrollBar.terminalScrollbackLines - historyScrollBar.terminalScrollOffset) / historyScrollBar.totalRows))
+                when: !historyScrollBar.pressed && historyScrollBar.visible
             }
 
             onPositionChanged: if (pressed) {
@@ -133,15 +140,15 @@ Item {
         anchors.right: scrollGutter.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        anchors.leftMargin: Theme.spaceLg
-        anchors.bottomMargin: Theme.spaceMd + Theme.spaceSm
-        anchors.topMargin: Theme.spaceMd + Theme.spaceSm
+        anchors.leftMargin: Theme.spaceMd
+        anchors.bottomMargin: Theme.spaceMd
+        anchors.topMargin: Theme.spaceMd
         clip: true
 
         TerminalView {
             id: terminalView
             anchors.fill: parent
-            anchors.rightMargin: Theme.spaceLg
+            anchors.rightMargin: Theme.spaceMd
             visible: root.visible && root.hasActiveSession
             session: root.boundSession
             font: Appearance.terminalFont

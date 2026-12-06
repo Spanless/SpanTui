@@ -38,7 +38,9 @@ public:
         quint64 contentPresentationSequence = 0;
         quint64 lastSnapshotSequence = 0;
         quint64 viewportEpoch = 0;
-        const QVector<std::shared_ptr<const TerminalPreparedRow>> *rows = nullptr;
+        const QVector<std::shared_ptr<const TerminalPreparedRow>> *allRows = nullptr;
+        qsizetype visibleFirstIndex = 0;
+        qsizetype visibleRowCount = 0;
         qreal rowOffset = 0;
         int liveRow = 0;
         bool blinkVisible = true;

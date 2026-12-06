@@ -30,3 +30,7 @@ qmlcache/
 
 # macOS Finder metadata
 .DS_Store
+
+# Python bytecode (dev.py disables writing it, ignored as a safeguard)
+__pycache__/
+*.py[cod]

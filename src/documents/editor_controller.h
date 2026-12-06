@@ -62,8 +62,24 @@ public:
     Q_INVOKABLE QString gitStatusAt(int oneBasedLine) const;
     Q_INVOKABLE bool deletionBeforeAt(int oneBasedLine) const;
 
+    void loadDocument(const QString &text, int cursorOffset, qulonglong documentId, int documentRevision, bool isClean);
+    qulonglong documentId() const { return m_documentId; }
+    int documentRevision() const { return m_documentRevision; }
+    void clearDocumentIdentity()
+    {
+        m_documentId = 0;
+        m_documentRevision = -1;
+    }
+    quint64 bufferStateId() const { return m_buffer.stateId(); }
+    bool isClean() const { return m_buffer.isAtCleanState(); }
+    void breakUndoCoalescing() { m_buffer.breakUndoCoalescing(); }
+    void markClean() { m_buffer.markClean(); }
+    void setCleanStateId(quint64 id) { m_buffer.setCleanStateId(id); }
+    void invalidateCleanState() { m_buffer.invalidateCleanState(); }
+
     Q_INVOKABLE void setCursorInfo(int line, int column, int selectionLength);
     Q_INVOKABLE void setCursorOffset(int offset, bool keepAnchor = false);
+    Q_INVOKABLE void setSelection(int anchorOffset, int cursorOffset);
     Q_INVOKABLE void setCursorPosition(int oneBasedLine, int oneBasedColumn, bool keepAnchor = false);
     Q_INVOKABLE void selectAll();
     Q_INVOKABLE void selectWordAt(int offset);
@@ -116,6 +132,8 @@ signals:
     void undoStateChanged();
     void gitDiffChanged();
     void contentEdited(const QString &text, int cursorOffset);
+    void documentMutated(int cursorOffset);
+    void cursorVisualChanged();
     void repaintRequested();
     void scrollToCursorRequested();
     void readOnlyRejected();
@@ -125,11 +143,15 @@ private:
     void syncCursorMetrics(bool resetPreferredColumn = true);
     void finishMutation(int nextCursor, int nextAnchor);
     void rerunSearch();
+    int previousGraphemeOffset(int offset) const;
+    int nextGraphemeOffset(int offset) const;
     int previousWordOffset(int offset) const;
     int nextWordOffset(int offset) const;
 
     TextBuffer m_buffer;
     bool m_hasDocument = false;
+    qulonglong m_documentId = 0;
+    int m_documentRevision = -1;
     int m_cursorOffset = 0;
     int m_selectionAnchor = 0;
     int m_cursorLine = 1;
@@ -150,6 +172,8 @@ private:
     bool m_hasBase = false;
     QStringList m_baseLines;
     bool m_existsInHead = false;
+    bool m_gitAllAdded = false;
+    quint64 m_gitDiffGeneration = 0;
     QHash<int, QString> m_gitStatuses;
     QSet<int> m_deletedBefore;
     int m_gitAddedCount = 0;

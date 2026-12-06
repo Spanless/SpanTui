@@ -1,6 +1,8 @@
 #include "terminal/render/terminal_glyph_atlas.h"
 
-#include <QMutexLocker>
+#include "terminal/render/terminal_drawn_glyphs.h"
+
+#include <QCoreApplication>
 #include <QSemaphore>
 #include <QSet>
 #include <QStringList>
@@ -10,24 +12,32 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace span::terminal {
 
 namespace {
 
-using Page = TerminalGlyphAtlas::Page;
+using span::graphics::GlyphAtlas;
+using Page = GlyphAtlas::Page;
 
-constexpr int kSolidBlock = 3;
 constexpr int kFirstMask = 2048;
 constexpr int kLargestMask = 8192;
 constexpr int kFirstColor = 512;
 constexpr int kLargestColor = 2048;
-constexpr qsizetype kLogLimit = 4096;
 constexpr qsizetype kGlyphsPerHelper = 16;
 constexpr int kMostHelpers = 3;
 constexpr qreal kMetricQuantizeScale = 10000.0;
+constexpr char32_t kPrintableAsciiFirst = 0x20u;
+constexpr char32_t kPrintableAsciiLast = 0x7eu;
+constexpr char32_t kCustomChromeMinCodepoint = 0x2500u;
+
+bool isCustomChromeCodepoint(char32_t cp)
+{
+    return cp >= kCustomChromeMinCodepoint
+        && (TerminalBoxDrawing::supports(cp) || TerminalBlockElements::supports(cp) || TerminalBraille::supports(cp));
+}
 
 bool nearlyEqual(qreal left, qreal right)
 {
@@ -81,97 +91,89 @@ std::shared_ptr<SharedCacheMap> &sharedCacheRegistry()
     return registry;
 }
 
-QThreadPool *sharedHelperPool()
+struct HelperPool {
+    std::mutex mutex;
+    std::shared_ptr<QThreadPool> pool;
+    bool closed = false;
+    bool postRoutineRegistered = false;
+
+    ~HelperPool() { shutdown(); }
+
+    std::shared_ptr<QThreadPool> acquire()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (closed || !QCoreApplication::instance() || QCoreApplication::closingDown()) return {};
+        if (!pool) {
+            pool = std::make_shared<QThreadPool>();
+            pool->setMaxThreadCount(std::clamp(QThread::idealThreadCount() - 1, 1, kMostHelpers));
+        }
+        if (!postRoutineRegistered) {
+            postRoutineRegistered = true;
+            qAddPostRoutine(&shutdownShared);
+        }
+        return pool;
+    }
+
+    void shutdown()
+    {
+        std::shared_ptr<QThreadPool> active;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            closed = true;
+            postRoutineRegistered = false;
+            active = std::move(pool);
+        }
+        if (active) {
+            active->setExpiryTimeout(0);
+            active->waitForDone();
+        }
+    }
+
+    static HelperPool &instance()
+    {
+        static HelperPool shared;
+        return shared;
+    }
+
+    static void shutdownShared() { instance().shutdown(); }
+};
+
+std::shared_ptr<QThreadPool> sharedHelperPool()
 {
-    struct Holder {
-        QThreadPool pool;
-        Holder() { pool.setMaxThreadCount(std::clamp(QThread::idealThreadCount() - 1, 1, kMostHelpers)); }
+    return HelperPool::instance().acquire();
+}
+
+// Only pure-CPU QDistanceField math runs on helper threads; font APIs stay on the prepare thread.
+template <typename MissList> void rasterizePreparedOutlines(MissList &misses, const std::vector<size_t> &sdfJobs)
+{
+    if (sdfJobs.empty()) return;
+    const int helpers = int(std::min<qsizetype>(kMostHelpers, qsizetype(sdfJobs.size()) / kGlyphsPerHelper - 1));
+    std::atomic<size_t> next{0};
+    const auto worker = [&misses, &sdfJobs, &next]() {
+        for (size_t slot; (slot = next.fetch_add(1, std::memory_order_relaxed)) < sdfJobs.size();) {
+            auto &prepared = misses[sdfJobs[slot]].prepared;
+            prepared.raster = span::graphics::DistanceFieldRasterizer::rasterizeOutline(prepared.outline);
+        }
     };
-    static Holder shared;
-    return &shared.pool;
+    const std::shared_ptr<QThreadPool> pool = helpers > 0 ? sharedHelperPool() : nullptr;
+    if (!pool) {
+        worker();
+        return;
+    }
+    QSemaphore finished;
+    int started = 0;
+    for (; started < helpers; ++started) {
+        const bool running = pool->tryStart([&worker, &finished]() {
+            worker();
+            finished.release();
+        });
+        if (!running) break;
+    }
+    worker();
+    finished.acquire(started);
 }
 
 } // namespace
-
-TerminalGlyphAtlas::TerminalGlyphAtlas(int maskSize, int colorSize)
-{
-    Sheet &mask = sheet(Page::Mask);
-    mask.size = maskSize;
-    mask.image = QImage(maskSize, maskSize, QImage::Format_Alpha8);
-    mask.cleared = kSolidBlock + 1;
-    for (int y = 0; y < mask.cleared; ++y) {
-        uchar *line = mask.image.scanLine(y);
-        std::memset(line, 0, size_t(mask.image.bytesPerLine()));
-        if (y < kSolidBlock) std::memset(line, 0xff, kSolidBlock);
-    }
-    mask.shelfX = kSolidBlock + 1;
-    mask.shelfHeight = kSolidBlock + 1;
-
-    Sheet &color = sheet(Page::Color);
-    color.size = colorSize;
-    color.image = QImage(colorSize, colorSize, QImage::Format_RGBA8888_Premultiplied);
-}
-
-std::optional<QPoint> TerminalGlyphAtlas::insert(Page page, const QImage &image)
-{
-    Sheet &target = sheet(page);
-    Q_ASSERT(image.depth() == target.image.depth());
-    const int width = image.width();
-    const int height = image.height();
-    if (width + 1 > target.size || height + 1 > target.size) return std::nullopt;
-    if (target.shelfX + width + 1 > target.size) {
-        target.shelfY += target.shelfHeight;
-        target.shelfX = 0;
-        target.shelfHeight = 0;
-    }
-    if (target.shelfY + height + 1 > target.size) return std::nullopt;
-    const QPoint position(target.shelfX, target.shelfY);
-    // 1px transparent gutter prevents bilinear bleed between neighbors.
-    target.shelfX += width + 1;
-    target.shelfHeight = std::max(target.shelfHeight, height + 1);
-
-    QMutexLocker lock(&m_mutex);
-    const QRect placed(position, QSize(width + 1, height + 1));
-    for (; target.cleared <= placed.bottom(); ++target.cleared) {
-        std::memset(target.image.scanLine(target.cleared), 0, size_t(target.image.bytesPerLine()));
-    }
-    const int depth = target.image.depth() / 8;
-    for (int y = 0; y < height; ++y) {
-        std::memcpy(target.image.scanLine(position.y() + y) + position.x() * depth, image.constScanLine(y),
-                    size_t(width) * depth);
-    }
-    target.log.push_back({++target.revision, placed});
-    if (target.log.size() > kLogLimit) target.log.remove(0, kLogLimit / 2);
-    return position;
-}
-
-QImage TerminalGlyphAtlas::copy(Page page, const QRect &rect) const
-{
-    return sheet(page).image.copy(rect);
-}
-
-qreal TerminalGlyphAtlas::usage(Page page) const
-{
-    const Sheet &target = sheet(page);
-    return qreal(target.shelfY + target.shelfHeight) / target.size;
-}
-
-QVector<TerminalGlyphAtlas::Upload> TerminalGlyphAtlas::takeUploads(Page page, quint64 &revision) const
-{
-    QMutexLocker lock(&m_mutex);
-    const Sheet &source = sheet(page);
-    QVector<Upload> uploads;
-    if (revision >= source.revision) return uploads;
-    if (revision == 0 || source.log.isEmpty() || source.log.constFirst().revision > revision + 1) {
-        if (source.cleared > 0) uploads.push_back({QPoint(), source.image.copy(0, 0, source.size, source.cleared)});
-    } else {
-        for (const Placed &placed : source.log) {
-            if (placed.revision > revision) uploads.push_back({placed.rect.topLeft(), source.image.copy(placed.rect)});
-        }
-    }
-    revision = source.revision;
-    return uploads;
-}
 
 TerminalGlyphCache::TerminalGlyphCache() = default;
 
@@ -208,11 +210,22 @@ void TerminalGlyphCache::setFonts(const TerminalFontSet &fonts)
     }
     m_fonts = fonts;
     m_rasterizer.emplace(fonts);
-    m_atlas = std::make_shared<TerminalGlyphAtlas>(kFirstMask, kFirstColor);
+    m_atlas = std::make_shared<GlyphAtlas>(kFirstMask, kFirstColor);
+    for (auto &row : m_ascii) {
+        for (AsciiEntry &slot : row) slot = {};
+    }
+    m_codepoints.clear();
     m_glyphs.clear();
     m_chrome.clear();
     m_fontTable.clear();
+    m_fontTable.reserve(TerminalFontSet::kStyleVariantCount);
+    for (int variant = 0; variant < TerminalFontSet::kStyleVariantCount; ++variant) {
+        m_fontTable.push_back(m_fonts.styleFont(variant));
+    }
     m_lastFont = -1;
+    const qreal dpr = m_fonts.devicePixelRatio();
+    m_singleColumnWidthPx = m_rasterizer->deviceWidth(TerminalGlyphGeometry::snap(m_fonts.cellWidth(), dpr));
+    m_doubleColumnWidthPx = m_rasterizer->deviceWidth(TerminalGlyphGeometry::snap(2.0 * m_fonts.cellWidth(), dpr));
 }
 
 int TerminalGlyphCache::fontIndex(const QFont &font)
@@ -227,7 +240,119 @@ int TerminalGlyphCache::fontIndex(const QFont &font)
 
 TerminalGlyphCache::GlyphKey TerminalGlyphCache::keyFor(const TerminalGlyphCell &cell)
 {
-    return {cell.text, fontIndex(cell.font), m_rasterizer->deviceWidth(cell)};
+    const int font = cell.styleVariant >= 0 && cell.styleVariant < TerminalFontSet::kStyleVariantCount
+        ? cell.styleVariant
+        : fontIndex(cell.font);
+    return {cell.text, font, m_rasterizer->deviceWidth(cell)};
+}
+
+void TerminalGlyphCache::preload(const QVector<Line> &lines, const QVector<qsizetype> &batchRows)
+{
+    struct Miss {
+        enum class Kind : quint8 { Ascii, Codepoint, Text };
+        Kind kind = Kind::Ascii;
+        char32_t cp = 0;
+        int styleVariant = 0;
+        int widthPx = 0;
+        int columns = 1;
+        GlyphKey textKey;
+        TerminalGlyphCell textCell;
+        TerminalGlyphRasterizer::PreparedGlyph prepared;
+    };
+
+    std::vector<Miss> misses;
+    std::array<std::array<bool, kAsciiCacheSize>, TerminalFontSet::kStyleVariantCount> seenAscii{};
+    QSet<CodepointKey> seenCodepoints;
+    QSet<GlyphKey> seenText;
+
+    const qreal cellWidth = m_fonts.cellWidth();
+    const qreal cellHeight = m_fonts.cellHeight();
+    const qreal dpr = m_fonts.devicePixelRatio();
+
+    for (const qsizetype rowIndex : batchRows) {
+        const Line &line = lines.at(rowIndex);
+        for (int column = 0; column < line.cells.size(); ++column) {
+            const Cell &cell = line.cells.at(column);
+            if (cell.continuation() || cell.isEmptyText() || cell.style.conceal()) continue;
+            const int variant = TerminalFontSet::styleVariantIndex(cell.style);
+            const int span = std::max(1, cell.width());
+
+            if (cell.isSingleCodepoint()) {
+                const char32_t cp = cell.codepoint();
+                if (cp >= kPrintableAsciiFirst && cp <= kPrintableAsciiLast && span == 1) {
+                    if (m_ascii[size_t(variant)][size_t(cp)].valid || seenAscii[size_t(variant)][size_t(cp)]) continue;
+                    seenAscii[size_t(variant)][size_t(cp)] = true;
+                    Miss miss;
+                    miss.kind = Miss::Kind::Ascii;
+                    miss.cp = cp;
+                    miss.styleVariant = variant;
+                    miss.widthPx = m_singleColumnWidthPx;
+                    miss.columns = 1;
+                    misses.push_back(std::move(miss));
+                    continue;
+                }
+                if (isCustomChromeCodepoint(cp)) continue;
+                const int widthPx = span == 1 ? m_singleColumnWidthPx
+                    : span == 2               ? m_doubleColumnWidthPx
+                                : m_rasterizer->deviceWidth(TerminalGlyphGeometry::snap(span * cellWidth, dpr));
+                const CodepointKey key{cp, variant, widthPx};
+                if (m_codepoints.contains(key) || seenCodepoints.contains(key)) continue;
+                seenCodepoints.insert(key);
+                Miss miss;
+                miss.kind = Miss::Kind::Codepoint;
+                miss.cp = cp;
+                miss.styleVariant = variant;
+                miss.widthPx = widthPx;
+                miss.columns = span;
+                misses.push_back(std::move(miss));
+                continue;
+            }
+
+            const QString cellText = line.cellText(column);
+            if (TerminalBoxDrawing::supports(cellText) || TerminalBlockElements::supports(cellText)
+                || TerminalBraille::supports(cellText)) {
+                continue;
+            }
+            const qreal spanWidth = TerminalGlyphGeometry::snap(span * cellWidth, dpr);
+            TerminalGlyphCell glyphCell{TerminalFontSet::drawableText(cellText), m_fonts.styleFont(variant),
+                                        QRectF(0, 0, spanWidth, cellHeight), span, variant};
+            GlyphKey key = keyFor(glyphCell);
+            if (m_glyphs.contains(key) || seenText.contains(key)) continue;
+            seenText.insert(key);
+            Miss miss;
+            miss.kind = Miss::Kind::Text;
+            miss.textKey = std::move(key);
+            miss.textCell = std::move(glyphCell);
+            misses.push_back(std::move(miss));
+        }
+    }
+
+    if (qsizetype(misses.size()) < kGlyphsPerHelper * 2) return;
+
+    std::vector<size_t> sdfJobs;
+    sdfJobs.reserve(misses.size());
+    for (size_t index = 0; index < misses.size(); ++index) {
+        Miss &miss = misses[index];
+        miss.prepared = miss.kind == Miss::Kind::Text
+            ? m_rasterizer->prepareText(miss.textCell)
+            : m_rasterizer->prepareCodepoint(miss.cp, miss.styleVariant, miss.widthPx, miss.columns);
+        if (miss.prepared.outline.isValid()) {
+            sdfJobs.push_back(index);
+        }
+    }
+    rasterizePreparedOutlines(misses, sdfJobs);
+
+    for (Miss &miss : misses) {
+        Entry entry = place(std::move(miss.prepared.raster));
+        entry.lastUse = ++m_clock;
+        if (miss.kind == Miss::Kind::Ascii) {
+            m_ascii[size_t(miss.styleVariant)][size_t(miss.cp)] = {true, std::move(entry)};
+        } else if (miss.kind == Miss::Kind::Codepoint) {
+            m_codepoints.insert({miss.cp, miss.styleVariant, miss.widthPx}, std::move(entry));
+        } else {
+            m_glyphs.insert(miss.textKey, std::move(entry));
+        }
+    }
 }
 
 void TerminalGlyphCache::load(const QVector<TerminalGlyphCell> &cells)
@@ -235,7 +360,7 @@ void TerminalGlyphCache::load(const QVector<TerminalGlyphCell> &cells)
     struct Miss {
         GlyphKey key;
         const TerminalGlyphCell *cell = nullptr;
-        TerminalGlyphRaster raster;
+        TerminalGlyphRasterizer::PreparedGlyph prepared;
     };
     std::vector<Miss> misses;
     QSet<GlyphKey> seen;
@@ -245,39 +370,55 @@ void TerminalGlyphCache::load(const QVector<TerminalGlyphCell> &cells)
         seen.insert(key);
         misses.push_back({std::move(key), &cell, {}});
     }
-    const int helpers = int(std::min<qsizetype>(kMostHelpers, qsizetype(misses.size()) / kGlyphsPerHelper - 1));
-    if (helpers <= 0) return;
-    QThreadPool *pool = sharedHelperPool();
+    if (qsizetype(misses.size()) < kGlyphsPerHelper * 2) return;
 
-    std::atomic<size_t> next{0};
-    const auto rasterize = [&misses, &next](TerminalGlyphRasterizer &rasterizer) {
-        for (size_t index; (index = next.fetch_add(1, std::memory_order_relaxed)) < misses.size();) {
-            misses[index].raster = rasterizer.text(*misses[index].cell);
+    std::vector<size_t> sdfJobs;
+    sdfJobs.reserve(misses.size());
+    for (size_t index = 0; index < misses.size(); ++index) {
+        misses[index].prepared = m_rasterizer->prepareText(*misses[index].cell);
+        if (misses[index].prepared.outline.isValid()) {
+            sdfJobs.push_back(index);
         }
-    };
-    QSemaphore finished;
-    int started = 0;
-    for (; started < helpers; ++started) {
-        const bool running = pool->tryStart([this, &rasterize, &finished]() {
-            {
-                TerminalGlyphRasterizer rasterizer(m_fonts);
-                rasterize(rasterizer);
-            }
-            finished.release();
-        });
-        if (!running) break;
     }
-    rasterize(*m_rasterizer);
-    finished.acquire(started);
+    rasterizePreparedOutlines(misses, sdfJobs);
 
     for (Miss &miss : misses) {
-        Entry entry = place(std::move(miss.raster));
+        Entry entry = place(std::move(miss.prepared.raster));
         entry.lastUse = ++m_clock;
         m_glyphs.insert(miss.key, entry);
     }
 }
 
-const TerminalGlyph &TerminalGlyphCache::glyph(const TerminalGlyphCell &cell)
+const span::graphics::GlyphMetrics &TerminalGlyphCache::asciiGlyph(char32_t cp, int styleVariant)
+{
+    if (cp >= char32_t(kAsciiCacheSize)) return codepointGlyph(cp, styleVariant, QRectF(), 1);
+    const int variant = std::clamp(styleVariant, 0, TerminalFontSet::kStyleVariantCount - 1);
+    AsciiEntry &slot = m_ascii[size_t(variant)][size_t(cp)];
+    if (!slot.valid) {
+        slot.entry = place(m_rasterizer->codepoint(cp, variant, m_singleColumnWidthPx, 1));
+        slot.valid = true;
+    }
+    slot.entry.lastUse = ++m_clock;
+    return slot.entry.glyph;
+}
+
+const span::graphics::GlyphMetrics &TerminalGlyphCache::codepointGlyph(char32_t cp, int styleVariant,
+                                                                       const QRectF &cell, int columns)
+{
+    const int variant = std::clamp(styleVariant, 0, TerminalFontSet::kStyleVariantCount - 1);
+    const int widthPx = columns == 1 ? m_singleColumnWidthPx
+        : columns == 2               ? m_doubleColumnWidthPx
+                                     : m_rasterizer->deviceWidth(cell.width());
+    const CodepointKey key{cp, variant, widthPx};
+    auto found = m_codepoints.find(key);
+    if (found == m_codepoints.end()) {
+        found = m_codepoints.insert(key, place(m_rasterizer->codepoint(cp, variant, widthPx, columns)));
+    }
+    found->lastUse = ++m_clock;
+    return found->glyph;
+}
+
+const span::graphics::GlyphMetrics &TerminalGlyphCache::glyph(const TerminalGlyphCell &cell)
 {
     const GlyphKey key = keyFor(cell);
     auto found = m_glyphs.find(key);
@@ -286,7 +427,7 @@ const TerminalGlyph &TerminalGlyphCache::glyph(const TerminalGlyphCell &cell)
     return found->glyph;
 }
 
-const TerminalGlyph &TerminalGlyphCache::chrome(const TerminalCustomGlyph &glyph)
+const span::graphics::GlyphMetrics &TerminalGlyphCache::chrome(const TerminalCustomGlyph &glyph)
 {
     const std::pair<QString, int> key{glyph.text, int(std::lround(glyph.cell.width() * m_fonts.devicePixelRatio()))};
     auto found = m_chrome.find(key);
@@ -295,7 +436,7 @@ const TerminalGlyph &TerminalGlyphCache::chrome(const TerminalCustomGlyph &glyph
     return found->glyph;
 }
 
-TerminalGlyphCache::Entry TerminalGlyphCache::place(TerminalGlyphRaster raster)
+TerminalGlyphCache::Entry TerminalGlyphCache::place(span::graphics::GlyphRaster raster)
 {
     Entry entry{raster.glyph, QRect(), 0};
     if (raster.image.isNull()) return entry;
@@ -316,14 +457,22 @@ TerminalGlyphCache::Entry TerminalGlyphCache::place(TerminalGlyphRaster raster)
 
 void TerminalGlyphCache::replaceAtlas(Page full)
 {
-    const std::shared_ptr<const TerminalGlyphAtlas> old = m_atlas;
+    const std::shared_ptr<const GlyphAtlas> old = m_atlas;
     const auto grown = [&](Page page, int largest) {
         const int size = old->size(page);
         return page == full ? std::min(largest, size * 2) : size;
     };
-    m_atlas = std::make_shared<TerminalGlyphAtlas>(grown(Page::Mask, kLargestMask), grown(Page::Color, kLargestColor));
+    m_atlas = std::make_shared<GlyphAtlas>(grown(Page::Mask, kLargestMask), grown(Page::Color, kLargestColor));
 
     std::vector<Entry *> placed;
+    for (auto &row : m_ascii) {
+        for (AsciiEntry &slot : row) {
+            if (slot.valid && !slot.entry.slot.isNull()) placed.push_back(&slot.entry);
+        }
+    }
+    for (Entry &entry : m_codepoints) {
+        if (!entry.slot.isNull()) placed.push_back(&entry);
+    }
     for (Entry &entry : m_glyphs) {
         if (!entry.slot.isNull()) placed.push_back(&entry);
     }
@@ -352,6 +501,12 @@ void TerminalGlyphCache::replaceAtlas(Page full)
         entry->glyph.texels.translate(*position - entry->slot.topLeft());
         entry->slot.moveTopLeft(*position);
     }
+    for (auto &row : m_ascii) {
+        for (AsciiEntry &slot : row) {
+            if (slot.valid && slot.entry.lastUse == 0) slot = {};
+        }
+    }
+    m_codepoints.removeIf([](QHash<CodepointKey, Entry>::iterator it) { return it->lastUse == 0; });
     m_glyphs.removeIf([](QHash<GlyphKey, Entry>::iterator it) { return it->lastUse == 0; });
     m_chrome.removeIf([](QHash<std::pair<QString, int>, Entry>::iterator it) { return it->lastUse == 0; });
 }

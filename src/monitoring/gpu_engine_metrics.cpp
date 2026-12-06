@@ -1,21 +1,26 @@
 #include "monitoring/gpu_engine_metrics.h"
 
-#include <QString>
+#include <QLatin1StringView>
 #include <limits>
+
+namespace {
+
+constexpr QLatin1StringView kPidPrefix("pid_");
+
+} // namespace
 
 quint32 parseGpuEnginePid(QStringView instanceName)
 {
-    const QString text = instanceName.toString();
-    const qsizetype at = text.indexOf(QLatin1String("pid_"), 0, Qt::CaseInsensitive);
+    const qsizetype at = instanceName.indexOf(kPidPrefix, 0, Qt::CaseInsensitive);
     if (at < 0) {
         return 0;
     }
 
-    qsizetype i = at + 4;
+    qsizetype i = at + kPidPrefix.size();
     quint64 pid = 0;
     bool any = false;
-    while (i < text.size()) {
-        const ushort ch = text.at(i).unicode();
+    while (i < instanceName.size()) {
+        const ushort ch = instanceName.at(i).unicode();
         if (ch < '0' || ch > '9') {
             break;
         }

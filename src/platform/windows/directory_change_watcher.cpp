@@ -12,8 +12,8 @@ namespace span::platform {
 namespace {
 // 64 KiB max for network shares; overflow arrives as empty path list.
 constexpr DWORD kBufferBytes = 64 * 1024;
-constexpr DWORD kNotifyFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE
-    | FILE_NOTIFY_CHANGE_LAST_WRITE;
+constexpr DWORD kNamesOnlyFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+constexpr DWORD kContentAndNamesFilter = kNamesOnlyFilter | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
 } // namespace
 
 struct DirectoryChangeWatcher::Impl {
@@ -23,6 +23,7 @@ struct DirectoryChangeWatcher::Impl {
     // FILE_NOTIFY_INFORMATION requires DWORD alignment.
     std::vector<DWORD> buffer = std::vector<DWORD>(kBufferBytes / sizeof(DWORD));
     QWinEventNotifier notifier;
+    DWORD notifyFilter = kContentAndNamesFilter;
     bool readPending = false;
 
     bool startRead();
@@ -45,10 +46,11 @@ DirectoryChangeWatcher::~DirectoryChangeWatcher()
     stop();
 }
 
-bool DirectoryChangeWatcher::watch(const QString &root)
+bool DirectoryChangeWatcher::watch(const QString &root, WatchScope scope)
 {
     stop();
     if (root.isEmpty()) return false;
+    m_impl->notifyFilter = scope == WatchScope::NamesOnly ? kNamesOnlyFilter : kContentAndNamesFilter;
     const std::wstring path = QDir::toNativeSeparators(root).toStdWString();
     m_impl->directory =
         CreateFileW(path.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -99,8 +101,8 @@ bool DirectoryChangeWatcher::Impl::startRead()
     ResetEvent(event);
     overlapped = {};
     overlapped.hEvent = event;
-    readPending = ReadDirectoryChangesW(directory, buffer.data(), kBufferBytes, TRUE, kNotifyFilter, nullptr,
-                                        &overlapped, nullptr)
+    readPending =
+        ReadDirectoryChangesW(directory, buffer.data(), kBufferBytes, TRUE, notifyFilter, nullptr, &overlapped, nullptr)
         != FALSE;
     return readPending;
 }

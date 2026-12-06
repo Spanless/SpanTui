@@ -91,7 +91,7 @@ SettingsSection {
         if (result.ok) {
             root.setError(id, "")
         } else {
-            root.setError(id, Shortcuts.nativeMenuBar
+            root.setError(id, Shortcuts.commandKey
                           ? qsTr("Use Command or Option with a key, or a function key.")
                           : qsTr("Use Ctrl or Alt with a key, or a function key."))
         }
@@ -181,7 +181,7 @@ SettingsSection {
 
     Repeater {
         model: [
-            { keys: Shortcuts.nativeMenuBar ? "⌃C" : "Ctrl+C", title: qsTr("Terminal: copy or interrupt"),
+            { keys: Shortcuts.commandKey ? "⌃C" : "Ctrl+C", title: qsTr("Terminal: copy or interrupt"),
               description: qsTr("Copies when text is selected; otherwise sends an interrupt to the running program.") },
             { keys: "Enter / Shift+Enter", title: qsTr("Find bar: next / previous match"),
               description: qsTr("Moves between matches while the find field has focus.") },

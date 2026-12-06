@@ -43,6 +43,7 @@ namespace {
 
 constexpr qsizetype kMaximumPendingWriteBytes = 1024 * 1024;
 constexpr qsizetype kReadChunkBytes = 64 * 1024;
+constexpr qsizetype kMaxReadBytesPerTurn = 128 * 1024;
 constexpr auto kHangupGrace = std::chrono::milliseconds(250);
 constexpr auto kWorkerThreadReapPollInterval = std::chrono::milliseconds(5);
 constexpr uintptr_t kWakeEventIdent = 1;
@@ -204,6 +205,7 @@ struct PtySession {
     MacPtyProcess::ExitCallback exitCallback;
     std::atomic_bool running = false;
     bool readOpen = true;
+    bool readPaused = false;
 
     // Lock order: reapMutex -> mutex -> masterMutex -> multiplexer::mutex.
     std::mutex reapMutex;
@@ -275,11 +277,30 @@ struct PtySession {
         if (newlyReaped) exitedChanged.notify_all();
     }
 
+    bool isReadOpen()
+    {
+        const std::lock_guard<std::mutex> lock(masterMutex);
+        return readOpen;
+    }
+
+    bool isReadPaused()
+    {
+        const std::lock_guard<std::mutex> lock(masterMutex);
+        return readPaused;
+    }
+
+    void markReadClosed()
+    {
+        const std::lock_guard<std::mutex> lock(masterMutex);
+        readOpen = false;
+    }
+
     // mutex held; arms EVFILT_WRITE only on EAGAIN.
     void pumpWrites();
 
-    bool readOutput(std::vector<char> &buffer, bool *more)
+    bool readOutput(std::vector<char> &buffer, bool *more, qsizetype *bytesRead = nullptr)
     {
+        if (bytesRead) *bytesRead = 0;
         {
             const std::lock_guard<std::mutex> lock(mutex);
             if (stopping) {
@@ -315,6 +336,7 @@ struct PtySession {
             }
         }
 
+        if (bytesRead) *bytesRead = filled;
         if (filled > 0) {
             MacPtyProcess::OutputCallback callback;
             {
@@ -466,9 +488,26 @@ public:
         wakeLocked();
     }
 
+    void setMasterReadEnabled(PtySession *session, bool enabled) const
+    {
+        const std::lock_guard<std::mutex> masterLock(session->masterMutex);
+        const bool paused = !enabled;
+        if (session->readPaused == paused) return;
+        session->readPaused = paused;
+        const int masterFd = session->master;
+        if (masterFd < 0 || !session->readOpen) return;
+        const int fd = kq.load(std::memory_order_acquire);
+        if (fd < 0) return;
+        struct kevent ev{};
+        EV_SET(&ev, uintptr_t(masterFd), EVFILT_READ, enabled ? EV_ENABLE : EV_DISABLE, 0, 0,
+               reinterpret_cast<void *>(session->sessionId));
+        while (kevent(fd, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
+    }
+
     void deleteMasterRead(PtySession *session) const
     {
         const std::lock_guard<std::mutex> masterLock(session->masterMutex);
+        session->readOpen = false;
         const int masterFd = session->master;
         if (masterFd < 0) return;
         deleteFilter(uintptr_t(masterFd), EVFILT_READ);
@@ -477,6 +516,7 @@ public:
     void unregisterMaster(PtySession *session)
     {
         const std::lock_guard<std::mutex> masterLock(session->masterMutex);
+        session->readOpen = false;
         const int masterFd = session->master;
         if (masterFd < 0) return;
         const std::lock_guard<std::mutex> lock(mutex);
@@ -591,14 +631,22 @@ private:
 
     void handleReadable(const std::shared_ptr<PtySession> &session, std::vector<char> &buffer, uint16_t flags)
     {
-        bool more = session->readOpen;
-        while (more && session->readOpen) {
-            session->readOpen = session->readOutput(buffer, &more);
+        bool open = session->isReadOpen();
+        if (!open) return;
+        bool paused = session->isReadPaused();
+        bool more = !paused;
+        qsizetype totalRead = 0;
+        while (open && more && !paused && totalRead < kMaxReadBytesPerTurn) {
+            qsizetype chunkRead = 0;
+            open = session->readOutput(buffer, &more, &chunkRead);
+            totalRead += chunkRead;
+            paused = session->isReadPaused();
         }
-        if ((flags & EV_EOF) && session->readOpen) {
-            session->readOpen = false;
+        // Only close on EV_EOF once drained; capped or paused reads may still hold buffered output.
+        if (open && (flags & EV_EOF) && !more && !paused) {
+            open = false;
         }
-        if (!session->readOpen) {
+        if (!open) {
             deleteMasterRead(session.get());
             const std::lock_guard<std::mutex> lock(session->mutex);
             session->writesClosed = true;
@@ -626,9 +674,19 @@ private:
             status = session->exitStatus;
         }
 
-        bool more = session->readOpen;
-        while (more && session->readOpen) {
-            session->readOpen = session->readOutput(buffer, &more);
+        bool open = session->isReadOpen();
+        bool paused = session->isReadPaused();
+        bool more = open && !paused;
+        qsizetype totalRead = 0;
+        while (open && more && !paused && totalRead < kMaxReadBytesPerTurn) {
+            qsizetype chunkRead = 0;
+            open = session->readOutput(buffer, &more, &chunkRead);
+            totalRead += chunkRead;
+            if (!open) {
+                session->markReadClosed();
+            } else {
+                paused = session->isReadPaused();
+            }
         }
 
         unregisterSession(session.get());
@@ -1025,6 +1083,18 @@ void MacPtyProcess::requestResize(int columns, int rows)
     if (impl->master >= 0 && ioctl(impl->master, TIOCSWINSZ, &size) != 0) {
         qWarning("TIOCSWINSZ(%d x %d) failed: %s", columns, rows, std::strerror(errno));
     }
+}
+
+bool MacPtyProcess::prefersNonBlockingOutput() const
+{
+    return true;
+}
+
+void MacPtyProcess::setReadPaused(bool paused)
+{
+    const auto impl = std::atomic_load(&m_impl);
+    if (!impl || !impl->running) return;
+    multiplexer()->setMasterReadEnabled(impl.get(), !paused);
 }
 
 void MacPtyProcess::stop()

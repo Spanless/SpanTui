@@ -12,55 +12,75 @@ Item {
     readonly property alias interactiveContent: headerRow
 
     property bool dragEnabled: false
-    readonly property bool dragging: headerMouse.dragArmed
+    readonly property bool dragging: dragHandler.active
     readonly property bool hovered: headerMouse.containsMouse
+    readonly property real dragStartDistance: Theme.spaceSm + Theme.thumbInset
 
     property alias leading: leadingHost.data
     default property alias actions: actionHost.data
 
     signal pressed()
-    signal dragBegan(point globalPos)
-    signal dragMoved(point globalPos)
-    signal dragEnded(point globalPos)
+    signal dragStarted(point scenePos, point pressScenePos)
+    signal dragMoved(point scenePos)
+    signal dragReleased(point scenePos)
     signal dragCanceled()
 
-    readonly property int dragThresholdSq: 36   // style-ok: drag arm distance
-
     implicitHeight: Theme.paneHeaderH
+
+    Component.onDestruction: dragHandler.cancelGesture()
 
     MouseArea {
         id: headerMouse
         anchors.fill: parent
         z: Theme.zBelow
         hoverEnabled: true
-        property point pressPos
-        property bool dragArmed: false
-        onPressed: (mouse) => {
-            root.pressed()
-            pressPos = Qt.point(mouse.x, mouse.y)
-            dragArmed = false
-        }
-        onPositionChanged: (mouse) => {
-            if (!pressed || !root.dragEnabled)
+        onPressed: root.pressed()
+    }
+
+    // On the header itself (not a child) so it passively watches presses that tabs and buttons accept,
+    // and takes the pointer over once it travels past the threshold.
+    DragHandler {
+        id: dragHandler
+        property bool live: false
+
+        function cancelGesture(): void {
+            if (!live)
                 return
-            const dx = mouse.x - pressPos.x
-            const dy = mouse.y - pressPos.y
-            if (!dragArmed && (dx * dx + dy * dy) >= root.dragThresholdSq) {
-                dragArmed = true
-                root.dragBegan(mapToGlobal(Qt.point(mouse.x, mouse.y)))
-            } else if (dragArmed) {
-                root.dragMoved(mapToGlobal(Qt.point(mouse.x, mouse.y)))
+            live = false
+            root.dragCanceled()
+        }
+
+        target: null
+        enabled: root.dragEnabled
+        acceptedButtons: Qt.LeftButton
+        dragThreshold: root.dragStartDistance
+        cursorShape: Qt.ClosedHandCursor
+
+        onActiveChanged: {
+            if (active) {
+                live = true
+                root.dragStarted(centroid.scenePosition, centroid.scenePressPosition)
+            } else if (live) {
+                Qt.callLater(() => {
+                    if (!dragHandler.active)
+                        dragHandler.cancelGesture()
+                })
             }
         }
-        onReleased: (mouse) => {
-            if (dragArmed)
-                root.dragEnded(mapToGlobal(Qt.point(mouse.x, mouse.y)))
-            dragArmed = false
+        onCentroidChanged: {
+            if (active && live)
+                root.dragMoved(centroid.scenePosition)
         }
-        onCanceled: {
-            if (dragArmed)
-                root.dragCanceled()
-            dragArmed = false
+        onGrabChanged: (transition, point) => {
+            if (!live || (transition !== PointerDevice.UngrabExclusive
+                          && transition !== PointerDevice.CancelGrabExclusive))
+                return
+            if (transition === PointerDevice.UngrabExclusive && point.state === EventPoint.Released) {
+                live = false
+                root.dragReleased(point.scenePosition)
+            } else {
+                cancelGesture()
+            }
         }
     }
 

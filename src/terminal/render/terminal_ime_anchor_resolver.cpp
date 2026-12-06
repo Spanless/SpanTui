@@ -16,8 +16,9 @@ struct ReverseRunCandidate {
     int column = 0;
 };
 
-QVector<ReverseRunCandidate> singleLogicalCellReverseRuns(const Frame &frame) {
-    QVector<ReverseRunCandidate> candidates;
+std::optional<ReverseRunCandidate> uniqueSingleCellReverseRun(const Frame &frame)
+{
+    std::optional<ReverseRunCandidate> unique;
     for (int row = 0; row < frame.rows && frame.viewportRow + row < frame.lines.size(); ++row) {
         const QVector<Cell> &cells = frame.lines.at(frame.viewportRow + row).cells;
         const int lineColumns = std::min(frame.columns, int(cells.size()));
@@ -50,41 +51,52 @@ QVector<ReverseRunCandidate> singleLogicalCellReverseRuns(const Frame &frame) {
                 column += std::max(1, runCell.width());
             }
             if (logicalCells == 1) {
-                candidates.append({row, runStart});
+                if (unique) return std::nullopt;
+                unique = ReverseRunCandidate{row, runStart};
             }
         }
     }
-    return candidates;
+    return unique;
 }
 
 } // namespace
 
+std::optional<Cursor> TerminalCursorResolver::resolveVisualCursor(const Frame &frame, quint64 frameTransportEpoch,
+                                                                  bool liveViewport)
+{
+    if (!liveViewport || frameTransportEpoch == 0 || !frame.cursor.visible || !cursorIsInside(frame.cursor, frame)) {
+        return std::nullopt;
+    }
+    return frame.cursor;
+}
+
+TerminalImeAnchor TerminalCursorResolver::resolveImeAnchor(const Frame &frame, quint64 frameTransportEpoch,
+                                                           bool liveViewport)
+{
+    if (!liveViewport || frameTransportEpoch == 0 || frame.rows <= 0 || frame.columns <= 0) {
+        return {};
+    }
+    if (frame.cursor.visible) {
+        return cursorIsInside(frame.cursor, frame)
+            ? TerminalImeAnchor{frame.cursor, TerminalImeAnchorSource::ProtocolCursor}
+            : TerminalImeAnchor{};
+    }
+    if (const std::optional<ReverseRunCandidate> candidate = uniqueSingleCellReverseRun(frame)) {
+        Cursor imeCursor = frame.cursor;
+        imeCursor.row = candidate->row;
+        imeCursor.column = candidate->column;
+        return {imeCursor, TerminalImeAnchorSource::ReverseVideoCell};
+    }
+    // Never guess a visible IME anchor from a hidden protocol cursor.
+    return {};
+}
+
 TerminalCursorResolution TerminalCursorResolver::resolve(const Frame &frame, quint64 frameTransportEpoch,
                                                          bool liveViewport)
 {
-    if (!liveViewport || frameTransportEpoch == 0 || !cursorIsInside(frame.cursor, frame)) {
-        return {};
-    }
-
     TerminalCursorResolution result;
-    if (frame.cursor.visible) {
-        result.visualCursor = frame.cursor;
-        result.imeAnchor = {frame.cursor,
-                            TerminalImeAnchorSource::ProtocolCursor};
-        return result;
-    }
-
-    const QVector<ReverseRunCandidate> candidates =
-        singleLogicalCellReverseRuns(frame);
-    if (candidates.size() == 1) {
-        Cursor imeCursor = frame.cursor;
-        imeCursor.row = candidates.first().row;
-        imeCursor.column = candidates.first().column;
-        result.imeAnchor = {imeCursor, TerminalImeAnchorSource::ReverseVideoCell};
-        return result;
-    }
-
-    // Never guess a visible IME anchor from a hidden protocol cursor.
+    result.visualCursor = resolveVisualCursor(frame, frameTransportEpoch, liveViewport);
+    result.imeAnchor = resolveImeAnchor(frame, frameTransportEpoch, liveViewport);
     return result;
 }
 

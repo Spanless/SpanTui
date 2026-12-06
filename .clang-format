@@ -1,5 +1,5 @@
 # C++ formatting. Only the lines a change touches are checked
-# (tools/check-format.ps1); existing code is not reformatted in bulk.
+# (`python dev.py check --only format`); existing code is not reformatted in bulk.
 # The clang-format version CI uses is pinned in tools/toolchain-versions.json.
 BasedOnStyle: LLVM
 IndentWidth: 4

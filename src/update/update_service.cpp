@@ -27,6 +27,7 @@ constexpr int kApiTimeoutMs = 15000;
 constexpr int kDownloadTimeoutMs = 60000;
 constexpr qint64 kChunkBytes = 1024 * 1024;
 constexpr qint64 kProgressUnitBytes = 1024;
+constexpr auto kMacArchivePattern = "SpanTui-%1-macos-arm64.zip";
 
 int progressUnits(qint64 bytes)
 {
@@ -64,7 +65,6 @@ UpdateService::UpdateService(QObject *parent) : QObject(parent) {
     settings.endGroup();
     m_releaseFeedUrl = GitHubRelease::latestReleaseUrl();
     m_imageDirectory = QCoreApplication::applicationDirPath();
-    m_imageKind = InstallerSource::imageKind(m_imageDirectory);
     m_currentVersion = QCoreApplication::applicationVersion();
     m_statusMessage = idleStatus();
 }
@@ -142,8 +142,16 @@ QString UpdateService::imageDirectory() const
 void UpdateService::setImageDirectory(const QString &directory)
 {
     m_imageDirectory = directory;
-    m_imageKind = InstallerSource::imageKind(directory);
+    m_imageKind.reset();
     emit statusChanged();
+}
+
+InstallerSource::ImageKind UpdateService::resolveImageKind() const
+{
+    if (!m_imageKind.has_value()) {
+        m_imageKind = InstallerSource::imageKind(m_imageDirectory);
+    }
+    return *m_imageKind;
 }
 
 bool UpdateService::canCheck() const {
@@ -151,11 +159,7 @@ bool UpdateService::canCheck() const {
 }
 bool UpdateService::canInstall() const
 {
-    return m_imageKind == InstallerSource::ImageKind::Installed;
-}
-bool UpdateService::portable() const
-{
-    return m_imageKind == InstallerSource::ImageKind::Portable;
+    return resolveImageKind() == InstallerSource::ImageKind::Installed;
 }
 bool UpdateService::updateAvailable() const { return m_updateAvailable; }
 bool UpdateService::busy() const { return m_busy; }
@@ -223,8 +227,19 @@ QString UpdateService::idleStatus() const {
 
 QString UpdateService::cannotInstallReason() const
 {
-    return portable() ? tr("Portable copies update by hand: unpack the new package and move the data folder into it.")
-                      : tr("A development build does not install updates.");
+    switch (resolveImageKind()) {
+    case InstallerSource::ImageKind::Installed: return {};
+    case InstallerSource::ImageKind::Portable:
+        return tr("Portable copies update by hand: unpack the new package and move the data folder into it.");
+    case InstallerSource::ImageKind::ReleaseBundle:
+        return tr("macOS copies update by hand: download %1 from the release page and replace SpanTui.app with the "
+                  "app inside it. Your data stays in %2.")
+            .arg(QString::fromLatin1(kMacArchivePattern)
+                     .arg(m_availableVersion.isEmpty() ? QStringLiteral("<version>") : m_availableVersion),
+                 QDir::toNativeSeparators(span::core::ProductPaths::root()));
+    case InstallerSource::ImageKind::Development: break;
+    }
+    return tr("A development build does not install updates.");
 }
 
 void UpdateService::retranslate() {
@@ -424,6 +439,9 @@ bool UpdateService::applyAndRestart() {
     m_stagedInstaller =
         QDir(directory).filePath(remote ? m_release.assetName : QFileInfo(m_localProbe.installer).fileName());
     m_stagedSha256 = remote ? m_release.assetSha256 : m_localProbe.sha256;
+    m_computedSha256.clear();
+    m_copyComputedSha256.reset();
+    m_downloadHash.reset();
     m_applySteps = {remote ? ApplyStep::Download : ApplyStep::Copy};
     if (!m_stagedSha256.isEmpty()) {
         m_applySteps.append(ApplyStep::Verify);
@@ -458,10 +476,21 @@ void UpdateService::beginStep(quint64 generation, int index)
     switch (step) {
     case ApplyStep::Download: downloadRelease(generation); break;
     case ApplyStep::Copy:
+        m_copyComputedSha256 = m_stagedSha256.isEmpty() ? nullptr : std::make_shared<QString>();
         watchStep(generation,
-                  QtConcurrent::run(&UpdateService::copyInstaller, m_localProbe.installer, m_stagedInstaller));
+                  QtConcurrent::run(&UpdateService::copyInstaller, m_localProbe.installer, m_stagedInstaller,
+                                    m_copyComputedSha256));
         break;
     case ApplyStep::Verify:
+        if (!m_computedSha256.isEmpty()) {
+            if (m_computedSha256.compare(m_stagedSha256, Qt::CaseInsensitive) != 0) {
+                QFile::remove(m_stagedInstaller);
+                failApply(tr("The installer does not match the digest its source lists."));
+                return;
+            }
+            finishStep(generation);
+            return;
+        }
         watchStep(generation, QtConcurrent::run(&UpdateService::verifyInstaller, m_stagedInstaller, m_stagedSha256));
         break;
     case ApplyStep::Launch:
@@ -474,6 +503,11 @@ void UpdateService::beginStep(quint64 generation, int index)
 
 void UpdateService::finishStep(quint64 generation)
 {
+    if (m_applyStep >= 0 && m_applyStep < m_applySteps.size() && m_applySteps.at(m_applyStep) == ApplyStep::Copy
+        && m_copyComputedSha256) {
+        m_computedSha256 = *m_copyComputedSha256;
+        m_copyComputedSha256.reset();
+    }
     if (m_applyStep + 1 < m_applySteps.size()) {
         beginStep(generation, m_applyStep + 1);
         return;
@@ -555,6 +589,8 @@ void UpdateService::downloadRelease(quint64 generation)
         failApply(tr("Could not download the update: %1").arg(error));
         return;
     }
+    m_downloadHash =
+        m_stagedSha256.isEmpty() ? nullptr : std::make_unique<QCryptographicHash>(QCryptographicHash::Sha256);
 
     QNetworkRequest request(m_release.assetUrl);
     request.setHeader(QNetworkRequest::UserAgentHeader, userAgent());
@@ -565,8 +601,14 @@ void UpdateService::downloadRelease(quint64 generation)
     connect(reply, &QNetworkReply::readyRead, this, [this, reply, generation]() {
         if (generation != m_generation || !m_download)
             return;
-        if (m_download->write(reply->readAll()) < 0)
+        const QByteArray chunk = reply->readAll();
+        if (m_download->write(chunk) < 0) {
             reply->abort();
+            return;
+        }
+        if (m_downloadHash && !chunk.isEmpty()) {
+            m_downloadHash->addData(chunk);
+        }
     });
     connect(reply, &QNetworkReply::downloadProgress, this, [this, generation](qint64 received, qint64 total) {
         if (generation == m_generation) reportStepBytes(received, total);
@@ -576,8 +618,12 @@ void UpdateService::downloadRelease(quint64 generation)
         if (generation != m_generation || !m_download)
             return;
         m_reply = nullptr;
-        if (reply->error() == QNetworkReply::NoError && m_download->error() == QFileDevice::NoError)
-            m_download->write(reply->readAll());
+        if (reply->error() == QNetworkReply::NoError && m_download->error() == QFileDevice::NoError) {
+            const QByteArray tail = reply->readAll();
+            if (m_download->write(tail) >= 0 && m_downloadHash && !tail.isEmpty()) {
+                m_downloadHash->addData(tail);
+            }
+        }
         if (m_download->error() != QFileDevice::NoError
             || reply->error() != QNetworkReply::NoError || !m_download->commit()) {
             const QString error = m_download->error() != QFileDevice::NoError
@@ -585,8 +631,13 @@ void UpdateService::downloadRelease(quint64 generation)
                 : reply->errorString();
             m_download->cancelWriting();
             m_download.reset();
+            m_downloadHash.reset();
             failApply(tr("Could not download the update: %1").arg(error));
             return;
+        }
+        if (m_downloadHash) {
+            m_computedSha256 = QString::fromLatin1(m_downloadHash->result().toHex());
+            m_downloadHash.reset();
         }
         m_download.reset();
         finishStep(generation);
@@ -607,7 +658,8 @@ QStringList UpdateService::installerArguments() const
     };
 }
 
-void UpdateService::copyInstaller(QPromise<QString> &promise, const QString &source, const QString &target)
+void UpdateService::copyInstaller(QPromise<QString> &promise, const QString &source, const QString &target,
+                                  const std::shared_ptr<QString> &computedSha256)
 {
     const QString failure =
         tr("Could not copy the installer %1 into the update folder.").arg(QDir::toNativeSeparators(source));
@@ -618,6 +670,7 @@ void UpdateService::copyInstaller(QPromise<QString> &promise, const QString &sou
         return;
     }
     promise.setProgressRange(0, progressUnits(input.size()));
+    QCryptographicHash hash(QCryptographicHash::Sha256);
     QByteArray buffer(kChunkBytes, Qt::Uninitialized);
     qint64 copied = 0;
     while (!promise.isCanceled()) {
@@ -627,8 +680,18 @@ void UpdateService::copyInstaller(QPromise<QString> &promise, const QString &sou
             return;
         }
         if (read == 0) {
-            promise.addResult(output.commit() ? QString() : failure);
+            if (!output.commit()) {
+                promise.addResult(failure);
+                return;
+            }
+            if (computedSha256) {
+                *computedSha256 = QString::fromLatin1(hash.result().toHex());
+            }
+            promise.addResult(QString());
             return;
+        }
+        if (computedSha256) {
+            hash.addData(QByteArrayView(buffer.constData(), read));
         }
         copied += read;
         promise.setProgressValue(progressUnits(copied));
@@ -701,6 +764,9 @@ void UpdateService::failApply(const QString &message) {
     m_reportsProgress = false;
     m_applyError = message;
     m_applyJob = {};
+    m_downloadHash.reset();
+    m_copyComputedSha256.reset();
+    m_computedSha256.clear();
     setStatus(message, true);
     emit applyProgressChanged();
     emit updateFailed(message);

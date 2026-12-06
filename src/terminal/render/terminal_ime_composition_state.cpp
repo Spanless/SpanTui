@@ -1,5 +1,7 @@
 #include "terminal/render/terminal_ime_composition_state.h"
 
+#include "graphics/unicode_text.h"
+
 #include <QTextFormat>
 #include <QTextLine>
 #include <QTextOption>
@@ -10,16 +12,6 @@
 namespace span::terminal {
 
 namespace {
-
-int clampCursorBoundary(const QString &text, int position) {
-    int result = std::clamp(position, 0, int(text.size()));
-    if (result > 0 && result < text.size()
-        && text.at(result - 1).isHighSurrogate()
-        && text.at(result).isLowSurrogate()) {
-        ++result;
-    }
-    return result;
-}
 
 QTextCharFormat charFormatFrom(const QVariant &value) {
     const QTextFormat textFormat = value.value<QTextFormat>();
@@ -69,7 +61,7 @@ void TerminalImeCompositionState::update(
 
     for (const QInputMethodEvent::Attribute &attribute : attributes) {
         if (attribute.type == QInputMethodEvent::Cursor) {
-            m_cursorPosition = clampCursorBoundary(preedit, attribute.start);
+            m_cursorPosition = span::graphics::unicode::clampSurrogateBoundary(preedit, attribute.start);
             m_cursorVisible = attribute.length != 0;
             const QColor color = attribute.value.value<QColor>();
             if (color.isValid()) {
@@ -201,8 +193,7 @@ TerminalImeLayoutMetrics TerminalImeCompositionState::layoutMetrics(
         line.setLineWidth(std::numeric_limits<qreal>::max());
         line.setPosition(QPointF());
         result.textWidth = line.naturalTextWidth();
-        result.cursorX = line.cursorToX(clampCursorBoundary(m_preedit,
-                                                            m_cursorPosition));
+        result.cursorX = line.cursorToX(span::graphics::unicode::clampSurrogateBoundary(m_preedit, m_cursorPosition));
     }
     layout.endLayout();
     return result;

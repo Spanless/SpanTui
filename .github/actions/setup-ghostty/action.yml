@@ -1,0 +1,52 @@
+name: Set up macOS libghostty-vt
+description: Restore or build (with pinned Zig) the aarch64-macos libghostty-vt static library.
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned Zig version and Ghostty commit
+      id: ver
+      shell: bash
+      run: |
+        zig=$(jq -r .zig tools/toolchain-versions.json)
+        commit=$(grep -oE '[0-9a-f]{40}' docs/legal/libghostty-vt.md | head -1)
+        [ -n "$commit" ] || { echo '::error::No libghostty-vt commit in docs/legal/libghostty-vt.md'; exit 1; }
+        echo "zig=$zig" >> "$GITHUB_OUTPUT"
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+        echo "dir=$RUNNER_TEMP/libghostty-vt" >> "$GITHUB_OUTPUT"
+
+    - name: Restore libghostty-vt
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.ver.outputs.dir }}
+        key: libghostty-vt-aarch64-macos-${{ steps.ver.outputs.commit }}-zig${{ steps.ver.outputs.zig }}
+
+    - name: Set up Zig
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: ${{ steps.ver.outputs.zig }}
+        use-cache: false
+
+    - name: Build libghostty-vt
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        OUT: ${{ steps.ver.outputs.dir }}
+      run: |
+        python3 dev.py vendor ghostty-macos --out "$OUT"
+        diff -rq "$OUT/include/ghostty" src/terminal/vendor/libghostty-vt/include/ghostty ||
+          echo '::warning::Built libghostty-vt headers differ from src/terminal/vendor/libghostty-vt/include'
+
+    - name: Save libghostty-vt
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.ver.outputs.dir }}
+        key: libghostty-vt-aarch64-macos-${{ steps.ver.outputs.commit }}-zig${{ steps.ver.outputs.zig }}
+
+    - name: Export libghostty-vt path
+      shell: bash
+      run: |
+        echo "SPANTUI_LIBGHOSTTY_VT_LIBRARY=${{ steps.ver.outputs.dir }}/lib/libghostty-vt.a" >> "$GITHUB_ENV"

@@ -1,60 +1,110 @@
-# SpanTui
+<div align="center">
+  <img src="assets/brand/spantui.svg" width="64" height="64" alt="SpanTui" />
+  <h1>SpanTui</h1>
+  <p><strong>A native Qt terminal multiplexer for Windows and macOS.</strong></p>
+  <p>
+    <a href="README.zh-CN.md">简体中文</a> ·
+    <a href="#features">Features</a> ·
+    <a href="#install">Install</a> ·
+    <a href="#build-from-source">Build from Source</a> ·
+    <a href="#documentation">Docs</a>
+  </p>
+</div>
 
-[简体中文](README.zh-CN.md)
+---
 
-SpanTui is a native Windows workspace and terminal app built with Qt 6 and QML. It puts project browsing, code and Markdown viewing, Git diffs, SSH remote hosts and ConPTY terminals into one compact window, so you switch windows less.
+SpanTui is a native desktop terminal multiplexer built with **Qt 6**, **C++17**, **QML**, and **libghostty-vt** for **Windows (x64)** and **macOS (Apple Silicon)**. It brings local and SSH terminals, freely rearrangeable split panes, lightweight monochrome code editing, and Git diff review into one quiet, fast window—so you stay in flow instead of juggling windows.
 
 ## Features
 
-- Manage multiple local projects and their file trees.
-- High-performance monochrome code editor and viewer with editing, undo/redo, atomic save, read-only lock, pinned line-number gutter, find, go to line, Git hunk markers and Markdown preview.
-- Git status, commit history graph and side-by-side or unified diffs. Write operations stay in the terminal.
-- Multiple ConPTY terminals in split panes, with scrollback kept for the current run, modern escape-sequence support powered by libghostty-vt (OSC 8 links, Kitty images and keyboard protocol, synchronized output) and a bundled ConPTY.
-- SSH remote hosts: browse remote files over SFTP and open remote terminals, using the system OpenSSH client.
-- Light and dark themes, window materials, colors, fonts, cursor and terminal refresh rate are all configurable.
-- Explorer folder context-menu entry, a standalone single-terminal mode, and in-app updates that run the installer silently (portable copies are told where to download).
-- UI in English and Simplified Chinese.
+### Native Speed & Modern Terminal Engine
+- **Built native, no Electron / WebView**: Qt 6 + C++17 architecture with low memory footprint, responsive scrolling that shifts rendered rows instead of repainting everything, and dedicated terminal-thread input handling.
+- **Powered by `libghostty-vt`**: Modern escape-sequence support including OSC 8 hyperlinks, Kitty graphics (`t=d`), Kitty keyboard & paste protocols (mode 5522, including image paste), and synchronized output.
+- **Platform-native PTY**: Ships with a bundled ConPTY on Windows and uses a single-thread `kqueue` PTY backend on macOS, with per-run scrollback and an inline CPU / memory telemetry strip.
+
+### Fluid Internal Window Layout
+- **Arbitrary split tree**: Split the center stage horizontally or vertically to any depth, and drag pane seams smoothly to rebalance space.
+- **Spatial drag-to-split & swap**: Drag any terminal or editor container onto another pane's edges to split left, right, top, or bottom—or drop onto its center to swap positions directly in place.
+- **Two ways to launch**: Use the full multi-project workspace, or open the standalone single-terminal mode for quick commands (never added to workspace history; closes its shell cleanly on exit).
+
+### Local & Remote SSH / SFTP
+- **Unified sidebar**: Keep multiple local repositories and remote SSH hosts side by side in one workspace.
+- **System OpenSSH + SFTP**: Launch remote terminal sessions with your system OpenSSH client and browse, preview, or transfer remote files over SFTP right in the dock.
+
+### Restrained Daily Workflow
+- **Monochrome code editor & Markdown preview**: Direct editing, undo/redo, atomic save preserving line endings and UTF-8 BOM, external-change reload prompt, read-only lock, pinned line-number gutter, indent guides, find & go-to-line, Git hunk markers, and Markdown preview.
+- **Git graph & full-pane Diff tabs**: Inspect working-tree changes, multi-lane commit history, and inline file diffs in the right dock—or double-click any changed or historical file to open a dedicated side-by-side or unified Diff tab right alongside your editors. Git write operations stay safely in the terminal.
+- **Tuned visual & interaction craft**: Carefully calibrated Dark and Light themes, configurable window materials, palette, font presets, cursor style, and terminal refresh rate; Simplified Chinese and English UI.
 
 ## Requirements
 
-- Windows 10 1809 (build 17763) or later, x64. Windows 11 on ARM64 runs it through x64 emulation.
+| Platform | Minimum Version | Architecture |
+|---|---|---|
+| Windows | Windows 10 1809 (build 17763) or later | x64 *(Windows 11 ARM64 via x64 emulation)* |
+| macOS | macOS 14.4 or later | Apple Silicon (`arm64`) |
 
 ## Install
 
-Download the `SpanTui-<version>-Setup.exe` installer or the portable package from the project's Releases page. The installer needs no administrator rights, with one exception: on Windows 11 the Explorer context-menu option (ticked by default) asks for one approval to trust SpanTui's self-signed publisher certificate. Declining falls back to the classic entry under "Show more options"; unticking the option adds no entry.
+Download release packages from the repository's **Releases** page:
 
-Your project files stay where they are. SpanTui keeps everything it writes (settings, project list, workspace restore state, logs and caches) in one data directory: `%LOCALAPPDATA%\SpanTui` for the installer, or the `data` folder next to `SpanTui.exe` for the portable package (the `portable.txt` file beside it turns that on). Start it with `--data-dir <folder>` to use any other folder. Terminal output is not restored on the next launch. Removing a project from SpanTui never deletes the folder on disk.
+- **Windows**: Download `SpanTui-<version>-Setup.exe` (installer) or the portable zip.
+  - The installer requires no administrator rights, except on Windows 11 where the default-checked Explorer folder context-menu option asks once to trust SpanTui's self-signed publisher certificate (declining falls back to the classic menu under *Show more options*; unticking skips it).
+  - Installed copies update in-app via verified silent installation; portable copies link to the latest release.
+- **macOS (Apple Silicon)**: Download `SpanTui-<version>-macos-arm64.zip`, unzip it, and drag `SpanTui.app` into `/Applications`.
+  - Releases are ad-hoc signed and not notarized by Apple. On first launch, allow the app in **System Settings → Privacy & Security → Open Anyway**, or run:
+    ```bash
+    xattr -dr com.apple.quarantine /Applications/SpanTui.app
+    ```
+  - Updates on macOS are installed manually by replacing `SpanTui.app`.
 
-## Build from source
+### Data Directory & Safety
 
-You need:
+Your project folders stay untouched where they are. SpanTui stores all of its own state (settings, project list, layout restore state, logs, and caches) in a single data directory chosen in this order:
 
-- Qt 6.12.x for MinGW 64-bit, with the Qt Shader Tools and Qt SVG modules
-- MinGW 13.1 64-bit, CMake 3.22 or later, and Ninja (all available in the Qt installer's Tools section)
-- Inno Setup 6 and the Windows SDK, only if you build the installer
+1. `--data-dir <path>` on the command line
+2. `data/` next to `SpanTui.exe` on Windows when `portable.txt` sits beside it
+3. `%LOCALAPPDATA%\SpanTui` (Windows) or `~/Library/Application Support/SpanTui` (macOS)
 
-If Qt is installed in `<drive>:\Qt` (the installer's default `C:\Qt`) or its `qmake`/`cmake` are on `PATH`, the build scripts find it on their own; `dev.bat doctor` shows what they found. Otherwise copy `.env.example` to `.env` and set `SPANTUI_QT_SDK_ROOT` to the Qt install root (or `SPANTUI_QT_ROOT`, `SPANTUI_CMAKE`, `SPANTUI_MINGW_BIN` and `SPANTUI_NINJA_DIR` one by one); environment variables of the same name still win. See [docs/dev.md](docs/dev.md).
+Terminal scrollback is kept only for the current run and is never written to disk. Removing a project from SpanTui never deletes files on disk.
 
-Build trees and packages go to the git-ignored `target\` folder of the checkout; set `SPANTUI_BUILD_ROOT` and `SPANTUI_ARTIFACT_ROOT` in `.env` to put them somewhere else. Development runs, tests and scratch files write only into the git-ignored `.dev\` folder, never into your own `%APPDATA%` or TEMP. `dev.bat clean` deletes it.
+## Build from Source
 
-```cmd
-dev.bat build                    :: incremental debug build -> target\build\SpanTui-test.exe
-start.bat                        :: build, then launch the development build
-dev.bat test -R terminal         :: build and run the tests matching a regex
-package.bat                      :: portable package and installer in target\release\<version>\
-dev.bat clean                    :: delete .dev\ (development data, test scratch)
+### Windows & macOS (Unified `dev.py` CLI)
+
+Prerequisites:
+- **Python 3.10+** (standard library only, zero `pip` dependencies)
+- **Qt 6.12.x** with **Qt Shader Tools** and **Qt SVG**
+- **CMake ≥ 3.22** and **Ninja**
+- **Windows**: **MinGW 13.1** (64-bit); **Inno Setup 6** & **Windows SDK** *(only for building Setup.exe)*
+- **macOS (Apple Silicon)**: **Xcode Command Line Tools** (AppleClang); **Zig** *(optional: auto-builds and caches `libghostty-vt.a` in `target/vendor/`, or set `SPANTUI_LIBGHOSTTY_VT_LIBRARY`)*
+
+Everything works with **zero configuration** out of the box (`python dev.py doctor` verifies discovery). Build trees, caches, and dev data stay inside the git-ignored `target/` and `.dev/` folders; copy `.env.example` to `.env` to override paths or tune local build options (see [docs/dev.md](docs/dev.md)).
+
+```bash
+python dev.py doctor             # inspect auto-detected toolchain & local speedups
+python dev.py build              # incremental debug build -> target/build/
+python dev.py run                # build and launch the development build
+python dev.py test -R terminal   # build and run matching tests
+python dev.py check              # run all static checks (docs, layout, hygiene, style, i18n, icons)
+python dev.py package            # build Release package in target/release/<version>/
+python dev.py clean              # delete .dev/ (dev data and test scratch)
 ```
 
-The bundled ConPTY binaries in `src/terminal/vendor/conpty/x64/` can be refreshed from NuGet with `tools/update-conpty.ps1`.
+Vendored binaries can be maintained via `python dev.py vendor <conpty|ghostty|ghostty-macos|fonts|cert>`.
 
 ## Documentation
 
-Developer documentation (in Chinese) consists of four focused contract docs: [architecture](docs/architecture.md), [security](docs/security.md), [terminal](docs/terminal.md), and [dev & release](docs/dev.md). [AGENTS.md](AGENTS.md) holds the rules that AI coding assistants follow in this repository.
+Core engineering contracts (in Chinese):
+- [Architecture & layering](docs/architecture.md)
+- [Security boundaries](docs/security.md)
+- [Terminal invariants](docs/terminal.md)
+- [Development, testing & release](docs/dev.md)
+- [AGENTS.md](AGENTS.md) — repository rules for AI coding assistants
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Report security problems as described in [SECURITY.md](SECURITY.md), not in public issues.
+Issues and pull requests are welcome—please read [CONTRIBUTING.md](CONTRIBUTING.md) first. Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-SpanTui is released under the [MIT License](LICENSE). It ships third-party components under their own licenses: Qt (LGPL-3.0), libghostty-vt and ConPTY (MIT), and fonts derived from Geist, Figtree and Nerd Fonts. See [third-party notices](docs/legal/third-party-notices.md).
+SpanTui is released under the [MIT License](LICENSE). Bundled third-party components retain their respective licenses—including Qt (LGPL-3.0), `libghostty-vt` and ConPTY (MIT), and fonts derived from Geist, Figtree, and Nerd Fonts. See [third-party notices](docs/legal/third-party-notices.md).

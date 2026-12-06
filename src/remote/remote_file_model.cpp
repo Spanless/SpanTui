@@ -6,10 +6,8 @@
 #include "remote/ssh_askpass.h"
 
 #include <QClipboard>
-#include <QDateTime>
 #include <QFileInfo>
 #include <QGuiApplication>
-#include <QLocale>
 
 #include <algorithm>
 #include <utility>
@@ -64,11 +62,8 @@ QVariant RemoteFileModel::data(const QModelIndex &index, int role) const
         return entry.isDir;
     case IsLinkRole:
         return entry.isLink;
-    case SizeTextRole:
-        return entry.isDir ? QString() : QLocale().formattedDataSize(entry.size);
-    case ModifiedTextRole:
-        return QDateTime::fromSecsSinceEpoch(entry.modifiedSecs)
-            .toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+    case SizeTextRole: return entry.sizeText;
+    case ModifiedTextRole: return entry.modifiedText;
     case PermissionsRole:
         return entry.permissions;
     case OwnerRole:

@@ -14,10 +14,14 @@ AppComboBox {
     }
 
     function syncCurrentIndex() {
+        const items = model || []
         var best = -1
         var bestDistance = Infinity
-        for (let i = 0; i < count; ++i) {
-            const w = Number(model[i].weight)
+        for (let i = 0; i < items.length; ++i) {
+            const entry = items[i]
+            if (!entry)
+                continue
+            const w = Number(entry.weight)
             if (w === selectedWeight) {
                 best = i
                 break
@@ -28,11 +32,11 @@ AppComboBox {
                 best = i
             }
         }
-        if (best >= 0 && currentIndex !== best)
+        if (currentIndex !== best)
             currentIndex = best
     }
 
-    displayText: currentIndex >= 0 && currentIndex < count
+    displayText: model && currentIndex >= 0 && currentIndex < model.length
                  ? optionText(model[currentIndex]) : ""
     itemTextForIndex: function(index, modelData) {
         return root.optionText(modelData)
@@ -41,8 +45,9 @@ AppComboBox {
     onModelChanged: syncCurrentIndex()
     Component.onCompleted: syncCurrentIndex()
     onActivated: index => {
-        if (index >= 0 && index < count)
-            currentIndex = index
+        if (!model || index < 0 || index >= model.length || !model[index])
+            return
+        currentIndex = index
         weightSelected(Number(model[index].weight))
     }
 }

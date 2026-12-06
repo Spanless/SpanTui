@@ -44,6 +44,19 @@ constexpr qreal kWheelSteadyBoost = 0.25;
 constexpr qreal kWheelSteadyMaxVelocity = 3.0;
 constexpr qreal kWheelDecay = 0.2;
 
+bool isUrlDelimiterCodepoint(char32_t cp) noexcept
+{
+    return cp == U' ' || cp == U'\t' || cp == U'\n' || cp == U'\r' || cp == U'\f' || cp == U'\v' || cp == U'<'
+        || cp == U'>' || cp == U'"' || cp == U'\'';
+}
+
+bool isUrlDelimiterCell(const Line &line, int index) noexcept
+{
+    const Cell &cell = line.cells.at(index);
+    if (cell.isEmptyText()) return true;
+    return cell.isSingleCodepoint() && isUrlDelimiterCodepoint(cell.codepoint());
+}
+
 QString linkInLine(const Line &line, int column)
 {
     if (column < 0 || column >= line.cells.size()) return {};
@@ -52,34 +65,55 @@ QString linkInLine(const Line &line, int column)
     const QString explicitLink = line.cellHyperlink(owner);
     if (!explicitLink.isEmpty()) return explicitLink;
 
-    QString text;
-    QVector<int> starts(line.cells.size());
-    QVector<int> ends(line.cells.size());
-    for (int index = 0; index < line.cells.size(); ++index) {
-        const Cell &cell = line.cells.at(index);
-        if (cell.continuation()) {
-            starts[index] = index > 0 ? starts.at(index - 1) : int(text.size());
-            ends[index] = index > 0 ? ends.at(index - 1) : int(text.size());
+    if (line.cells.at(owner).continuation() || isUrlDelimiterCell(line, owner)) return {};
+
+    int tokenStart = owner;
+    while (tokenStart > 0) {
+        int prev = tokenStart - 1;
+        while (prev > 0 && line.cells.at(prev).continuation()) --prev;
+        if (line.cells.at(prev).continuation() || isUrlDelimiterCell(line, prev)) break;
+        tokenStart = prev;
+    }
+    int tokenEnd = owner + 1;
+    while (tokenEnd < line.cells.size()) {
+        if (line.cells.at(tokenEnd).continuation()) {
+            ++tokenEnd;
             continue;
         }
-        starts[index] = int(text.size());
-        if (cell.isEmptyText()) {
-            text.append(QLatin1Char(' '));
-        } else {
-            line.appendCellText(index, text);
-        }
-        ends[index] = int(text.size());
+        if (isUrlDelimiterCell(line, tokenEnd)) break;
+        ++tokenEnd;
     }
+
+    QString token;
+    token.reserve(tokenEnd - tokenStart);
+    int hoveredStart = 0;
+    int hoveredEnd = 0;
+    for (int index = tokenStart; index < tokenEnd; ++index) {
+        const Cell &cell = line.cells.at(index);
+        if (cell.continuation()) continue;
+        const int cellStart = int(token.size());
+        if (cell.isEmptyText()) {
+            token.append(QLatin1Char(' '));
+        } else {
+            line.appendCellText(index, token);
+        }
+        if (index == owner) {
+            hoveredStart = cellStart;
+            hoveredEnd = int(token.size());
+        }
+    }
+    if (!token.contains(QLatin1StringView("://"))) return {};
+
     static const QRegularExpression urlPattern(QStringLiteral(R"(\bhttps?://[^\s<>\"']+)"),
                                                QRegularExpression::CaseInsensitiveOption);
     static const QString trailingPunctuation = QStringLiteral(".,;:!?)]}");
-    QRegularExpressionMatchIterator matches = urlPattern.globalMatch(text);
+    QRegularExpressionMatchIterator matches = urlPattern.globalMatch(token);
     while (matches.hasNext()) {
         const QRegularExpressionMatch match = matches.next();
         const int start = int(match.capturedStart());
         int end = int(match.capturedEnd());
-        while (end > start && trailingPunctuation.contains(text.at(end - 1))) --end;
-        if (starts.at(column) < end && ends.at(column) > start) return text.mid(start, end - start);
+        while (end > start && trailingPunctuation.contains(token.at(end - 1))) --end;
+        if (hoveredStart < end && hoveredEnd > start) return token.mid(start, end - start);
     }
     return {};
 }
@@ -396,6 +430,7 @@ void TerminalView::mouseMoveEvent(QMouseEvent *event)
         m_pressedLink.clear();
         QMouseEvent press(QEvent::MouseButtonPress, m_linkPressPosition, event->scenePosition(),
                           event->globalPosition(), Qt::LeftButton, Qt::LeftButton, event->modifiers());
+        press.setTimestamp(event->timestamp());
         sendSelectionEvent(TerminalSelectionEvent::Kind::Press, &press);
         m_selecting = true;
     }
@@ -428,6 +463,13 @@ void TerminalView::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
     event->ignore();
+}
+
+void TerminalView::mouseUngrabEvent()
+{
+    m_pressedLink.clear();
+    cancelSelectionGesture();
+    QQuickItem::mouseUngrabEvent();
 }
 
 void TerminalView::wheelEvent(QWheelEvent *event)
@@ -561,6 +603,7 @@ void TerminalView::inputMethodEvent(QInputMethodEvent *event)
     m_imeComposition.update(preedit, event->attributes());
     reanchorComposition();
     scheduleFrameUpdate();
+    update();
     updateCursorAnimation();
     updateInputMethodQueries(Qt::ImCursorRectangle | Qt::ImAnchorRectangle | Qt::ImInputItemClipRectangle);
     event->accept();
@@ -636,7 +679,7 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const
 
 std::optional<Cursor> TerminalView::inputMethodCursor() const
 {
-    const TerminalImeAnchor anchor = m_imeComposition.active() ? m_imeComposition.anchor() : resolveCursor().imeAnchor;
+    const TerminalImeAnchor anchor = m_imeComposition.active() ? m_imeComposition.anchor() : resolveImeAnchor();
     if (!anchor.isValid()) {
         return std::nullopt;
     }
@@ -662,7 +705,7 @@ bool TerminalView::reanchorComposition()
     if (!m_imeComposition.active()) {
         return false;
     }
-    return m_imeComposition.reanchor(resolveCursor().imeAnchor, m_lastSnapshotSequence, m_renderTransportEpoch,
+    return m_imeComposition.reanchor(resolveImeAnchor(), m_lastSnapshotSequence, m_renderTransportEpoch,
                                      m_scroll.atBottom(), frame().columns, frame().rows);
 }
 
@@ -678,6 +721,7 @@ void TerminalView::clearImeComposition(bool resetPlatform)
     if (wasActive) {
         updateCursorAnimation();
         scheduleFrameUpdate();
+        update();
         updateInputMethodQueries();
     }
 }
@@ -728,6 +772,17 @@ QString TerminalView::selectedText() const
 void TerminalView::clearSelection()
 {
     if (hasSelection() && ownsRenderConsumer()) m_session->clearSelection(m_renderConsumerToken);
+}
+
+void TerminalView::cancelSelectionGesture()
+{
+    if (!m_selecting) return;
+    m_selecting = false;
+    if (!ownsRenderConsumer()) return;
+    TerminalSelectionEvent release;
+    release.kind = TerminalSelectionEvent::Kind::Release;
+    release.offset = frame().scrollbar.offset;
+    m_session->selectionEvent(m_renderConsumerToken, release);
 }
 
 void TerminalView::sendSelectionEvent(TerminalSelectionEvent::Kind kind, QMouseEvent *event)
@@ -783,10 +838,35 @@ QString TerminalView::linkAtCell(int row, int column) const
 
 void TerminalView::hoverMoveEvent(QHoverEvent *event)
 {
-    setCursor(linkAt(pointAt(event->position())).isEmpty() ? Qt::IBeamCursor : Qt::PointingHandCursor);
+    const GridPoint point = pointAt(event->position());
+    const Line *line = lineAt(point.row);
+    bool hasLink = false;
+    if (!line) {
+        m_hoverLinkCache.valid = false;
+    } else if (m_hoverLinkCache.valid && m_hoverLinkCache.row == point.row && m_hoverLinkCache.column == point.column
+               && m_hoverLinkCache.lineId == line->id && m_hoverLinkCache.lineRevision == line->revision
+               && m_hoverLinkCache.sceneGeneration == m_sceneGeneration
+               && (line->revision != 0 || m_hoverLinkCache.snapshotSequence == m_lastSnapshotSequence)) {
+        hasLink = m_hoverLinkCache.hasLink;
+    } else {
+        hasLink = !linkInLine(*line, point.column).isEmpty();
+        m_hoverLinkCache.valid = true;
+        m_hoverLinkCache.row = point.row;
+        m_hoverLinkCache.column = point.column;
+        m_hoverLinkCache.lineId = line->id;
+        m_hoverLinkCache.lineRevision = line->revision;
+        m_hoverLinkCache.snapshotSequence = m_lastSnapshotSequence;
+        m_hoverLinkCache.sceneGeneration = m_sceneGeneration;
+        m_hoverLinkCache.hasLink = hasLink;
+    }
+    const Qt::CursorShape desiredCursor = hasLink ? Qt::PointingHandCursor : Qt::IBeamCursor;
+    if (m_hoverCursorShape != desiredCursor) {
+        m_hoverCursorShape = desiredCursor;
+        setCursor(desiredCursor);
+    }
     if (!useLocalMouse(event) && m_session) {
-        const TerminalViewportCell point = liveCellAt(event->position());
-        m_session->sendMouseMove(point.row, point.column,
+        const TerminalViewportCell livePoint = liveCellAt(event->position());
+        m_session->sendMouseMove(livePoint.row, livePoint.column,
                                  int(TerminalInputRouting::physicalMouseModifiers(event->modifiers())));
     }
     event->accept();
@@ -804,6 +884,7 @@ void TerminalView::focusOutEvent(QFocusEvent *event)
     m_altGrActive = false;
     m_forwardedKeys.clear();
     m_pressedLink.clear();
+    cancelSelectionGesture();
     if (ownsRenderConsumer()) m_session->setTerminalFocused(false);
     clearImeComposition(true);
     QQuickItem::focusOutEvent(event);

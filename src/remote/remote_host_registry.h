@@ -9,6 +9,8 @@
 #include <QVariantMap>
 #include <QVector>
 
+#include <memory>
+
 namespace span::remote {
 
 class RemoteHostContext;
@@ -90,9 +92,11 @@ private:
         bool forHost = false;
     };
 
+    struct OrphanCleanup;
+
     int indexForId(const QString &hostId) const;
     bool load();
-    void removeOrphanKeyCopies() const;
+    void removeOrphanKeyCopies();
     bool store(const Host &host);
     QString keyCopyPath(const QString &hostId) const;
     bool importKey(const Host &host, const QString &copyPath, QString *error) const;
@@ -117,6 +121,7 @@ private:
     QHash<QString, QHash<int, QString>> m_sessionSecrets;
     QHash<QString, QStringList> m_acceptedHostKeys;
     QVector<Prompt> m_prompts;
+    std::shared_ptr<OrphanCleanup> m_orphanCleanup;
 };
 
 } // namespace span::remote

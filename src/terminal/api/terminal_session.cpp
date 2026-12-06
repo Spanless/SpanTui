@@ -618,10 +618,6 @@ void TerminalSession::startPreparedProcess(quint64 generation)
                                   {{QStringLiteral("columns"), options.columns},
                                    {QStringLiteral("rows"), options.rows},
                                    {QStringLiteral("epoch"), qint64(m_viewportEpoch)}});
-    TerminalProcess::OutputCallback output = [outputQueue, inputEpoch](const QByteArray &bytes, bool endsWrite) {
-        const std::lock_guard lock(inputEpoch->outputMutex);
-        if (outputQueue && inputEpoch->active.load(std::memory_order_acquire)) outputQueue->append(bytes, endsWrite);
-    };
     TerminalProcess::ExitCallback exit = [callbackState, generation](quint32 exitCode) {
         const std::lock_guard lock(callbackState->mutex);
         if (TerminalSession *session = callbackState->owner) {
@@ -630,10 +626,47 @@ void TerminalSession::startPreparedProcess(quint64 generation)
                 Qt::QueuedConnection);
         }
     };
-    runDetached([factory = m_processFactory, options, output, exit, callbackState, generation]() {
+    runDetached([factory = m_processFactory, options, outputQueue, inputEpoch, exit, callbackState, generation]() {
         const std::shared_ptr<TerminalProcess> process(factory ? factory().release() : nullptr, &retireProcess);
+        const bool nonBlockingOutput = process && process->prefersNonBlockingOutput();
+        const std::weak_ptr<TerminalProcess> weakProcess = process;
+        if (nonBlockingOutput && outputQueue) {
+            const std::lock_guard lock(inputEpoch->outputMutex);
+            if (inputEpoch->active.load(std::memory_order_acquire)) {
+                outputQueue->setSpaceCallback([weakProcess, outputQueue]() {
+                    if (outputQueue->isBackpressured()) return;
+                    if (const auto activeProcess = weakProcess.lock()) {
+                        activeProcess->setReadPaused(false);
+                    }
+                });
+            }
+        }
+        auto output = [outputQueue, inputEpoch, weakProcess, nonBlockingOutput](const QByteArray &bytes,
+                                                                                bool endsWrite) {
+            const std::lock_guard lock(inputEpoch->outputMutex);
+            if (!outputQueue || !inputEpoch->active.load(std::memory_order_acquire)) return;
+            if (!nonBlockingOutput) {
+                outputQueue->append(bytes, endsWrite);
+                return;
+            }
+            bool backpressured = false;
+            if (outputQueue->tryAppend(bytes, endsWrite, &backpressured) && backpressured) {
+                if (const auto activeProcess = weakProcess.lock()) {
+                    activeProcess->setReadPaused(true);
+                    if (!outputQueue->isBackpressured()) {
+                        activeProcess->setReadPaused(false);
+                    }
+                }
+            }
+        };
         QString error = QStringLiteral("Terminal process factory returned null.");
-        const bool started = process && process->start(options, output, exit, &error);
+        const bool started = process && process->start(options, std::move(output), exit, &error);
+        if (!started && nonBlockingOutput && outputQueue) {
+            const std::lock_guard lock(inputEpoch->outputMutex);
+            if (inputEpoch->active.load(std::memory_order_acquire)) {
+                outputQueue->clearSpaceCallback();
+            }
+        }
         const QSize size(options.columns, options.rows);
         const std::lock_guard lock(callbackState->mutex);
         if (TerminalSession *session = callbackState->owner) {
@@ -943,9 +976,11 @@ void TerminalSession::abandonQueuedWork() {
     }
 }
 
-void TerminalSession::stopAcceptingOutput() {
+void TerminalSession::stopAcceptingOutput()
+{
     if (m_outputQueue) {
         m_outputQueue->close();
+        m_outputQueue->clearSpaceCallback();
     }
 }
 

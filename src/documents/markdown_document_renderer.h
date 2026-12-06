@@ -66,8 +66,9 @@ private:
     void rebuild();
     void renderAttachedDocument();
     void scheduleDecorations();
+    void scheduleContentsDirty();
+    void flushContentsDirty();
     void applyDecorations();
-    void requestRemoteImages();
     void resetRemoteImages();
     void cancelRemoteImages();
 
@@ -84,8 +85,13 @@ private:
     MarkdownRemoteImageLoader m_imageLoader;
     QSet<QUrl> m_remoteImageUrls;
     bool m_remoteImagesAllowed = false;
+    bool m_remoteImagesNeedRequest = false;
     QTimer m_rebuildTimer;
-    bool m_decorationsQueued = false;
+    QTimer m_decorationsTimer;
+    QTimer m_dirtyTimer;
+    bool m_pendingContentsDirty = false;
+    bool m_hasImages = false;
+    bool m_hasCenterBlocks = false;
     bool m_applyingDecorations = false;
     QMetaObject::Connection m_contentsConnection;
 };

@@ -3,6 +3,7 @@
 #include "core/operation_outcome.h"
 #include "git/git_constants.h"
 
+#include <QByteArrayView>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -46,9 +47,7 @@ void GitRepositoryService::selectCommit(const QString &hash, bool reportBusy) {
     m_selectedParent = m_selectedCommitDetails.value(QStringLiteral("parents"))
                            .toStringList().value(0);
     emit selectedCommitChanged();
-    followOnIfUnblocked(true, [this, reportBusy]() {
-        loadSelectedCommitBody(reportBusy);
-    });
+    followOnIfUnblocked(true, [this, reportBusy]() { loadSelectedCommitDetails(reportBusy); });
 }
 
 QVariantMap GitRepositoryService::commitPreview(const QString &hash) const {
@@ -75,12 +74,17 @@ void GitRepositoryService::requestCommitPreview(const QString &hash) {
     }, false);
 }
 
-void GitRepositoryService::loadSelectedCommitBody(bool reportBusy) {
+void GitRepositoryService::loadSelectedCommitDetails(bool reportBusy)
+{
     const QString hash = m_selectedCommit;
     if (hash.isEmpty()) return;
+    const QString parentHash = m_selectedParent;
     runGit(
-        {QStringLiteral("show"), QStringLiteral("-s"), QStringLiteral("--format=%b"), hash}, kGitOperationCommitDetails,
-        [this, hash, reportBusy](bool ok, const QByteArray &out, const QByteArray &err) {
+        {QStringLiteral("show"), QStringLiteral("--no-color"), QStringLiteral("-m"), QStringLiteral("--first-parent"),
+         QStringLiteral("--raw"), QStringLiteral("--numstat"), QStringLiteral("-z"), QStringLiteral("-M"),
+         QStringLiteral("--format=%b%x00"), hash, QStringLiteral("--")},
+        kGitOperationCommitDetails,
+        [this, hash, parentHash, reportBusy](bool ok, const QByteArray &out, const QByteArray &err) {
             if (!ok) {
                 if (reportBusy) {
                     setError(cleanError(err));
@@ -88,107 +92,17 @@ void GitRepositoryService::loadSelectedCommitBody(bool reportBusy) {
                 }
                 return;
             }
-            if (m_selectedCommit != hash) {
-                if (reportBusy) {
-                    m_git.finishLaneTask(GitLane::Diff, kGitOperationCommitDetails,
-                                         span::core::OperationOutcome::Cancelled);
-                }
-                return;
-            }
-            m_selectedCommitDetails.insert(QStringLiteral("body"), QString::fromUtf8(out).trimmed());
-            emit selectedCommitChanged();
-            if (m_git.refreshQueued()) {
-                if (reportBusy) m_git.setLaneBusy(GitLane::Diff, false, kGitOperationCommitDetails);
-                scheduleRefresh(true);
-                return;
-            }
-            loadSelectedCommitFiles(reportBusy);
-        },
-        reportBusy);
-}
-
-void GitRepositoryService::loadSelectedCommitFiles(bool reportBusy) {
-    if (m_selectedCommit.isEmpty()) return;
-    if (reportBusy)
-        m_commitDiffFiles.clear();
-    const QString hash = m_selectedCommit;
-    const QString parentHash = m_selectedParent;
-
-    QStringList nameStatusArgs;
-    if (parentHash.isEmpty()) {
-        nameStatusArgs = {QStringLiteral("show"), QStringLiteral("--name-status"),
-                          QStringLiteral("-z"), QStringLiteral("--format="),
-                          QStringLiteral("-M"), hash};
-    } else {
-        nameStatusArgs = {QStringLiteral("diff"), QStringLiteral("--name-status"),
-                          QStringLiteral("-z"), QStringLiteral("-M"),
-                          parentHash, hash};
-    }
-
-    runGit(
-        nameStatusArgs, kGitOperationCommitFiles,
-        [this, hash, parentHash, reportBusy](bool ok, const QByteArray &nameStatusOut, const QByteArray &err) {
-            if (!ok) {
-                if (reportBusy) {
-                    setError(cleanError(err));
-                    m_git.finishLaneTask(GitLane::Diff, kGitOperationCommitFiles, span::core::OperationOutcome::Failed,
-                                         cleanError(err));
-                }
-                return;
-            }
             if (m_selectedCommit != hash || m_selectedParent != parentHash) {
-                if (reportBusy) {
-                    m_git.finishLaneTask(GitLane::Diff, kGitOperationCommitFiles,
-                                         span::core::OperationOutcome::Cancelled);
-                }
+                if (reportBusy) m_git.setLaneBusy(GitLane::Diff, false, kGitOperationCommitDetails);
                 return;
             }
-
-            QVariantList entries = parseNameStatus(nameStatusOut);
-
-            QStringList numstatArgs;
-            if (parentHash.isEmpty()) {
-                numstatArgs = {QStringLiteral("show"), QStringLiteral("--numstat"), QStringLiteral("--format="),
-                               QStringLiteral("-M"), hash};
-            } else {
-                numstatArgs = {QStringLiteral("diff"), QStringLiteral("--numstat"), QStringLiteral("-M"), parentHash,
-                               hash};
-            }
-
-            runGit(
-                numstatArgs, kGitOperationCommitFilesStats,
-                [this, hash, parentHash, reportBusy, entries](bool okStats, const QByteArray &numstatOut,
-                                                              const QByteArray &) mutable {
-                    if (m_selectedCommit != hash || m_selectedParent != parentHash) {
-                        if (reportBusy) {
-                            m_git.finishLaneTask(GitLane::Diff, kGitOperationCommitFilesStats,
-                                                 span::core::OperationOutcome::Cancelled);
-                        }
-                        return;
-                    }
-
-                    if (okStats) {
-                        const auto stats = parseNumstat(numstatOut);
-                        for (QVariant &itemVal : entries) {
-                            QVariantMap map = itemVal.toMap();
-                            const QString p = map.value(QStringLiteral("path")).toString();
-                            if (stats.contains(p)) {
-                                const auto stat = stats.value(p);
-                                map.insert(QStringLiteral("additions"), stat.additions);
-                                map.insert(QStringLiteral("deletions"), stat.deletions);
-                                map.insert(QStringLiteral("binary"), stat.binary);
-                                itemVal = map;
-                            }
-                        }
-                    }
-
-                    m_commitDiffFiles.replace(std::move(entries));
-                    if (reportBusy) {
-                        m_git.finishLaneTask(GitLane::Diff, kGitOperationCommitFilesStats,
-                                             span::core::OperationOutcome::Succeeded);
-                    }
-                },
-                reportBusy);
+            QString body;
+            QVariantList entries;
+            parseCommitDetails(out, &body, &entries);
+            m_selectedCommitDetails.insert(QStringLiteral("body"), body);
+            emit selectedCommitChanged();
+            m_commitDiffFiles.replace(std::move(entries));
+            if (reportBusy) m_git.setLaneBusy(GitLane::Diff, false, kGitOperationCommitDetails);
         },
         reportBusy);
 }
@@ -219,13 +133,17 @@ GitDiffBodyPtr readUntrackedFile(const QString &absolutePath)
     }
     const QByteArray content = file.readAll();
     body->digest = qHash(content);
-    QList<QByteArray> rows = content.split('\n');
-    if (!rows.isEmpty() && rows.constLast().isEmpty()) rows.removeLast();
+    const QByteArrayView all(content);
     int line = 1;
-    for (QByteArray &row : rows) {
+    for (qsizetype start = 0; start < all.size();) {
+        const qsizetype newline = all.indexOf('\n', start);
+        const qsizetype end = newline < 0 ? all.size() : newline;
+        QByteArrayView row = all.sliced(start, end - start);
+        start = newline < 0 ? all.size() : newline + 1;
         if (row.endsWith('\r')) row.chop(1);
         ++body->additions;
-        body->append(GitDiffLine::Add, 0, line++, QString::fromUtf8(row));
+        const bool capped = body->lines.size() >= kGitDiffMaxLines;
+        body->append(GitDiffLine::Add, 0, line++, capped ? QString() : QString::fromUtf8(row));
     }
     return body;
 }
@@ -333,6 +251,11 @@ QString GitRepositoryService::diffScopeName(DiffScope scope)
     return scope == DiffScope::Commit ? QStringLiteral("commit") : QStringLiteral("changes");
 }
 
+QString GitRepositoryService::pinnedDiffKey(const QString &commitHash, const QString &path)
+{
+    return commitHash + QChar(QLatin1Char('\0')) + path;
+}
+
 GitItemModel &GitRepositoryService::diffScopeModel(DiffScope scope)
 {
     return scope == DiffScope::Commit ? m_commitDiffFiles : m_commitChanges;
@@ -349,6 +272,70 @@ void GitRepositoryService::resetDiffBodies(DiffScope scope)
         return;
     bodies.store.clear();
     emit diffLinesChanged(diffScopeName(scope), {});
+}
+
+void GitRepositoryService::resetPinnedCommitDiffs()
+{
+    ++m_pinnedCommitDiffEpoch;
+    m_pinnedCommitDiffQueue.clear();
+    m_pinnedCommitDiffWaiting.clear();
+    if (m_pinnedCommitDiffs.size() == 0) return;
+    m_pinnedCommitDiffs.clear();
+    emit commitFileDiffChanged({}, {});
+}
+
+bool GitRepositoryService::hasWorkingChange(const QString &path) const
+{
+    QString relative;
+    if (!m_available || !resolveWorktreePath(path, nullptr, &relative)) return false;
+    for (const QVariant &value : m_commitChanges.items()) {
+        if (value.toMap().value(QStringLiteral("path")).toString() == relative) return true;
+    }
+    return false;
+}
+
+QVariant GitRepositoryService::commitFileDiff(const QString &commitHash, const QString &path)
+{
+    QString relative;
+    if (!m_available || !isSafeGitObjectId(commitHash) || !resolveWorktreePath(path, nullptr, &relative)) return {};
+    const QString key = pinnedDiffKey(commitHash, relative);
+    if (const GitDiffBodyPtr cached = m_pinnedCommitDiffs.find(key)) return QVariant(cached->toVariant());
+    if (commitHash == m_selectedCommit) {
+        if (const GitDiffBodyPtr selected = m_diffBodies[int(DiffScope::Commit)].store.find(relative)) {
+            m_pinnedCommitDiffs.insert(key, selected);
+            return QVariant(selected->toVariant());
+        }
+    }
+    return {};
+}
+
+void GitRepositoryService::requestCommitFileDiff(const QString &commitHash, const QString &path, const QString &oldPath)
+{
+    QString relative;
+    if (!m_available || !isSafeGitObjectId(commitHash) || !resolveWorktreePath(path, nullptr, &relative)) return;
+    const QString key = pinnedDiffKey(commitHash, relative);
+    if (m_pinnedCommitDiffs.contains(key)) return;
+    if (commitHash == m_selectedCommit) {
+        if (const GitDiffBodyPtr selected = m_diffBodies[int(DiffScope::Commit)].store.find(relative)) {
+            m_pinnedCommitDiffs.insert(key, selected);
+            emit commitFileDiffChanged(commitHash, relative);
+            return;
+        }
+    }
+    if (m_pinnedCommitDiffWaiting.contains(key)) return;
+    QString relativeOld;
+    if (!oldPath.isEmpty() && resolveWorktreePath(oldPath, nullptr, &relativeOld) && relativeOld == relative)
+        relativeOld.clear();
+    m_pinnedCommitDiffWaiting.insert(key);
+    m_pinnedCommitDiffQueue.append(PinnedDiffRequest{key, commitHash, relative, relativeOld});
+    QList<PinnedDiffRequest> dropped;
+    while (m_pinnedCommitDiffQueue.size() > kDiffBodyQueueLimit) {
+        const PinnedDiffRequest evicted = m_pinnedCommitDiffQueue.takeFirst();
+        m_pinnedCommitDiffWaiting.remove(evicted.key);
+        dropped.append(evicted);
+    }
+    pumpDiffBodies();
+    for (const PinnedDiffRequest &evicted : dropped) emit commitFileDiffChanged(evicted.commitHash, evicted.path);
 }
 
 void GitRepositoryService::requestDiffLines(const QString &scopeName, const QStringList &paths)
@@ -401,6 +388,11 @@ void GitRepositoryService::pumpDiffBodies()
 {
     if (m_diffBodyInFlight || !m_available)
         return;
+    if (!m_pinnedCommitDiffQueue.isEmpty()) {
+        const PinnedDiffRequest request = m_pinnedCommitDiffQueue.takeLast();
+        startPinnedCommitDiffFetch(request);
+        return;
+    }
     for (int step = 0; step < int(DiffScope::Count); ++step) {
         const int index = (m_diffBodyNextScope + step) % int(DiffScope::Count);
         DiffBodyQueue &bodies = m_diffBodies[index];
@@ -605,6 +597,87 @@ void GitRepositoryService::failDiffBodies(DiffScope scope, const QStringList &pa
     }
     if (!changed.isEmpty())
         emit diffLinesChanged(diffScopeName(scope), changed);
+}
+
+void GitRepositoryService::startPinnedCommitDiffFetch(const PinnedDiffRequest &request)
+{
+    QStringList args{QStringLiteral("show"), QStringLiteral("--format="), QStringLiteral("-m"),
+                     QStringLiteral("--first-parent")};
+    args += diffBodyOptions();
+    args.append(request.commitHash);
+    args.append(QStringLiteral("--"));
+    args.append(request.path);
+    if (!request.oldPath.isEmpty()) args.append(request.oldPath);
+
+    const quint64 serial = ++m_diffBodyRequest;
+    const quint64 epoch = m_pinnedCommitDiffEpoch;
+    m_diffBodyInFlight = true;
+    const bool started = runGit(
+        args, QStringLiteral("diff-body"),
+        [this, request, serial, epoch](bool ok, const QByteArray &out, const QByteArray &err) {
+            finishPinnedCommitDiffFetch(request, serial, epoch, ok, out, err);
+        },
+        false);
+    if (!started) {
+        m_diffBodyInFlight = false;
+        m_pinnedCommitDiffWaiting.remove(request.key);
+        auto body = QSharedPointer<GitDiffBody>::create();
+        body->error = tr("Git could not produce this diff.");
+        m_pinnedCommitDiffs.insert(request.key, body);
+        emit commitFileDiffChanged(request.commitHash, request.path);
+    }
+}
+
+void GitRepositoryService::finishPinnedCommitDiffFetch(const PinnedDiffRequest &request, quint64 serial, quint64 epoch,
+                                                       bool ok, const QByteArray &out, const QByteArray &err)
+{
+    if (serial != m_diffBodyRequest) return;
+    if (ok && epoch == m_pinnedCommitDiffEpoch) {
+        parsePinnedCommitDiff(request, serial, epoch, out);
+        return;
+    }
+    m_diffBodyInFlight = false;
+    if (epoch == m_pinnedCommitDiffEpoch) {
+        m_pinnedCommitDiffWaiting.remove(request.key);
+        auto body = QSharedPointer<GitDiffBody>::create();
+        body->tooLarge = m_git.outputLimitExceeded(GitLane::DiffBody);
+        if (!body->tooLarge) {
+            const QString message = cleanError(err);
+            body->error = message.isEmpty() ? tr("Git could not produce this diff.") : message;
+        }
+        m_pinnedCommitDiffs.insert(request.key, body);
+        emit commitFileDiffChanged(request.commitHash, request.path);
+    }
+    pumpDiffBodies();
+}
+
+void GitRepositoryService::parsePinnedCommitDiff(const PinnedDiffRequest &request, quint64 serial, quint64 epoch,
+                                                 const QByteArray &out)
+{
+    auto *watcher = new QFutureWatcher<QList<GitDiffFile>>(this);
+    connect(watcher, &QFutureWatcher<QList<GitDiffFile>>::finished, this, [this, watcher, request, serial, epoch]() {
+        const QList<GitDiffFile> files = watcher->result();
+        watcher->deleteLater();
+        if (serial != m_diffBodyRequest) return;
+        m_diffBodyInFlight = false;
+        if (epoch == m_pinnedCommitDiffEpoch) {
+            m_pinnedCommitDiffWaiting.remove(request.key);
+            GitDiffBodyPtr body;
+            for (const GitDiffFile &file : files) {
+                if (file.item.value(QStringLiteral("path")).toString() == request.path) {
+                    body = file.body;
+                    break;
+                }
+            }
+            if (!body && files.size() == 1) body = files.first().body;
+            if (!body) body = GitDiffBodyPtr(QSharedPointer<GitDiffBody>::create());
+            m_pinnedCommitDiffs.insert(request.key, body);
+            emit commitFileDiffChanged(request.commitHash, request.path);
+        }
+        pumpDiffBodies();
+    });
+    watcher->setFuture(
+        QtConcurrent::run([out]() { return out.isEmpty() ? QList<GitDiffFile>{} : parseUnifiedDiffFiles(out); }));
 }
 
 void GitRepositoryService::countUntrackedStats(int additions, int deletions,

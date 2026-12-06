@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QPair>
@@ -31,7 +32,10 @@ public:
     void setValue(const QString &key, const QString &value);
     bool flush();
     void saveNow();
-    int persistenceQueueDepth() const { return m_pending.isEmpty() ? 0 : 1; }
+    int persistenceQueueDepth() const
+    {
+        return (m_pending.isEmpty() && !m_sessionsDirty && !m_activeSessionFlagsDirty) ? 0 : 1;
+    }
 
     QString workspaceLayoutJson() const;
     void setWorkspaceLayoutJson(const QString &json);
@@ -49,19 +53,26 @@ private:
     class Transaction;
 
     bool openDatabase();
+    void closeDatabase();
+    bool loadCache();
     bool loadSessions();
+    void scheduleSaveSessions();
+    void scheduleSaveActiveSessionFlags();
     bool saveSessions();
     bool saveActiveSessionFlags();
     bool writeValue(const QString &key, const QString &value);
 
     QString m_databasePath;
     QString m_connectionName;
+    QHash<QString, QString> m_cache;
     QList<QPair<QString, QString>> m_pending;
     QTimer m_saveTimer;
     SessionModel *m_sessionModel = nullptr;
     bool m_open = false;
     bool m_readOnly = false;
     bool m_sessionsLoaded = false;
+    bool m_sessionsDirty = false;
+    bool m_activeSessionFlagsDirty = false;
 };
 
 }

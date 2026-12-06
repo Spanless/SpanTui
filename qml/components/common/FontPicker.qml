@@ -7,21 +7,24 @@ AppComboBox {
     id: root
 
     property string selectedFamily: ""
-    displayText: currentIndex >= 0 && currentIndex < count
+    displayText: model && currentIndex >= 0 && currentIndex < model.length
                  ? itemTextForIndex(currentIndex, model[currentIndex])
                  : selectedFamily
     signal familySelected(string family)
 
     function syncCurrentIndex() {
-        const index = model.indexOf(selectedFamily)
-        if (index >= 0 && currentIndex !== index)
+        const index = model ? model.indexOf(selectedFamily) : -1
+        if (currentIndex !== index)
             currentIndex = index
     }
 
     onSelectedFamilyChanged: syncCurrentIndex()
     onModelChanged: syncCurrentIndex()
     Component.onCompleted: syncCurrentIndex()
-    onActivated: index => familySelected(model[index])
+    onActivated: index => {
+        if (model && index >= 0 && index < model.length)
+            familySelected(model[index])
+    }
 
     delegate: ComboOptionRow {
         id: fontRow

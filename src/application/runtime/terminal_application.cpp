@@ -2,6 +2,7 @@
 
 #include "application/application_constants.h"
 #include "application/graphics_mode_service.h"
+#include "application/idle_governor.h"
 #include "application/launch_options.h"
 #include "application/message_center.h"
 #include "application/preferences.h"
@@ -120,8 +121,13 @@ int runTerminalApplication(QGuiApplication &app,
     graphicsWatch.watch(window, graphics.softwareActive());
     windowFacts.observeTransitions(window);
     windowTransition.attachWindow(window);
+    IdleGovernor idleGovernor;
+    idleGovernor.attach(&app);
     span::application::diagnostics::UiHealthMonitor uiHealthMonitor(
         &windowTransition, &terminalManager, nullptr, nullptr, window);
+    QObject::connect(&idleGovernor, &IdleGovernor::idleChanged, &uiHealthMonitor,
+                     [&idleGovernor, &uiHealthMonitor]() { uiHealthMonitor.setIdle(idleGovernor.idle()); });
+    uiHealthMonitor.setIdle(idleGovernor.idle());
     uiHealthMonitor.start();
     if (headless) {
         window->setVisibility(QWindow::Hidden);

@@ -40,61 +40,72 @@ ApplicationWindow {
         }
     }
 
-    function openInbox(item) { messagePopup.openBelow(item) }
-    function openTaskPopup(item) { taskPopup.openBelow(item) }
-    function openNewWorktree(projectPath) {
-        if (WorkspaceSettings.worktreeRoot.length === 0)
-            worktreeRootDialog.openFor(projectPath)
-        else
-            worktreeDialog.openFor(projectPath)
+    function openInbox(item: Item): void {
+        messagePopupLoader.active = true
+        if (messagePopupLoader.item)
+            messagePopupLoader.item.openBelow(item)
+    }
+    function openTaskPopup(item: Item): void {
+        taskPopupLoader.active = true
+        if (taskPopupLoader.item)
+            taskPopupLoader.item.openBelow(item)
+    }
+    function openWorktreeDialog(projectPath: string): void {
+        worktreeDialogLoader.active = true
+        if (worktreeDialogLoader.item)
+            worktreeDialogLoader.item.openFor(projectPath)
+    }
+    function openNewWorktree(projectPath: string): void {
+        if (WorkspaceSettings.worktreeRoot.length === 0) {
+            worktreeRootDialogLoader.active = true
+            if (worktreeRootDialogLoader.item)
+                worktreeRootDialogLoader.item.openFor(projectPath)
+        } else {
+            openWorktreeDialog(projectPath)
+        }
+    }
+    function openUpdateProgress(): void {
+        updateProgressDialogLoader.active = true
+        if (updateProgressDialogLoader.item)
+            updateProgressDialogLoader.item.open()
     }
 
-    function syncAppearanceTheme() {
-        Theme.dark = Appearance.effectiveDark
-        Theme.uiFontSize = Appearance.uiFontSize
-        Theme.uiAuxFontSize = Appearance.uiAuxFontSize
-        Theme.formHintFontSize = Appearance.formHintFontSize
-        Theme.editorFontSize = Appearance.editorFontSize
-        WindowChrome.setDarkFrame(Theme.dark)
+    function syncAppearanceTheme(): void {
+        WindowChrome.setDarkFrame(Appearance.effectiveDark)
     }
 
-    function syncTerminalTheme() {
-        Theme.applyScheme(TerminalSettings.surfaceColors)
-    }
-
-    function syncTheme() {
-        syncAppearanceTheme()
-        syncTerminalTheme()
-    }
-
-    function syncAnimationPolicy() {
+    function syncAnimationPolicy(): void {
         Theme.animateColors = window.visible && !Appearance.reduceMotion
                               && !(WindowTransition && WindowTransition.active)
     }
 
-    function confirmUpdate() {
+    onVisibleChanged: syncAnimationPolicy()
+
+    function confirmUpdate(): void {
         if (AppUpdate.busy || !AppUpdate.updateAvailable)
+            return
+        updateConfirmDialogLoader.active = true
+        const dialog = updateConfirmDialogLoader.item
+        if (!dialog)
             return
         const from = AppUpdate.currentVersion || qsTr("current")
         const to = AppUpdate.availableVersion || qsTr("newer build")
         if (!AppUpdate.canInstall) {
-            updateConfirmDialog.openFor(
+            dialog.openFor(
                 qsTr("Download the update?"),
-                (AppUpdate.portable
-                 ? qsTr("A new version is available.\n\n%1  →  %2\n\nPortable copies do not install updates: unpack the new portable package and move the data folder of this copy into it.")
-                 : qsTr("A new version is available.\n\n%1  →  %2\n\nA development build does not install updates."))
-                    .arg(from).arg(to),
+                qsTr("A new version is available.\n\n%1  →  %2\n\n%3")
+                    .arg(from).arg(to).arg(AppUpdate.cannotInstallReason),
                 qsTr("Open download page"),
                 function() { Qt.openUrlExternally(AppUpdate.downloadPageUrl) })
         } else if (AppUpdate.localSourceEnabled) {
-            updateConfirmDialog.openFor(
+            dialog.openFor(
                 qsTr("Install local update?"),
                 qsTr("A newer local package is available.\n\n%1  →  %2\n\nInstaller:\n%3\n\nSpanTui will copy and verify the installer, then close; the installer shows its progress and restarts SpanTui.")
                     .arg(from).arg(to).arg(AppUpdate.sourceLocation),
                 qsTr("Update & restart"),
                 function() { AppUpdate.applyAndRestart() })
         } else {
-            updateConfirmDialog.openFor(
+            dialog.openFor(
                 qsTr("Install stable release?"),
                 qsTr("A new stable release is available on GitHub.\n\n%1  →  %2\n\nRelease:\n%3\n\nSpanTui will download and verify the installer, then close; the installer shows its progress and restarts SpanTui.")
                     .arg(from).arg(to).arg(AppUpdate.sourceLocation),
@@ -103,9 +114,9 @@ ApplicationWindow {
         }
     }
 
-    function requestUpdate() {
+    function requestUpdate(): void {
         if (AppUpdate.applying) {
-            updateProgressDialog.open()
+            window.openUpdateProgress()
             return
         }
         if (!AppUpdate.canCheck) {
@@ -137,34 +148,45 @@ ApplicationWindow {
         }
     }
 
-    FolderDialog {
+    QtObject {
         id: projectFolderDialog
-        title: qsTr("Choose a project folder")
-        onAccepted: ProjectRegistry.addProjectUrl(selectedFolder)
+        function open(): void {
+            projectFolderDialogLoader.active = true
+            if (projectFolderDialogLoader.item)
+                projectFolderDialogLoader.item.open()
+        }
+    }
+    Loader {
+        id: projectFolderDialogLoader
+        active: false
+        sourceComponent: Component {
+            FolderDialog {
+                id: folderDialog
+                title: qsTr("Choose a project folder")
+                onAccepted: ProjectRegistry.addProjectUrl(folderDialog.selectedFolder)
+            }
+        }
     }
 
     Connections {
         target: Appearance
-        function onReduceMotionChanged() { window.syncAnimationPolicy() }
-        function onAppearanceChanged() { window.syncAppearanceTheme() }
-    }
-
-    Connections {
-        target: TerminalSettings
-        function onAppearanceChanged() { window.syncTerminalTheme() }
+        function onReduceMotionChanged(): void { window.syncAnimationPolicy() }
+        function onAppearanceChanged(): void { window.syncAppearanceTheme() }
     }
 
     Connections {
         target: WindowTransition
-        function onPhaseChanged() { window.syncAnimationPolicy() }
+        function onPhaseChanged(): void { window.syncAnimationPolicy() }
     }
 
     Component.onCompleted: {
         Theme.animateColors = false
-        syncTheme()
+        syncAppearanceTheme()
         syncAnimationPolicy()
         WindowChrome.setTitleBarHeight(titleBar.height)
         WindowChrome.addInteractiveItem(sideToggles)
+        if (RemoteHosts.pendingPrompt && RemoteHosts.pendingPrompt.requestId)
+            sshPromptDialogLoader.active = true
     }
 
     Item {
@@ -233,41 +255,82 @@ ApplicationWindow {
         }
     }
 
-    MessageCenterPopup {
-        id: messagePopup
-        alignRight: false
-        anchorFlip: true
+    Loader {
+        id: messagePopupLoader
+        active: false
+        sourceComponent: Component {
+            MessageCenterPopup {
+                alignRight: false
+                anchorFlip: true
+            }
+        }
     }
-    TaskProgressPopup {
-        id: taskPopup
-        alignRight: false
-        anchorFlip: true
+    Loader {
+        id: taskPopupLoader
+        active: false
+        sourceComponent: Component {
+            TaskProgressPopup {
+                alignRight: false
+                anchorFlip: true
+            }
+        }
     }
-    ConfirmDialog {
-        id: updateConfirmDialog
-        danger: false
-        z: Theme.zModal
+    Loader {
+        id: updateConfirmDialogLoader
+        active: false
+        sourceComponent: Component {
+            ConfirmDialog {
+                danger: false
+                z: Theme.zModal
+            }
+        }
     }
-    UpdateProgressDialog {
-        id: updateProgressDialog
-        z: Theme.zModal
+    Loader {
+        id: updateProgressDialogLoader
+        active: false
+        sourceComponent: Component {
+            UpdateProgressDialog {
+                z: Theme.zModal
+            }
+        }
     }
     // Hosted at window scope: a sidebar tile can close while a Git command is in flight.
-    WorktreeRootDialog {
-        id: worktreeRootDialog
-        z: Theme.zModal
-        onChosen: projectPath => worktreeDialog.openFor(projectPath)
+    Loader {
+        id: worktreeRootDialogLoader
+        active: false
+        sourceComponent: Component {
+            WorktreeRootDialog {
+                z: Theme.zModal
+                onChosen: projectPath => window.openWorktreeDialog(projectPath)
+            }
+        }
     }
-    WorktreeDialog {
-        id: worktreeDialog
-        z: Theme.zModal
+    Loader {
+        id: worktreeDialogLoader
+        active: false
+        sourceComponent: Component {
+            WorktreeDialog {
+                z: Theme.zModal
+            }
+        }
     }
-    ConfirmDialog {
-        id: worktreeForceDialog
-        z: Theme.zModal
+    Loader {
+        id: worktreeForceDialogLoader
+        active: false
+        sourceComponent: Component {
+            ConfirmDialog {
+                z: Theme.zModal
+            }
+        }
     }
-    SshPromptDialog {
-        z: Theme.zModal
+    Loader {
+        id: sshPromptDialogLoader
+        active: false
+        sourceComponent: Component {
+            SshPromptDialog {
+                z: Theme.zModal
+            }
+        }
     }
     MessageToastStack {
         z: Theme.zToast
@@ -280,30 +343,41 @@ ApplicationWindow {
 
     Connections {
         target: AppUpdate
-        function onVisibleCheckFinished(available, message) {
+        function onVisibleCheckFinished(available: bool, message: string): void {
             if (available)
                 window.confirmUpdate()
             else if (message.length > 0)
                 MessageCenter.post("info", message)
         }
-        function onApplyStarted() { updateProgressDialog.open() }
+        function onApplyStarted(): void { window.openUpdateProgress() }
     }
 
     Connections {
         target: WorkspaceController
-        function onWorktreeDeleteFailed(projectPath, error) {
-            worktreeForceDialog.openFor(qsTr("Force delete worktree?"),
-                qsTr("Git did not delete the worktree:\n\n%1\n\nDelete it anyway? Its uncommitted changes and untracked files are lost.").arg(error),
-                qsTr("Force delete"),
-                function() { WorkspaceController.deleteWorktree(projectPath, true) })
+        function onWorktreeDeleteFailed(projectPath: string, error: string): void {
+            worktreeForceDialogLoader.active = true
+            if (worktreeForceDialogLoader.item) {
+                worktreeForceDialogLoader.item.openFor(qsTr("Force delete worktree?"),
+                    qsTr("Git did not delete the worktree:\n\n%1\n\nDelete it anyway? Its uncommitted changes and untracked files are lost.").arg(error),
+                    qsTr("Force delete"),
+                    function() { WorkspaceController.deleteWorktree(projectPath, true) })
+            }
         }
     }
 
     Connections {
         target: TaskProgress
-        function onCountChanged() {
-            if (TaskProgress.count === 0 && taskPopup.opened)
-                taskPopup.close()
+        function onCountChanged(): void {
+            if (TaskProgress.count === 0 && taskPopupLoader.item && taskPopupLoader.item.opened)
+                taskPopupLoader.item.close()
+        }
+    }
+
+    Connections {
+        target: RemoteHosts
+        function onPendingPromptChanged(): void {
+            if (RemoteHosts.pendingPrompt && RemoteHosts.pendingPrompt.requestId)
+                sshPromptDialogLoader.active = true
         }
     }
 

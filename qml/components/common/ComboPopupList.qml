@@ -26,6 +26,7 @@ ColumnLayout {
         boundsBehavior: Flickable.StopAtBounds
         snapMode: ListView.SnapToItem
         highlightMoveDuration: 0
+        cacheBuffer: 0
         scrollBarEndInset: Theme.radiusLg
     }
 

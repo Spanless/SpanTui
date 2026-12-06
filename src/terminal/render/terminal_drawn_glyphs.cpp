@@ -323,13 +323,14 @@ TerminalStrokePath roundedStroke(Shape::RoundedCorner corner, const QRectF &cell
 
 } // namespace
 
+bool TerminalBoxDrawing::supports(char32_t codepoint)
+{
+    return shapeFor(codepoint).directions != 0;
+}
+
 bool TerminalBoxDrawing::supports(const QString &text)
 {
-    if (text.size() != 1) {
-        return false;
-    }
-    const char32_t codepoint = text.at(0).unicode();
-    return shapeFor(codepoint).directions != 0;
+    return text.size() == 1 && supports(char32_t(text.at(0).unicode()));
 }
 
 TerminalBoxDrawingGeometry TerminalBoxDrawing::geometry(const QString &text, const QRectF &cell, qreal devicePixelRatio)
@@ -448,10 +449,14 @@ QVector<QRectF> sextantRectangles(char32_t codepoint, const QRectF &cell, qreal 
 
 } // namespace
 
+bool TerminalBlockElements::supports(char32_t codepoint)
+{
+    return isBlockElement(codepoint) || isSextant(codepoint);
+}
+
 bool TerminalBlockElements::supports(const QString &text)
 {
-    const char32_t codepoint = singleCodePoint(text);
-    return isBlockElement(codepoint) || isSextant(codepoint);
+    return supports(singleCodePoint(text));
 }
 
 QVector<QRectF> TerminalBlockElements::rectangles(const QString &text, const QRectF &cell, qreal devicePixelRatio)
@@ -503,7 +508,7 @@ QVector<QRectF> TerminalBlockElements::rectangles(const QString &text, const QRe
     case 0x259b: return {alignedRect(cell, 0, 0, 1, 0.5, ratio), alignedRect(cell, 0, 0.5, 0.5, 1, ratio)};
     case 0x259c: return {alignedRect(cell, 0, 0, 1, 0.5, ratio), alignedRect(cell, 0.5, 0.5, 1, 1, ratio)};
     case 0x259d: return rect(0.5, 0, 1, 0.5);
-    case 0x259e: return {alignedRect(cell, 0.5, 0, 1, 1, ratio), alignedRect(cell, 0, 0.5, 0.5, 1, ratio)};
+    case 0x259e: return {alignedRect(cell, 0.5, 0, 1, 0.5, ratio), alignedRect(cell, 0, 0.5, 0.5, 1, ratio)};
     case 0x259f: return {alignedRect(cell, 0.5, 0, 1, 1, ratio), alignedRect(cell, 0, 0.5, 0.5, 1, ratio)};
     default: return {};
     }
@@ -526,9 +531,14 @@ constexpr qreal kTwoPi = 2.0 * M_PI;
 
 } // namespace
 
+bool TerminalBraille::supports(char32_t codepoint)
+{
+    return codepoint >= kBrailleFirst && codepoint <= kBrailleLast;
+}
+
 bool TerminalBraille::supports(const QString &text)
 {
-    return text.size() == 1 && text.at(0).unicode() >= kBrailleFirst && text.at(0).unicode() <= kBrailleLast;
+    return text.size() == 1 && supports(char32_t(text.at(0).unicode()));
 }
 
 TerminalBrailleGeometry TerminalBraille::geometry(const QString &text, const QRectF &cell, qreal devicePixelRatio)

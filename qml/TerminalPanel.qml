@@ -16,42 +16,21 @@ ApplicationWindow {
     color: Theme.surfaceBase
     font: Appearance.uiFont(Appearance.uiFontSize, Appearance.fontRevision)
 
-    function syncAppearanceTheme() {
-        Theme.dark = Appearance.effectiveDark
-        Theme.uiFontSize = Appearance.uiFontSize
-        Theme.uiAuxFontSize = Appearance.uiAuxFontSize
-        Theme.editorFontSize = Appearance.editorFontSize
-    }
-
-    function syncTerminalTheme() {
-        Theme.applyScheme(TerminalSettings.surfaceColors)
-    }
-
-    function syncAnimationPolicy() {
-        Theme.animateColors = !Appearance.reduceMotion
+    function syncAnimationPolicy(): void {
+        Theme.animateColors = window.visible && !Appearance.reduceMotion
                               && !(WindowTransition && WindowTransition.active)
     }
 
-    function syncTheme() {
-        syncAppearanceTheme()
-        syncTerminalTheme()
-        syncAnimationPolicy()
-    }
+    onVisibleChanged: syncAnimationPolicy()
 
     Connections {
         target: Appearance
-        function onAppearanceChanged() { window.syncAppearanceTheme() }
-        function onReduceMotionChanged() { window.syncAnimationPolicy() }
-    }
-
-    Connections {
-        target: TerminalSettings
-        function onAppearanceChanged() { window.syncTerminalTheme() }
+        function onReduceMotionChanged(): void { window.syncAnimationPolicy() }
     }
 
     Connections {
         target: WindowTransition
-        function onPhaseChanged() { window.syncAnimationPolicy() }
+        function onPhaseChanged(): void { window.syncAnimationPolicy() }
     }
 
     TerminalSurface {
@@ -63,7 +42,7 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
-        window.syncTheme()
+        window.syncAnimationPolicy()
         surface.focusTerminal()
     }
 }

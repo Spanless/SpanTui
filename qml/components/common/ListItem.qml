@@ -44,6 +44,8 @@ Item {
         fillEnabled: mouse.pressed || root.selected || root.hovered
                      || root.categoryColor.a > 0
         fillTopColor: {
+            if (!fillEnabled)
+                return "transparent"
             if (mouse.pressed)
                 return root.selected ? Theme.selectionPressed : Theme.pressed
             if (root.selected)
