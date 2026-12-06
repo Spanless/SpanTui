@@ -16,11 +16,13 @@ QString toolId(ExternalTool tool);
 
 // GUI thread only.
 QString toolExecutable(ExternalTool tool);
+bool toolExecutablePublished(ExternalTool tool);
 void setToolExecutable(ExternalTool tool, const QString &path);
 
 QString defaultToolExecutable(ExternalTool tool);
 
 QStringList executableSearchPath();
+void invalidateExecutableSearchPathCache();
 
 QString findExecutableIn(const QString &fileName, const QStringList &directories);
 

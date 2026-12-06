@@ -1,21 +1,322 @@
 #include "documents/editor_controller.h"
 
+#include "graphics/unicode_text.h"
+
+#include <QElapsedTimer>
+#include <QFutureWatcher>
+#include <QMetaMethod>
 #include <QRegularExpression>
+#include <QtConcurrent>
 
 #include <algorithm>
+#include <limits>
+#include <vector>
 
 namespace {
 
 constexpr int kGitDiffDebounceMs = 180;
 constexpr int kDiffLookahead = 64;
+constexpr int kMaxMyersEdits = 1024;
+constexpr int kInitialMyersTraceReserve = 64;
 constexpr int kMaxSearchMatches = 10000;
 constexpr int kMaxRegexSteps = 50000;
+constexpr int kRegexMatchLimit = 20000;
+constexpr qsizetype kFullTextMatchLimitScale = 4;
+constexpr qsizetype kFullTextRegexMatchLimitMin = 200000;
+constexpr qsizetype kFullTextRegexMatchLimitMax = 4000000;
+constexpr int kRegexDepthLimit = 1000;
+constexpr qint64 kMaxSearchTimeMs = 150;
+constexpr int kSearchTimeCheckStride = 64;
+constexpr quint64 kFnvOffsetBasis = 14695981039346656037ULL;
+constexpr quint64 kFnvPrime = 1099511628211ULL;
+
+struct GitDiffResult {
+    QHash<int, QString> gitLines;
+    QSet<int> deletedBefore;
+    int addedCount = 0;
+    int deletedCount = 0;
+};
 
 bool isWordChar(QChar ch)
 {
     return ch.isLetterOrNumber() || ch == QLatin1Char('_');
 }
 
+bool regexMayMatchAcrossLines(QStringView pattern)
+{
+    const qsizetype len = pattern.size();
+    for (qsizetype i = 0; i < len; ++i) {
+        const QChar ch = pattern.at(i);
+        if (ch == QLatin1Char('\n') || ch == QLatin1Char('\r')) {
+            return true;
+        }
+        if (ch == QLatin1Char('[') && i + 1 < len && pattern.at(i + 1) == QLatin1Char('^')) {
+            return true;
+        }
+        if (ch == QLatin1Char('(') && i + 1 < len && pattern.at(i + 1) == QLatin1Char('?')) {
+            return true;
+        }
+        if (ch == QLatin1Char('\\') && i + 1 < len) {
+            const QChar next = pattern.at(++i);
+            switch (next.unicode()) {
+            case 'A':
+            case 'Z':
+            case 'z':
+            case 'G':
+            case 'n':
+            case 'r':
+            case 's':
+            case 'W':
+            case 'D':
+            case 'R':
+            case 'v':
+            case 'x':
+            case 'u':
+            case 'p':
+            case 'P':
+            case 'N':
+            case 'C':
+            case 'Q':
+            case '0':
+            case '1':
+            case '2':
+            case '3':
+            case '4':
+            case '5':
+            case '6':
+            case '7': return true;
+            default: break;
+            }
+        }
+    }
+    return false;
+}
+
+quint64 hashLine(const QString &line) noexcept
+{
+    quint64 h = kFnvOffsetBasis;
+    const ushort *data = reinterpret_cast<const ushort *>(line.constData());
+    const qsizetype len = line.size();
+    for (qsizetype i = 0; i < len; ++i) {
+        h ^= quint64(data[i]);
+        h *= kFnvPrime;
+    }
+    return h;
+}
+
+GitDiffResult computeGitDiff(const QStringList &baseLines, const QVector<QString> &currentLines)
+{
+    GitDiffResult result;
+    const int oldTotal = int(baseLines.size());
+    const int newTotal = int(currentLines.size());
+    if (newTotal <= 0) {
+        result.deletedCount = oldTotal;
+        return result;
+    }
+
+    int prefix = 0;
+    const int minLen = std::min(oldTotal, newTotal);
+    while (prefix < minLen && baseLines.at(prefix) == currentLines.at(prefix)) {
+        ++prefix;
+    }
+    int suffix = 0;
+    while (suffix < (minLen - prefix)
+           && baseLines.at(oldTotal - 1 - suffix) == currentLines.at(newTotal - 1 - suffix)) {
+        ++suffix;
+    }
+
+    const int n = oldTotal - prefix - suffix;
+    const int m = newTotal - prefix - suffix;
+    if (n == 0 && m == 0) {
+        return result;
+    }
+    if (n == 0) {
+        for (int i = 0; i < m; ++i) {
+            result.gitLines.insert(prefix + i + 1, QStringLiteral("added"));
+        }
+        result.addedCount = m;
+        return result;
+    }
+    if (m == 0) {
+        result.deletedBefore.insert(std::max(1, std::min(prefix + 1, newTotal)));
+        result.deletedCount = n;
+        return result;
+    }
+
+    std::vector<quint64> oldHashes(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        oldHashes[size_t(i)] = hashLine(baseLines.at(prefix + i));
+    }
+    std::vector<quint64> newHashes(static_cast<size_t>(m));
+    for (int j = 0; j < m; ++j) {
+        newHashes[size_t(j)] = hashLine(currentLines.at(prefix + j));
+    }
+    const auto linesEqual = [&](int i, int j) {
+        return oldHashes[size_t(i)] == newHashes[size_t(j)] && baseLines.at(prefix + i) == currentLines.at(prefix + j);
+    };
+
+    const int maxD = std::min(n + m, kMaxMyersEdits);
+    const int vOffset = maxD;
+    std::vector<int> v(size_t(2 * maxD + 1), 0);
+    std::vector<std::vector<int>> trace;
+    trace.reserve(size_t(std::min(maxD, kInitialMyersTraceReserve)));
+    int solvedD = -1;
+
+    for (int d = 0; d <= maxD; ++d) {
+        for (int k = -d; k <= d; k += 2) {
+            int x = 0;
+            if (d > 0) {
+                if (k == -d || (k != d && v[size_t(k - 1 + vOffset)] < v[size_t(k + 1 + vOffset)])) {
+                    x = v[size_t(k + 1 + vOffset)];
+                } else {
+                    x = v[size_t(k - 1 + vOffset)] + 1;
+                }
+            }
+            int y = x - k;
+            while (x < n && y < m && linesEqual(x, y)) {
+                ++x;
+                ++y;
+            }
+            v[size_t(k + vOffset)] = x;
+            if (x == n && y == m) {
+                solvedD = d;
+                break;
+            }
+        }
+        if (solvedD >= 0) {
+            break;
+        }
+        std::vector<int> snap(size_t(d + 1));
+        for (int k = -d; k <= d; k += 2) {
+            snap[size_t((k + d) / 2)] = v[size_t(k + vOffset)];
+        }
+        trace.push_back(std::move(snap));
+    }
+
+    if (solvedD >= 0) {
+        enum class EditKind : uchar { Equal, Delete, Insert };
+        std::vector<EditKind> ops;
+        ops.reserve(size_t(n + m));
+        int x = n;
+        int y = m;
+        for (int d = solvedD; d > 0; --d) {
+            const std::vector<int> &prev = trace[size_t(d - 1)];
+            const int k = x - y;
+            int prevK = 0;
+            if (k == -d || (k != d && prev[size_t((k - 1 + (d - 1)) / 2)] < prev[size_t((k + 1 + (d - 1)) / 2)])) {
+                prevK = k + 1;
+            } else {
+                prevK = k - 1;
+            }
+            const int prevX = prev[size_t((prevK + (d - 1)) / 2)];
+            const int prevY = prevX - prevK;
+            while (x > prevX && y > prevY) {
+                ops.push_back(EditKind::Equal);
+                --x;
+                --y;
+            }
+            if (x == prevX) {
+                ops.push_back(EditKind::Insert);
+                --y;
+            } else {
+                ops.push_back(EditKind::Delete);
+                --x;
+            }
+        }
+        while (x > 0 && y > 0) {
+            ops.push_back(EditKind::Equal);
+            --x;
+            --y;
+        }
+        std::reverse(ops.begin(), ops.end());
+
+        int newIndex = prefix;
+        size_t idx = 0;
+        while (idx < ops.size()) {
+            if (ops[idx] == EditKind::Equal) {
+                ++newIndex;
+                ++idx;
+                continue;
+            }
+            int delCount = 0;
+            int insCount = 0;
+            while (idx < ops.size() && ops[idx] != EditKind::Equal) {
+                if (ops[idx] == EditKind::Delete) {
+                    ++delCount;
+                } else {
+                    ++insCount;
+                }
+                ++idx;
+            }
+            const int modifiedCount = std::min(delCount, insCount);
+            for (int i = 0; i < modifiedCount; ++i) {
+                result.gitLines.insert(newIndex + i + 1, QStringLiteral("modified"));
+            }
+            for (int i = modifiedCount; i < insCount; ++i) {
+                result.gitLines.insert(newIndex + i + 1, QStringLiteral("added"));
+            }
+            if (delCount > insCount) {
+                result.deletedBefore.insert(std::max(1, std::min(newIndex + insCount + 1, newTotal)));
+            }
+            result.addedCount += insCount;
+            result.deletedCount += delCount;
+            newIndex += insCount;
+        }
+        return result;
+    }
+
+    int oldIdx = 0;
+    int newIdx = 0;
+    while (oldIdx < n && newIdx < m) {
+        if (linesEqual(oldIdx, newIdx)) {
+            ++oldIdx;
+            ++newIdx;
+            continue;
+        }
+        int oldMatch = -1;
+        int newMatch = -1;
+        for (int step = 1; step <= kDiffLookahead && oldIdx + step < n; ++step) {
+            if (linesEqual(oldIdx + step, newIdx)) {
+                oldMatch = step;
+                break;
+            }
+        }
+        for (int step = 1; step <= kDiffLookahead && newIdx + step < m; ++step) {
+            if (linesEqual(oldIdx, newIdx + step)) {
+                newMatch = step;
+                break;
+            }
+        }
+        if (oldMatch > 0 && (newMatch < 0 || oldMatch <= newMatch)) {
+            result.deletedBefore.insert(prefix + newIdx + 1);
+            result.deletedCount += oldMatch;
+            oldIdx += oldMatch;
+        } else if (newMatch > 0) {
+            for (int step = 0; step < newMatch; ++step) {
+                result.gitLines.insert(prefix + newIdx + step + 1, QStringLiteral("added"));
+            }
+            result.addedCount += newMatch;
+            newIdx += newMatch;
+        } else {
+            result.gitLines.insert(prefix + newIdx + 1, QStringLiteral("modified"));
+            ++result.addedCount;
+            ++result.deletedCount;
+            ++oldIdx;
+            ++newIdx;
+        }
+    }
+    if (newIdx < m) {
+        result.addedCount += (m - newIdx);
+        while (newIdx < m) {
+            result.gitLines.insert(prefix + (++newIdx), QStringLiteral("added"));
+        }
+    }
+    if (oldIdx < n) {
+        result.deletedCount += (n - oldIdx);
+        result.deletedBefore.insert(std::max(1, std::min(prefix + newIdx + 1, newTotal)));
+    }
+    return result;
+}
 }
 
 EditorController::EditorController(QObject *parent) : QObject(parent)
@@ -89,12 +390,13 @@ void EditorController::setReadOnly(bool readOnly)
 
 void EditorController::setText(const QString &text)
 {
-    QString cleanText = text;
-    cleanText.remove(QLatin1Char('\r'));
+    const QString cleanText = TextBuffer::normalizeLineEndings(text);
     // Cleared documents keep no rows, so matching text must still repopulate.
-    if (m_hasDocument && m_buffer.toText() == cleanText) {
+    if (m_hasDocument && m_buffer.equalsText(cleanText)) {
         return;
     }
+    m_documentId = 0;
+    m_documentRevision = -1;
     m_buffer.setText(cleanText);
     m_hasDocument = true;
     m_cursorOffset = std::clamp(m_cursorOffset, 0, m_buffer.totalLength());
@@ -103,6 +405,34 @@ void EditorController::setText(const QString &text)
     if (!m_searchQuery.isEmpty()) {
         rerunSearch();
     }
+    ++m_gitDiffGeneration;
+    if (m_hasBase) {
+        m_gitDiffTimer.start();
+    }
+    emit undoStateChanged();
+    emit documentMetricsChanged();
+    emit repaintRequested();
+}
+
+void EditorController::loadDocument(const QString &text, int cursorOffset, qulonglong documentId, int documentRevision,
+                                    bool isClean)
+{
+    m_buffer.setText(text);
+    if (isClean) {
+        m_buffer.markClean();
+    } else {
+        m_buffer.invalidateCleanState();
+    }
+    m_hasDocument = true;
+    m_documentId = documentId;
+    m_documentRevision = documentRevision;
+    m_cursorOffset = std::clamp(cursorOffset, 0, m_buffer.totalLength());
+    m_selectionAnchor = m_cursorOffset;
+    syncCursorMetrics(true);
+    if (!m_searchQuery.isEmpty()) {
+        rerunSearch();
+    }
+    ++m_gitDiffGeneration;
     if (m_hasBase) {
         m_gitDiffTimer.start();
     }
@@ -121,6 +451,8 @@ void EditorController::clearDocument()
     clearBaseContent();
     const bool hadDocument = m_hasDocument;
     m_hasDocument = false;
+    m_documentId = 0;
+    m_documentRevision = -1;
     m_buffer.clear();
     m_cursorOffset = 0;
     m_selectionAnchor = 0;
@@ -142,6 +474,10 @@ QString EditorController::lineText(int oneBasedLine) const
 
 QString EditorController::gitStatusAt(int oneBasedLine) const
 {
+    if (m_gitAllAdded) {
+        return (m_hasDocument && oneBasedLine >= 1 && oneBasedLine <= m_buffer.lineCount()) ? QStringLiteral("added")
+                                                                                            : QString();
+    }
     return m_gitStatuses.value(oneBasedLine);
 }
 
@@ -183,7 +519,7 @@ void EditorController::setCursorInfo(int line, int column, int selectionLength)
     m_cursorColumn = column;
     m_selectionLength = selectionLength;
     emit cursorInfoChanged();
-    emit repaintRequested();
+    emit cursorVisualChanged();
 }
 
 void EditorController::setCursorOffset(int offset, bool keepAnchor)
@@ -196,7 +532,21 @@ void EditorController::setCursorOffset(int offset, bool keepAnchor)
     m_cursorOffset = clamped;
     m_selectionAnchor = nextAnchor;
     syncCursorMetrics(true);
-    emit repaintRequested();
+    emit cursorVisualChanged();
+}
+
+void EditorController::setSelection(int anchorOffset, int cursorOffset)
+{
+    const int total = m_hasDocument ? m_buffer.totalLength() : 0;
+    const int clampedAnchor = std::clamp(anchorOffset, 0, total);
+    const int clampedCursor = std::clamp(cursorOffset, 0, total);
+    if (clampedAnchor == m_selectionAnchor && clampedCursor == m_cursorOffset) {
+        return;
+    }
+    m_selectionAnchor = clampedAnchor;
+    m_cursorOffset = clampedCursor;
+    syncCursorMetrics(true);
+    emit cursorVisualChanged();
 }
 
 void EditorController::setCursorPosition(int oneBasedLine, int oneBasedColumn, bool keepAnchor)
@@ -215,7 +565,7 @@ void EditorController::selectAll()
     m_selectionAnchor = 0;
     m_cursorOffset = m_buffer.totalLength();
     syncCursorMetrics(true);
-    emit repaintRequested();
+    emit cursorVisualChanged();
 }
 
 void EditorController::selectWordAt(int offset)
@@ -253,7 +603,7 @@ void EditorController::selectWordAt(int offset)
     m_selectionAnchor = lineStart + startCol;
     m_cursorOffset = lineStart + endCol;
     syncCursorMetrics(true);
-    emit repaintRequested();
+    emit cursorVisualChanged();
 }
 
 void EditorController::selectLineAt(int oneBasedLine)
@@ -268,7 +618,7 @@ void EditorController::selectLineAt(int oneBasedLine)
     m_selectionAnchor = start;
     m_cursorOffset = end;
     syncCursorMetrics(true);
-    emit repaintRequested();
+    emit cursorVisualChanged();
 }
 
 QString EditorController::selectedText() const
@@ -298,12 +648,17 @@ void EditorController::finishMutation(int nextCursor, int nextAnchor)
     if (!m_searchQuery.isEmpty()) {
         rerunSearch();
     }
+    ++m_gitDiffGeneration;
     if (m_hasBase) {
         m_gitDiffTimer.start();
     }
     emit undoStateChanged();
     emit documentMetricsChanged();
-    emit contentEdited(m_buffer.toText(), m_cursorOffset);
+    emit documentMutated(m_cursorOffset);
+    static const QMetaMethod contentEditedSignal = QMetaMethod::fromSignal(&EditorController::contentEdited);
+    if (isSignalConnected(contentEditedSignal)) {
+        emit contentEdited(m_buffer.toText(), m_cursorOffset);
+    }
     emit scrollToCursorRequested();
     emit repaintRequested();
 }
@@ -319,9 +674,7 @@ bool EditorController::insertText(const QString &text, bool allowCoalesce)
     }
     const int from = std::min(m_cursorOffset, m_selectionAnchor);
     const int to = std::max(m_cursorOffset, m_selectionAnchor);
-    QString clean = text;
-    clean.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    clean.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    const QString clean = TextBuffer::normalizeLineEndings(text);
     if (!m_buffer.replaceRange(from, to, clean, m_cursorOffset, m_selectionAnchor, allowCoalesce)) {
         return false;
     }
@@ -363,6 +716,36 @@ bool EditorController::indent(bool outdent)
     }
     finishMutation(nextCursor, nextAnchor);
     return true;
+}
+
+int EditorController::previousGraphemeOffset(int offset) const
+{
+    if (offset <= 0) {
+        return 0;
+    }
+    const TextPosition pos = m_buffer.positionForOffset(offset);
+    if (pos.column <= 1) {
+        return offset - 1;
+    }
+    const QString line = m_buffer.lineText(pos.line);
+    const int prevCol = span::graphics::unicode::previousGraphemeOffset(line, pos.column - 1);
+    return m_buffer.offsetForLine(pos.line) + prevCol;
+}
+
+int EditorController::nextGraphemeOffset(int offset) const
+{
+    const int total = m_buffer.totalLength();
+    if (offset >= total) {
+        return total;
+    }
+    const TextPosition pos = m_buffer.positionForOffset(offset);
+    const QString line = m_buffer.lineText(pos.line);
+    const int col = pos.column - 1;
+    if (col >= line.size()) {
+        return offset + 1;
+    }
+    const int nextCol = span::graphics::unicode::nextGraphemeOffset(line, col);
+    return m_buffer.offsetForLine(pos.line) + nextCol;
 }
 
 int EditorController::previousWordOffset(int offset) const
@@ -426,7 +809,7 @@ bool EditorController::deleteBackward(bool byWord)
         if (from <= 0) {
             return false;
         }
-        from = byWord ? previousWordOffset(from) : (from - 1);
+        from = byWord ? previousWordOffset(from) : previousGraphemeOffset(from);
     }
     if (!m_buffer.replaceRange(from, to, QString(), m_cursorOffset, m_selectionAnchor, false)) {
         return false;
@@ -450,7 +833,7 @@ bool EditorController::deleteForward(bool byWord)
         if (to >= m_buffer.totalLength()) {
             return false;
         }
-        to = byWord ? nextWordOffset(to) : (to + 1);
+        to = byWord ? nextWordOffset(to) : nextGraphemeOffset(to);
     }
     if (!m_buffer.replaceRange(from, to, QString(), m_cursorOffset, m_selectionAnchor, false)) {
         return false;
@@ -527,7 +910,7 @@ void EditorController::moveCursorLeft(bool select, bool byWord)
         emit scrollToCursorRequested();
         return;
     }
-    const int target = byWord ? previousWordOffset(m_cursorOffset) : std::max(0, m_cursorOffset - 1);
+    const int target = byWord ? previousWordOffset(m_cursorOffset) : previousGraphemeOffset(m_cursorOffset);
     setCursorOffset(target, select);
     emit scrollToCursorRequested();
 }
@@ -542,7 +925,7 @@ void EditorController::moveCursorRight(bool select, bool byWord)
         emit scrollToCursorRequested();
         return;
     }
-    const int target = byWord ? nextWordOffset(m_cursorOffset) : std::min(m_buffer.totalLength(), m_cursorOffset + 1);
+    const int target = byWord ? nextWordOffset(m_cursorOffset) : nextGraphemeOffset(m_cursorOffset);
     setCursorOffset(target, select);
     emit scrollToCursorRequested();
 }
@@ -557,13 +940,15 @@ void EditorController::moveCursorVertical(int deltaLines, bool select)
         m_preferredColumn = pos.column;
     }
     const int targetLine = std::clamp(pos.line + deltaLines, 1, m_buffer.lineCount());
-    const int nextOffset = m_buffer.offsetForPosition(targetLine, m_preferredColumn);
+    const QString targetText = m_buffer.lineText(targetLine);
+    const int targetCol = span::graphics::unicode::clampSurrogateBoundary(targetText, m_preferredColumn - 1);
+    const int nextOffset = m_buffer.offsetForPosition(targetLine, targetCol + 1);
     const int nextAnchor = select ? m_selectionAnchor : nextOffset;
     if (nextOffset != m_cursorOffset || nextAnchor != m_selectionAnchor) {
         m_cursorOffset = nextOffset;
         m_selectionAnchor = nextAnchor;
         syncCursorMetrics(false);
-        emit repaintRequested();
+        emit cursorVisualChanged();
     }
     emit scrollToCursorRequested();
 }
@@ -619,36 +1004,112 @@ void EditorController::rerunSearch()
     m_currentMatchIndex = 0;
     m_searchValid = true;
     if (!m_searchQuery.isEmpty() && m_hasDocument) {
-        const QString fullText = m_buffer.toText();
+        QElapsedTimer budget;
+        budget.start();
         if (!m_searchRegex && !m_searchWholeWord) {
             const Qt::CaseSensitivity cs = m_searchCaseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
-            qsizetype pos = 0;
-            while (pos <= fullText.size() && m_matches.size() < kMaxSearchMatches) {
-                const qsizetype found = fullText.indexOf(m_searchQuery, pos, cs);
-                if (found < 0) {
-                    break;
+            if (!m_searchQuery.contains(QLatin1Char('\n'))) {
+                const QVector<QString> &lines = m_buffer.lines();
+                int lineOffset = 0;
+                const qsizetype queryLen = m_searchQuery.size();
+                for (int row = 0; row < lines.size() && m_matches.size() < kMaxSearchMatches; ++row) {
+                    const QString &line = lines.at(row);
+                    qsizetype pos = 0;
+                    while (pos <= line.size() && m_matches.size() < kMaxSearchMatches) {
+                        const qsizetype found = line.indexOf(m_searchQuery, pos, cs);
+                        if (found < 0) {
+                            break;
+                        }
+                        m_matches.push_back({lineOffset + int(found), lineOffset + int(found + queryLen)});
+                        pos = found + std::max<qsizetype>(1, queryLen);
+                    }
+                    lineOffset += int(line.size()) + 1;
                 }
-                m_matches.push_back({int(found), int(found + m_searchQuery.size())});
-                pos = found + std::max<qsizetype>(1, m_searchQuery.size());
+            } else {
+                const QString fullText = m_buffer.toText();
+                qsizetype pos = 0;
+                while (pos <= fullText.size() && m_matches.size() < kMaxSearchMatches) {
+                    const qsizetype found = fullText.indexOf(m_searchQuery, pos, cs);
+                    if (found < 0) {
+                        break;
+                    }
+                    m_matches.push_back({int(found), int(found + m_searchQuery.size())});
+                    pos = found + std::max<qsizetype>(1, m_searchQuery.size());
+                }
             }
         } else {
-            QRegularExpression expression(m_searchRegex ? m_searchQuery : QRegularExpression::escape(m_searchQuery));
-            QRegularExpression::PatternOptions options = QRegularExpression::UseUnicodePropertiesOption;
+            QString pattern = m_searchRegex ? m_searchQuery : QRegularExpression::escape(m_searchQuery);
+            if (m_searchWholeWord) {
+                pattern = QStringLiteral("\\b(?:%1)\\b").arg(pattern);
+            }
+            QRegularExpression::PatternOptions options =
+                QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
             if (!m_searchCaseSensitive) {
                 options |= QRegularExpression::CaseInsensitiveOption;
             }
-            expression.setPatternOptions(options);
-            if (m_searchWholeWord) {
-                expression.setPattern(QStringLiteral("\\b(?:%1)\\b").arg(expression.pattern()));
-            }
+            QRegularExpression expression(pattern, options);
             m_searchValid = expression.isValid();
             if (m_searchValid) {
-                auto iterator = expression.globalMatch(fullText);
+                const bool singleLine = m_searchRegex ? !regexMayMatchAcrossLines(m_searchQuery)
+                                                      : !m_searchQuery.contains(QLatin1Char('\n'));
                 int steps = 0;
-                while (iterator.hasNext() && m_matches.size() < kMaxSearchMatches && ++steps < kMaxRegexSteps) {
-                    const auto match = iterator.next();
-                    if (match.capturedLength() > 0) {
-                        m_matches.push_back({int(match.capturedStart()), int(match.capturedEnd())});
+                if (singleLine) {
+                    if (m_searchRegex) {
+                        const QString bounded = QStringLiteral("(*LIMIT_MATCH=%1)(*LIMIT_DEPTH=%2)%3")
+                                                    .arg(kRegexMatchLimit)
+                                                    .arg(kRegexDepthLimit)
+                                                    .arg(pattern);
+                        QRegularExpression limited(bounded, options);
+                        if (limited.isValid()) {
+                            expression = std::move(limited);
+                        }
+                    }
+                    const QVector<QString> &lines = m_buffer.lines();
+                    int lineOffset = 0;
+                    for (int row = 0;
+                         row < lines.size() && m_matches.size() < kMaxSearchMatches && steps < kMaxRegexSteps; ++row) {
+                        if ((row % kSearchTimeCheckStride) == 0 && budget.elapsed() >= kMaxSearchTimeMs) {
+                            break;
+                        }
+                        const QString &line = lines.at(row);
+                        auto iterator = expression.globalMatch(line);
+                        while (iterator.hasNext() && m_matches.size() < kMaxSearchMatches && ++steps < kMaxRegexSteps) {
+                            const auto match = iterator.next();
+                            if (match.capturedLength() > 0) {
+                                m_matches.push_back(
+                                    {lineOffset + int(match.capturedStart()), lineOffset + int(match.capturedEnd())});
+                            }
+                            if ((steps % kSearchTimeCheckStride) == 0 && budget.elapsed() >= kMaxSearchTimeMs) {
+                                steps = kMaxRegexSteps;
+                                break;
+                            }
+                        }
+                        lineOffset += int(line.size()) + 1;
+                    }
+                } else {
+                    const QString fullText = m_buffer.toText();
+                    if (m_searchRegex) {
+                        const qsizetype matchLimit =
+                            std::clamp<qsizetype>(fullText.size() * kFullTextMatchLimitScale,
+                                                  kFullTextRegexMatchLimitMin, kFullTextRegexMatchLimitMax);
+                        const QString bounded = QStringLiteral("(*LIMIT_MATCH=%1)(*LIMIT_DEPTH=%2)%3")
+                                                    .arg(matchLimit)
+                                                    .arg(kRegexDepthLimit)
+                                                    .arg(pattern);
+                        QRegularExpression limited(bounded, options);
+                        if (limited.isValid()) {
+                            expression = std::move(limited);
+                        }
+                    }
+                    auto iterator = expression.globalMatch(fullText);
+                    while (iterator.hasNext() && m_matches.size() < kMaxSearchMatches && ++steps < kMaxRegexSteps) {
+                        const auto match = iterator.next();
+                        if (match.capturedLength() > 0) {
+                            m_matches.push_back({int(match.capturedStart()), int(match.capturedEnd())});
+                        }
+                        if ((steps % kSearchTimeCheckStride) == 0 && budget.elapsed() >= kMaxSearchTimeMs) {
+                            break;
+                        }
                     }
                 }
             }
@@ -686,19 +1147,16 @@ QVariantMap EditorController::nextMatch(int cursorPosition, bool backwards) cons
         return {};
     }
     QPair<int, int> chosen = backwards ? m_matches.last() : m_matches.first();
+    const auto compareStart = [](const QPair<int, int> &m, int target) { return m.first < target; };
     if (backwards) {
-        for (int i = int(m_matches.size()) - 1; i >= 0; --i) {
-            if (m_matches.at(i).first < cursorPosition) {
-                chosen = m_matches.at(i);
-                break;
-            }
+        const auto it = std::lower_bound(m_matches.cbegin(), m_matches.cend(), cursorPosition, compareStart);
+        if (it != m_matches.cbegin()) {
+            chosen = *std::prev(it);
         }
-    } else {
-        for (const auto &match : m_matches) {
-            if (cursorPosition < 0 || match.first > cursorPosition) {
-                chosen = match;
-                break;
-            }
+    } else if (cursorPosition >= 0 && cursorPosition < std::numeric_limits<int>::max()) {
+        const auto it = std::lower_bound(m_matches.cbegin(), m_matches.cend(), cursorPosition + 1, compareStart);
+        if (it != m_matches.cend()) {
+            chosen = *it;
         }
     }
     return {{QStringLiteral("start"), chosen.first}, {QStringLiteral("end"), chosen.second}};
@@ -709,22 +1167,18 @@ bool EditorController::stepSearch(bool backwards)
     if (m_matches.isEmpty()) {
         return false;
     }
-    const int anchor =
-        backwards ? std::min(m_cursorOffset, m_selectionAnchor) : std::min(m_cursorOffset, m_selectionAnchor);
+    const int anchor = std::min(m_cursorOffset, m_selectionAnchor);
+    const auto compareStart = [](const QPair<int, int> &m, int target) { return m.first < target; };
     int chosenIndex = backwards ? int(m_matches.size()) - 1 : 0;
     if (backwards) {
-        for (int i = int(m_matches.size()) - 1; i >= 0; --i) {
-            if (m_matches.at(i).first < anchor) {
-                chosenIndex = i;
-                break;
-            }
+        const auto it = std::lower_bound(m_matches.cbegin(), m_matches.cend(), anchor, compareStart);
+        if (it != m_matches.cbegin()) {
+            chosenIndex = int(std::distance(m_matches.cbegin(), it)) - 1;
         }
-    } else {
-        for (int i = 0; i < m_matches.size(); ++i) {
-            if (m_matches.at(i).first > anchor) {
-                chosenIndex = i;
-                break;
-            }
+    } else if (anchor < std::numeric_limits<int>::max()) {
+        const auto it = std::lower_bound(m_matches.cbegin(), m_matches.cend(), anchor + 1, compareStart);
+        if (it != m_matches.cend()) {
+            chosenIndex = int(std::distance(m_matches.cbegin(), it));
         }
     }
     const auto &chosen = m_matches.at(chosenIndex);
@@ -777,11 +1231,11 @@ QVariantMap EditorController::highlightLines() const
 
 void EditorController::setBaseContent(const QString &text, bool existsInHead)
 {
-    QString cleanText = text;
-    cleanText.remove(QLatin1Char('\r'));
+    const QString cleanText = TextBuffer::normalizeLineEndings(text);
     m_hasBase = true;
-    m_baseLines = cleanText.split(QLatin1Char('\n'));
+    m_baseLines = existsInHead ? cleanText.split(QLatin1Char('\n')) : QStringList();
     m_existsInHead = existsInHead;
+    ++m_gitDiffGeneration;
     m_gitDiffTimer.start();
 }
 
@@ -790,9 +1244,11 @@ void EditorController::clearBaseContent()
     m_hasBase = false;
     m_baseLines.clear();
     m_existsInHead = false;
+    ++m_gitDiffGeneration;
     m_gitDiffTimer.stop();
-    const bool hadState =
-        !m_gitStatuses.isEmpty() || !m_deletedBefore.isEmpty() || m_gitAddedCount != 0 || m_gitDeletedCount != 0;
+    const bool hadState = m_gitAllAdded || !m_gitStatuses.isEmpty() || !m_deletedBefore.isEmpty()
+        || m_gitAddedCount != 0 || m_gitDeletedCount != 0;
+    m_gitAllAdded = false;
     m_gitStatuses.clear();
     m_deletedBefore.clear();
     m_gitAddedCount = 0;
@@ -808,78 +1264,46 @@ void EditorController::rebuildGitLines()
     if (!m_hasBase || !m_hasDocument) {
         return;
     }
-    QHash<int, QString> gitLines;
-    QSet<int> deletedBefore;
-    int addedCount = 0;
-    int deletedCount = 0;
-    const int currentLines = m_buffer.lineCount();
+    const int currentLineCount = m_buffer.lineCount();
+    const quint64 generation = ++m_gitDiffGeneration;
 
     if (!m_existsInHead) {
-        for (int line = 1; line <= currentLines; ++line) {
-            gitLines.insert(line, QStringLiteral("added"));
+        const bool unchanged = m_gitAllAdded && m_gitStatuses.isEmpty() && m_deletedBefore.isEmpty()
+            && m_gitAddedCount == currentLineCount && m_gitDeletedCount == 0;
+        if (unchanged) {
+            return;
         }
-        addedCount = currentLines;
-    } else {
-        int oldIndex = 0;
-        int newIndex = 0;
-        while (oldIndex < m_baseLines.size() && newIndex < currentLines) {
-            if (m_baseLines.at(oldIndex) == m_buffer.lineText(newIndex + 1)) {
-                ++oldIndex;
-                ++newIndex;
-                continue;
-            }
-            int oldMatch = -1;
-            int newMatch = -1;
-            for (int step = 1; step <= kDiffLookahead && oldIndex + step < m_baseLines.size(); ++step) {
-                if (m_baseLines.at(oldIndex + step) == m_buffer.lineText(newIndex + 1)) {
-                    oldMatch = step;
-                    break;
-                }
-            }
-            for (int step = 1; step <= kDiffLookahead && newIndex + step < currentLines; ++step) {
-                if (m_buffer.lineText(newIndex + step + 1) == m_baseLines.at(oldIndex)) {
-                    newMatch = step;
-                    break;
-                }
-            }
-            if (oldMatch > 0 && (newMatch < 0 || oldMatch <= newMatch)) {
-                deletedBefore.insert(newIndex + 1);
-                deletedCount += oldMatch;
-                oldIndex += oldMatch;
-            } else if (newMatch > 0) {
-                for (int step = 0; step < newMatch; ++step) {
-                    gitLines.insert(newIndex + step + 1, QStringLiteral("added"));
-                }
-                addedCount += newMatch;
-                newIndex += newMatch;
-            } else {
-                gitLines.insert(newIndex + 1, QStringLiteral("modified"));
-                ++addedCount;
-                ++deletedCount;
-                ++oldIndex;
-                ++newIndex;
-            }
-        }
-        if (newIndex < currentLines) {
-            addedCount += (currentLines - newIndex);
-            while (newIndex < currentLines) {
-                gitLines.insert(++newIndex, QStringLiteral("added"));
-            }
-        }
-        if (oldIndex < m_baseLines.size()) {
-            deletedCount += int(m_baseLines.size()) - oldIndex;
-            deletedBefore.insert(std::max(1, std::min(newIndex + 1, currentLines)));
-        }
-    }
-
-    if (gitLines == m_gitStatuses && deletedBefore == m_deletedBefore && addedCount == m_gitAddedCount
-        && deletedCount == m_gitDeletedCount) {
+        m_gitAllAdded = true;
+        m_gitStatuses.clear();
+        m_deletedBefore.clear();
+        m_gitAddedCount = currentLineCount;
+        m_gitDeletedCount = 0;
+        emit gitDiffChanged();
+        emit repaintRequested();
         return;
     }
-    m_gitStatuses = std::move(gitLines);
-    m_deletedBefore = std::move(deletedBefore);
-    m_gitAddedCount = addedCount;
-    m_gitDeletedCount = deletedCount;
-    emit gitDiffChanged();
-    emit repaintRequested();
+
+    const QStringList baseSnapshot = m_baseLines;
+    const QVector<QString> currentSnapshot = m_buffer.lines();
+    auto *watcher = new QFutureWatcher<GitDiffResult>(this);
+    connect(watcher, &QFutureWatcher<GitDiffResult>::finished, this, [this, watcher, generation]() {
+        GitDiffResult result = watcher->result();
+        watcher->deleteLater();
+        if (generation != m_gitDiffGeneration || !m_hasBase || !m_hasDocument || !m_existsInHead) {
+            return;
+        }
+        if (!m_gitAllAdded && result.gitLines == m_gitStatuses && result.deletedBefore == m_deletedBefore
+            && result.addedCount == m_gitAddedCount && result.deletedCount == m_gitDeletedCount) {
+            return;
+        }
+        m_gitAllAdded = false;
+        m_gitStatuses = std::move(result.gitLines);
+        m_deletedBefore = std::move(result.deletedBefore);
+        m_gitAddedCount = result.addedCount;
+        m_gitDeletedCount = result.deletedCount;
+        emit gitDiffChanged();
+        emit repaintRequested();
+    });
+    watcher->setFuture(
+        QtConcurrent::run([baseSnapshot, currentSnapshot]() { return computeGitDiff(baseSnapshot, currentSnapshot); }));
 }

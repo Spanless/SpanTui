@@ -1,11 +1,17 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QFuture>
+#include <QFutureWatcher>
 #include <QHash>
+#include <QList>
 #include <QPointer>
 #include <QSet>
 #include <QUrl>
 #include <QVariantList>
+
+#include <atomic>
+#include <memory>
 
 namespace span::application {
 
@@ -51,6 +57,8 @@ public:
     Q_INVOKABLE bool removeProject(const QString &projectPath);
     Q_INVOKABLE bool setExpanded(const QString &projectPath, bool expanded);
     Q_INVOKABLE void refreshFolders();
+    Q_INVOKABLE void refreshProject(const QString &projectPath);
+    bool refreshing() const { return m_fullRefreshRunning || !m_singleRefreshRunning.isEmpty(); }
     ProjectContext *contextForProject(const QString &projectPath);
     void setIdle(bool idle);
     void setGitEnabled(bool enabled);
@@ -76,6 +84,11 @@ private:
         int worktree = -1;
         bool valid() const { return row >= 0; }
     };
+    struct FolderProbe {
+        QString path;
+        bool available = false;
+        QString branch;
+    };
 
     Location locate(const QString &projectPath) const;
     const Project *project(const Location &location) const;
@@ -87,6 +100,9 @@ private:
     bool deleteRows(const QString &projectPath, bool withWorktrees);
     bool touchLastOpened(const QString &projectPath);
     void dropContext(const QString &projectPath);
+    void startProbe(const QStringList &paths, bool fullRefresh);
+    void applyProbeResults(quint64 generation, const QVector<FolderProbe> &results, bool fullRefresh,
+                           const QString &singlePath);
 
     QString m_databasePath;
     QString m_connectionName;
@@ -95,6 +111,15 @@ private:
     QSet<QString> m_foregroundProjects;
     bool m_idle = false;
     bool m_gitEnabled = true;
+    quint64 m_nextProbeGeneration = 0;
+    QHash<QString, quint64> m_pathProbeGeneration;
+    QList<QFuture<QVector<FolderProbe>>> m_activeProbes;
+    QList<QPointer<QFutureWatcher<QVector<FolderProbe>>>> m_probeWatchers;
+    std::shared_ptr<std::atomic<bool>> m_canceled = std::make_shared<std::atomic<bool>>(false);
+    bool m_fullRefreshRunning = false;
+    bool m_fullRefreshQueued = false;
+    QSet<QString> m_singleRefreshRunning;
+    QSet<QString> m_singleRefreshQueued;
 };
 
 }

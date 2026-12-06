@@ -1,5 +1,7 @@
 #pragma once
 
+#include "graphics/glyph_atlas.h"
+#include "graphics/glyph_vertex.h"
 #include "terminal/api/terminal_types.h"
 #include "terminal/render/terminal_font_set.h"
 #include "terminal/render/terminal_glyph_atlas.h"
@@ -19,26 +21,10 @@ struct TerminalRenderStyle {
     QVector<QColor> ansiPalette;
 };
 
-struct TerminalCellVertex {
-    float x = 0;
-    float y = 0;
-    float u = 0;
-    float v = 0;
-    uchar r = 0;
-    uchar g = 0;
-    uchar b = 0;
-    uchar a = 0;
-    uchar field = 0;
-    uchar color = 0;
-    uchar blink = 0;
-    uchar padding = 0;
-};
-static_assert(sizeof(TerminalCellVertex) == 24, "TerminalCellVertex is uploaded as is");
-
 struct TerminalRowGeometry {
-    QVector<TerminalCellVertex> vertices;
+    QVector<span::graphics::GlyphVertex> vertices;
     QVector<quint16> indices;
-    std::shared_ptr<const TerminalGlyphAtlas> atlas;
+    std::shared_ptr<const span::graphics::GlyphAtlas> atlas;
 };
 
 class TerminalRowGeometryBuilder final {

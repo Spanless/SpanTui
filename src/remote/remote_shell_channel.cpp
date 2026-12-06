@@ -16,6 +16,7 @@ constexpr char kMarkStart = '\x01';
 constexpr char kMarkEnd = '\x02';
 constexpr qsizetype kMaxStderr = 4096;
 constexpr qsizetype kMaxFrame = 256 * 1024 * 1024;
+constexpr qsizetype kShrinkBufferThreshold = 256 * 1024;
 
 QByteArray randomNonce()
 {
@@ -42,11 +43,19 @@ QVector<RemoteShellFrameParser::Frame> RemoteShellFrameParser::feed(const QByteA
     QVector<Frame> frames;
     m_buffer.append(bytes);
     const QByteArray prefix = QByteArray(1, kMarkStart) + m_nonce + ':';
+    const auto maybeShrinkBuffer = [this]() {
+        if (m_buffer.isEmpty() && m_buffer.capacity() > kShrinkBufferThreshold) {
+            m_buffer.squeeze();
+        }
+    };
     while (true) {
         if (!m_inFrame) {
             const qsizetype begin = m_buffer.indexOf(prefix);
             if (begin < 0) {
-                m_buffer = m_buffer.right(prefix.size() - 1);
+                if (m_buffer.size() > prefix.size() - 1) {
+                    m_buffer = m_buffer.right(prefix.size() - 1);
+                }
+                maybeShrinkBuffer();
                 return frames;
             }
             const qsizetype close = m_buffer.indexOf(kMarkEnd, begin);
@@ -57,6 +66,7 @@ QVector<RemoteShellFrameParser::Frame> RemoteShellFrameParser::feed(const QByteA
             const QByteArray header = m_buffer.mid(begin + prefix.size(),
                                                    close - begin - prefix.size());
             m_buffer.remove(0, close + 1);
+            maybeShrinkBuffer();
             const QList<QByteArray> fields = header.split(':');
             bool ok = false;
             const quint64 id = fields.value(0).toULongLong(&ok);
@@ -89,6 +99,7 @@ QVector<RemoteShellFrameParser::Frame> RemoteShellFrameParser::feed(const QByteA
         }
         frame.payload = m_buffer.left(end);
         m_buffer.remove(0, close + 1);
+        maybeShrinkBuffer();
         m_inFrame = false;
         m_scanFrom = 0;
         frames.push_back(std::move(frame));

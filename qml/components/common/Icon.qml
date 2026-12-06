@@ -18,11 +18,40 @@ Item {
     property bool pressed: false
     property bool active: false
     property bool tinted: true
+    property bool ready: false
+    property bool motionEngaged: false
+    property bool activeSnapshot: false
+    readonly property Window hostWindow: Window.window
+    readonly property bool windowVisible: hostWindow !== null
+                                          && hostWindow.visible
+                                          && hostWindow.visibility !== Window.Minimized
+                                          && hostWindow.visibility !== Window.Hidden
     readonly property bool glyphFilled: name.length > 0 && UiIcons.filled(name)
     readonly property bool animated: name.length > 0 && UiIcons.animated(name)
     readonly property bool moving: motionLoader.item !== null && motionLoader.item.engaged
     readonly property var restFrame: ({ matrix: Qt.matrix4x4(), opacity: 0, draw: 1,
                                         tint: 0, fill: 0, path: "" })
+
+    function syncMotionEngaged(): void {
+        motionEngaged = motionLoader.item !== null && motionLoader.item.engaged
+    }
+
+    Component.onCompleted: {
+        activeSnapshot = active
+        ready = true
+    }
+    onVisibleChanged: {
+        if (!visible)
+            activeSnapshot = active
+    }
+    onWindowVisibleChanged: {
+        if (!windowVisible)
+            activeSnapshot = active
+    }
+    onActiveChanged: {
+        if (!visible || !windowVisible)
+            activeSnapshot = active
+    }
 
     function tintColor(role: string): color {
         switch (role) {
@@ -87,7 +116,8 @@ Item {
         Loader {
             id: motionLoader
             anchors.fill: parent
-            active: root.animated
+            active: root.ready && root.visible && root.windowVisible && root.animated
+                    && (root.hovered || root.pressed || root.active || root.motionEngaged)
             sourceComponent: motionView
         }
     }
@@ -97,15 +127,31 @@ Item {
         id: motionView
 
         Item {
+            id: motionHost
             readonly property alias engaged: motion.engaged
+
+            // Defer motionEngaged updates so Loader.active never re-enters during activation/teardown.
+            onEngagedChanged: Qt.callLater(root.syncMotionEngaged)
+            Component.onCompleted: {
+                motion.hovered = Qt.binding(() => root.hovered)
+                motion.active = Qt.binding(() => root.active)
+                root.activeSnapshot = root.active
+                if (root.pressed)
+                    motion.press()
+                if (motion.engaged)
+                    Qt.callLater(root.syncMotionEngaged)
+            }
+            Component.onDestruction: {
+                root.activeSnapshot = root.active
+                Qt.callLater(root.syncMotionEngaged)
+            }
 
             IconMotion {
                 id: motion
                 catalog: UiIcons
                 name: root.name
-                hovered: root.hovered
                 hoverIntent: root.hoverIntent
-                active: root.active
+                active: root.activeSnapshot
                 reduceMotion: Appearance.reduceMotion
             }
 

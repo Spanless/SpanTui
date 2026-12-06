@@ -12,10 +12,15 @@ class DirectoryChangeWatcher final : public QObject {
     Q_OBJECT
 
 public:
+    enum class WatchScope {
+        ContentAndNames,
+        NamesOnly,
+    };
+
     explicit DirectoryChangeWatcher(QObject *parent = nullptr);
     ~DirectoryChangeWatcher() override;
 
-    bool watch(const QString &root);
+    bool watch(const QString &root, WatchScope scope = WatchScope::ContentAndNames);
     void stop();
     bool watching() const;
 

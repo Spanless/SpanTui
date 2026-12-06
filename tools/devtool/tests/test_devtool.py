@@ -102,6 +102,8 @@ class CiRoutingTests(unittest.TestCase):
 
     def test_foundation_or_tool_changes_trigger_full_suite(self) -> None:
         self.assertIsNone(affected_test_regex(["src/core/product_paths.cpp"]))
+        self.assertIsNone(affected_test_regex(["src/graphics/glyph_atlas.cpp"]))
+        self.assertIsNone(affected_test_regex(["shaders/glyph_quad.frag"]))
         self.assertIsNone(affected_test_regex(["CMakeLists.txt"]))
         self.assertIsNone(affected_test_regex(["tools/devtool/cli.py"]))
 

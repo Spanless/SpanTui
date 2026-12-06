@@ -1,68 +1,27 @@
 #pragma once
 
+#include "graphics/glyph_atlas.h"
+#include "terminal/api/terminal_types.h"
 #include "terminal/render/terminal_font_set.h"
 #include "terminal/render/terminal_glyph_rasterizer.h"
 
 #include <QFont>
 #include <QHash>
-#include <QImage>
-#include <QMutex>
-#include <QPoint>
-#include <QRectF>
+#include <QRect>
 #include <QVector>
 
+#include <array>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace span::terminal {
-
-class TerminalGlyphAtlas final {
-public:
-    enum class Page { Mask, Color };
-
-    struct Upload {
-        QPoint position;
-        QImage image;
-    };
-
-    TerminalGlyphAtlas(int maskSize, int colorSize);
-
-    int size(Page page) const { return sheet(page).size; }
-    static QPointF solidTexel() { return {1.5, 1.5}; }
-
-    std::optional<QPoint> insert(Page page, const QImage &image);
-    QImage copy(Page page, const QRect &rect) const;
-    qreal usage(Page page) const;
-
-    QVector<Upload> takeUploads(Page page, quint64 &revision) const;
-
-private:
-    struct Placed {
-        quint64 revision = 0;
-        QRect rect;
-    };
-
-    struct Sheet {
-        int size = 0;
-        QImage image;
-        quint64 revision = 1;
-        QVector<Placed> log;
-        int cleared = 0;
-        int shelfX = 0;
-        int shelfY = 0;
-        int shelfHeight = 0;
-    };
-
-    const Sheet &sheet(Page page) const { return m_sheets[page == Page::Color ? 1 : 0]; }
-    Sheet &sheet(Page page) { return m_sheets[page == Page::Color ? 1 : 0]; }
-
-    mutable QMutex m_mutex;
-    Sheet m_sheets[2];
-};
 
 // Preparation-thread only (not thread-safe); must be released on the acquiring thread (QRawFont affinity).
 class TerminalGlyphCache final {
 public:
+    static constexpr int kAsciiCacheSize = 128;
+
     TerminalGlyphCache();
     ~TerminalGlyphCache();
 
@@ -70,14 +29,32 @@ public:
 
     void setFonts(const TerminalFontSet &fonts);
 
+    void preload(const QVector<Line> &lines, const QVector<qsizetype> &batchRows);
     void load(const QVector<TerminalGlyphCell> &cells);
 
-    const TerminalGlyph &glyph(const TerminalGlyphCell &cell);
-    const TerminalGlyph &chrome(const TerminalCustomGlyph &glyph);
+    const span::graphics::GlyphMetrics &asciiGlyph(char32_t cp, int styleVariant);
+    const span::graphics::GlyphMetrics &codepointGlyph(char32_t cp, int styleVariant, const QRectF &cell, int columns);
+    const span::graphics::GlyphMetrics &glyph(const TerminalGlyphCell &cell);
+    const span::graphics::GlyphMetrics &chrome(const TerminalCustomGlyph &glyph);
 
-    std::shared_ptr<const TerminalGlyphAtlas> atlas() const { return m_atlas; }
+    std::shared_ptr<const span::graphics::GlyphAtlas> atlas() const { return m_atlas; }
 
 private:
+    struct CodepointKey {
+        char32_t codepoint = 0;
+        int styleVariant = 0;
+        int width = 0;
+
+        bool operator==(const CodepointKey &other) const noexcept
+        {
+            return codepoint == other.codepoint && styleVariant == other.styleVariant && width == other.width;
+        }
+        friend size_t qHash(const CodepointKey &key, size_t seed = 0) noexcept
+        {
+            return qHashMulti(seed, quint32(key.codepoint), key.styleVariant, key.width);
+        }
+    };
+
     struct GlyphKey {
         QString text;
         int font = 0;
@@ -94,22 +71,31 @@ private:
     };
 
     struct Entry {
-        TerminalGlyph glyph;
+        span::graphics::GlyphMetrics glyph;
         QRect slot;
         quint64 lastUse = 0;
     };
 
+    struct AsciiEntry {
+        bool valid = false;
+        Entry entry;
+    };
+
     int fontIndex(const QFont &font);
     GlyphKey keyFor(const TerminalGlyphCell &cell);
-    Entry place(TerminalGlyphRaster raster);
-    void replaceAtlas(TerminalGlyphAtlas::Page full);
+    Entry place(span::graphics::GlyphRaster raster);
+    void replaceAtlas(span::graphics::GlyphAtlas::Page full);
 
     TerminalFontSet m_fonts;
     std::optional<TerminalGlyphRasterizer> m_rasterizer;
-    std::shared_ptr<TerminalGlyphAtlas> m_atlas;
+    std::shared_ptr<span::graphics::GlyphAtlas> m_atlas;
     QVector<QFont> m_fontTable;
     int m_lastFont = -1;
+    int m_singleColumnWidthPx = 0;
+    int m_doubleColumnWidthPx = 0;
     quint64 m_clock = 0;
+    std::array<std::array<AsciiEntry, kAsciiCacheSize>, TerminalFontSet::kStyleVariantCount> m_ascii{};
+    QHash<CodepointKey, Entry> m_codepoints;
     QHash<GlyphKey, Entry> m_glyphs;
     QHash<std::pair<QString, int>, Entry> m_chrome;
 };

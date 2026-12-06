@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import SpanTui
 
@@ -45,9 +47,9 @@ Item {
         acceptedButtons: Qt.NoButton
     }
 
-    Tip {
+    HoverTip {
+        shown: root.hovered
         text: root.text
-        visible: root.text.length > 0 && root.hovered
         delay: Theme.tipDelayQuick
         wrap: true
         maxTextWidth: root.maxTooltipWidth

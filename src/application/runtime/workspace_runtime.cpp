@@ -29,12 +29,14 @@
 #include "workspace/scope.h"
 
 #include <QGuiApplication>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlError>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QStyleHints>
 #include <QTimer>
+#include <QtConcurrent>
 
 namespace span::application::runtime {
 namespace {
@@ -42,6 +44,7 @@ namespace {
 using span::workspace::Scope;
 
 constexpr int kStartupUpdateCheckDelayMs = 1500;
+constexpr int kLayoutPersistDelayMs = 150;
 
 QRect virtualDesktopGeometry()
 {
@@ -66,6 +69,22 @@ template <typename Source> void reportErrors(Source *source)
                      [](const QString &message) { qCritical().noquote() << "Application error:" << message; });
 }
 
+bool isMonitoringPaused(const QGuiApplication &app, const QWindow *window,
+                        const WindowTransitionCoordinator &transition)
+{
+    const Qt::ApplicationState appState = app.applicationState();
+    if (appState == Qt::ApplicationHidden || appState == Qt::ApplicationSuspended) {
+        return true;
+    }
+    if (!window) {
+        return true;
+    }
+    if (transition.phase() == WindowTransitionCoordinator::Minimized) {
+        return true;
+    }
+    const QWindow::Visibility visibility = window->visibility();
+    return !window->isVisible() || visibility == QWindow::Hidden || visibility == QWindow::Minimized;
+}
 }
 
 WorkspaceRuntime::WorkspaceRuntime(QGuiApplication &app, const LaunchOptions &launchOptions,
@@ -74,16 +93,21 @@ WorkspaceRuntime::WorkspaceRuntime(QGuiApplication &app, const LaunchOptions &la
       m_launchOptions(launchOptions),
       m_internal(internal),
       m_shortcuts(&m_preferences.workspace),
-      m_resourceMonitor([this] { return terminalResourceTargets(m_terminalManager); })
-{
-}
+      m_resourceMonitor(
+          [this] { return terminalResourceTargets(m_terminalManager, m_resourceMonitor.consumedSessionIds()); })
+{}
 
 WorkspaceRuntime::~WorkspaceRuntime()
 {
+    m_trashPurgeTimer.stop();
     // Destroy QML engine before context objects because bindings read them during teardown.
     m_uiHealthMonitor.reset();
     m_engine.reset();
     m_translator.reset();
+    flushLayoutPersist();
+    if (m_trashPurgeJob.isRunning()) {
+        m_trashPurgeJob.waitForFinished();
+    }
 }
 
 int WorkspaceRuntime::initialize()
@@ -105,6 +129,13 @@ int WorkspaceRuntime::initialize()
         return -1;
     }
     attachWindow();
+    const QString trashRoot = FileTreeModel::defaultTrashRoot();
+    m_trashPurgeTimer.setSingleShot(true);
+    m_trashPurgeTimer.setInterval(0);
+    QObject::connect(&m_trashPurgeTimer, &QTimer::timeout, &m_trashPurgeTimer, [this, trashRoot]() {
+        m_trashPurgeJob = QtConcurrent::run([trashRoot]() { FileTreeModel::purgeTrash(trashRoot); });
+    });
+    m_trashPurgeTimer.start();
     return 0;
 }
 
@@ -125,7 +156,6 @@ int WorkspaceRuntime::initializePersistence()
     }
     const QString databasePath = m_preferences.store.databasePath();
     if (auto *messages = MessageCenter::instance()) messages->initializePersistence(databasePath);
-    FileTreeModel::purgeTrash(FileTreeModel::defaultTrashRoot());
 
     // Resolve tools before creating project contexts so Git never runs with wrong/missing binary.
     m_tools = std::make_unique<ToolRegistry>(&m_preferences.workspace);
@@ -138,7 +168,7 @@ int WorkspaceRuntime::initializePersistence()
         if (tool != span::core::ExternalTool::Git) {
             return;
         }
-        m_shells->refresh();
+        m_shells->refreshIfGitChanged();
         m_projectRegistry->setGitEnabled(false);
         m_projectRegistry->setGitEnabled(m_tools->gitAvailable());
     });
@@ -219,14 +249,33 @@ void WorkspaceRuntime::wireLayout()
         }
     }
     m_workspaceLayout.reconcileReferences(scopes, sessionScopes);
-    const auto persistLayout = [this]() { m_preferences.store.setWorkspaceLayoutJson(m_workspaceLayout.toJson()); };
+    m_layoutPersistTimer.setSingleShot(true);
+    m_layoutPersistTimer.setInterval(kLayoutPersistDelayMs);
+    QObject::connect(&m_layoutPersistTimer, &QTimer::timeout, &m_preferences.store, [this]() { flushLayoutPersist(); });
+    const auto schedulePersist = [this]() { scheduleLayoutPersist(); };
     QObject::connect(&m_workspaceLayout, &span::workspace::WorkspaceLayout::tilesChanged, &m_preferences.store,
-                     persistLayout);
+                     schedulePersist);
     QObject::connect(&m_workspaceLayout, &span::workspace::WorkspaceLayout::layoutCommitted, &m_preferences.store,
-                     persistLayout);
+                     schedulePersist);
     if (!m_launchOptions.projectPath.isEmpty()) {
         m_projectRegistry->addProject(m_launchOptions.projectPath);
     }
+}
+
+void WorkspaceRuntime::scheduleLayoutPersist()
+{
+    m_layoutPersistDirty = true;
+    m_layoutPersistTimer.start();
+}
+
+void WorkspaceRuntime::flushLayoutPersist()
+{
+    m_layoutPersistTimer.stop();
+    if (!m_layoutPersistDirty) {
+        return;
+    }
+    m_layoutPersistDirty = false;
+    m_preferences.store.setWorkspaceLayoutJson(m_workspaceLayout.toJson());
 }
 
 void WorkspaceRuntime::wireProjectContext(ProjectContext *context)
@@ -246,6 +295,12 @@ void WorkspaceRuntime::wireRemoteContext(span::remote::RemoteHostContext *contex
     auto *files = context->fileModel();
     bindProgress(&m_taskProgress, files->transfers(), ProgressOwner::Remote);
     connectRemoteFileMessages(files, context);
+    context->setIdle(m_idleGovernor.idle());
+    context->setPaused(m_resourceMonitor.paused());
+    QObject::connect(&m_idleGovernor, &IdleGovernor::idleChanged, context,
+                     [this, context]() { context->setIdle(m_idleGovernor.idle()); });
+    QObject::connect(&m_resourceMonitor, &ResourceMonitor::pausedChanged, context,
+                     [this, context]() { context->setPaused(m_resourceMonitor.paused()); });
 }
 
 void WorkspaceRuntime::wireContexts()
@@ -319,7 +374,10 @@ void WorkspaceRuntime::prepareGraphics()
 
 void WorkspaceRuntime::wireLifecycle()
 {
-    QObject::connect(&m_app, &QCoreApplication::aboutToQuit, &m_preferences.store, &SettingsStore::saveNow);
+    QObject::connect(&m_app, &QCoreApplication::aboutToQuit, &m_preferences.store, [this]() {
+        flushLayoutPersist();
+        m_preferences.store.saveNow();
+    });
 }
 
 bool WorkspaceRuntime::loadQml()
@@ -419,6 +477,18 @@ void WorkspaceRuntime::attachWindow()
                          m_graphics->setRenderer(renderer.api, renderer.device, renderer.software);
                      });
     m_graphicsWatch->watch(m_window, m_graphics->softwareActive());
+    const auto syncMonitoringPaused = [this, window = QPointer<QWindow>(m_window)]() {
+        m_resourceMonitor.setPaused(isMonitoringPaused(m_app, window.data(), m_windowTransition));
+    };
+    QObject::connect(&m_app, &QGuiApplication::applicationStateChanged, &m_windowTransition,
+                     [syncMonitoringPaused](Qt::ApplicationState) { syncMonitoringPaused(); });
+    QObject::connect(&m_windowTransition, &WindowTransitionCoordinator::phaseChanged, &m_windowTransition,
+                     syncMonitoringPaused);
+    QObject::connect(m_window, &QWindow::visibilityChanged, &m_windowTransition,
+                     [syncMonitoringPaused](QWindow::Visibility) { syncMonitoringPaused(); });
+    QObject::connect(m_window, &QWindow::visibleChanged, &m_windowTransition,
+                     [syncMonitoringPaused](bool) { syncMonitoringPaused(); });
+    syncMonitoringPaused();
     m_uiHealthMonitor = std::make_unique<diagnostics::UiHealthMonitor>(
         &m_windowTransition, &m_terminalManager, &m_resourceMonitor, &m_preferences.store, m_window);
     m_uiHealthMonitor->start();
@@ -444,7 +514,11 @@ void WorkspaceRuntime::present(bool raiseForActivation)
         }
         m_windowTransition.attachWindow(window);
         if (m_internal.workspaceShot) {
-            configureWorkspaceShotWindow(m_internal, window);
+            WorkspaceVisualHarnessContext harnessContext;
+            harnessContext.appearance = &m_preferences.appearance;
+            harnessContext.layout = &m_workspaceLayout;
+            harnessContext.expectedGraphicsNotice = m_graphics->fallbackNotice();
+            configureWorkspaceShotWindow(m_internal, window, harnessContext);
         } else if (m_preferences.store.windowMaximized()) {
             window->showMaximized();
         } else {

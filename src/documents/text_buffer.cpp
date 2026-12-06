@@ -1,10 +1,13 @@
 #include "documents/text_buffer.h"
 
+#include "graphics/unicode_text.h"
+
 #include <algorithm>
 
 namespace {
 
 constexpr int kMaxUndoDepth = 2000;
+constexpr qint64 kMaxUndoBytes = 48 * 1024 * 1024;
 constexpr qint64 kUndoCoalesceMs = 400;
 constexpr int kDefaultTabWidth = 4;
 
@@ -41,27 +44,31 @@ TextBuffer::TextBuffer()
 
 QString TextBuffer::normalizeLineEndings(const QString &text)
 {
-    if (!text.contains(QLatin1Char('\r'))) {
+    const qsizetype firstCr = text.indexOf(QLatin1Char('\r'));
+    if (firstCr < 0) {
         return text;
     }
-    QString clean = text;
-    clean.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    clean.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    QString clean;
+    clean.reserve(text.size());
+    clean.append(QStringView(text).left(firstCr));
+    const QChar *data = text.constData();
+    const qsizetype len = text.size();
+    for (qsizetype i = firstCr; i < len; ++i) {
+        if (data[i] == QLatin1Char('\r')) {
+            clean.append(QLatin1Char('\n'));
+            if (i + 1 < len && data[i + 1] == QLatin1Char('\n')) {
+                ++i;
+            }
+        } else {
+            clean.append(data[i]);
+        }
+    }
     return clean;
 }
 
 int TextBuffer::expandedColumns(const QString &text, int tabWidth)
 {
-    const int width = std::max(1, tabWidth);
-    int columns = 0;
-    for (const QChar ch : text) {
-        if (ch == QLatin1Char('\t')) {
-            columns += width - (columns % width);
-        } else {
-            ++columns;
-        }
-    }
-    return columns;
+    return span::graphics::unicode::displayColumns(text, tabWidth);
 }
 
 int TextBuffer::leadingIndentColumns(const QString &text, int tabWidth)
@@ -83,7 +90,9 @@ int TextBuffer::leadingIndentColumns(const QString &text, int tabWidth)
 void TextBuffer::setText(const QString &text)
 {
     const QString clean = normalizeLineEndings(text);
+    const qsizetype newlineCount = clean.count(QLatin1Char('\n'));
     m_lines.clear();
+    m_lines.reserve(newlineCount + 1);
     m_totalLength = int(clean.size());
 
     qsizetype start = 0;
@@ -103,7 +112,10 @@ void TextBuffer::setText(const QString &text)
     m_lineOffsets[0] = 0;
     m_validOffsetsPrefix = 1;
     m_columnsDirty = true;
+    m_maxColumnsDirty = false;
     clearHistory();
+    m_currentStateId = ++m_nextStateId;
+    m_cleanStateId = m_currentStateId;
 }
 
 void TextBuffer::clear()
@@ -125,6 +137,28 @@ QString TextBuffer::toText() const
         out.append(m_lines.at(i));
     }
     return out;
+}
+
+bool TextBuffer::equalsText(QStringView text) const
+{
+    if (text.size() != m_totalLength) {
+        return false;
+    }
+    qsizetype pos = 0;
+    for (int i = 0; i < m_lines.size(); ++i) {
+        if (i > 0) {
+            if (pos >= text.size() || text.at(pos) != QLatin1Char('\n')) {
+                return false;
+            }
+            ++pos;
+        }
+        const QString &line = m_lines.at(i);
+        if (text.sliced(pos, line.size()) != QStringView(line)) {
+            return false;
+        }
+        pos += line.size();
+    }
+    return pos == text.size();
 }
 
 QString TextBuffer::slice(int startOffset, int endOffset) const
@@ -187,6 +221,7 @@ void TextBuffer::rebuildColumnCache(int tabWidth) const
     }
     m_maxColumns = widest;
     m_columnsDirty = false;
+    m_maxColumnsDirty = false;
 }
 
 int TextBuffer::maxColumns(int tabWidth) const
@@ -194,6 +229,13 @@ int TextBuffer::maxColumns(int tabWidth) const
     const int width = std::max(1, tabWidth);
     if (m_columnsDirty || m_cachedTabWidth != width) {
         rebuildColumnCache(width);
+    } else if (m_maxColumnsDirty) {
+        int widest = 0;
+        for (const int cols : m_lineColumns) {
+            widest = std::max(widest, cols);
+        }
+        m_maxColumns = widest;
+        m_maxColumnsDirty = false;
     }
     return m_maxColumns;
 }
@@ -215,6 +257,23 @@ void TextBuffer::ensureOffsetsThrough(int rowIndex) const
             m_lineOffsets[row] = m_lineOffsets[row - 1] + int(m_lines.at(row - 1).size()) + 1;
         }
         m_validOffsetsPrefix = target + 1;
+    }
+}
+
+void TextBuffer::ensureOffsetsForOffset(int offset) const
+{
+    if (m_lines.isEmpty()) {
+        return;
+    }
+    if (m_lineOffsets.size() != m_lines.size()) {
+        m_lineOffsets.resize(m_lines.size());
+        m_lineOffsets[0] = 0;
+        m_validOffsetsPrefix = 1;
+    }
+    while (m_validOffsetsPrefix < m_lines.size() && m_lineOffsets.at(m_validOffsetsPrefix - 1) <= offset) {
+        const int row = m_validOffsetsPrefix;
+        m_lineOffsets[row] = m_lineOffsets.at(row - 1) + int(m_lines.at(row - 1).size()) + 1;
+        ++m_validOffsetsPrefix;
     }
 }
 
@@ -249,9 +308,11 @@ TextPosition TextBuffer::positionForOffset(int offset) const
         return {1, 1};
     }
     const int clamped = std::clamp(offset, 0, m_totalLength);
-    ensureOffsetsThrough(int(m_lines.size()) - 1);
-    const auto it = std::upper_bound(m_lineOffsets.cbegin(), m_lineOffsets.cend(), clamped);
-    const int row = std::max(0, int(std::distance(m_lineOffsets.cbegin(), it)) - 1);
+    ensureOffsetsForOffset(clamped);
+    const auto begin = m_lineOffsets.cbegin();
+    const auto end = begin + m_validOffsetsPrefix;
+    const auto it = std::upper_bound(begin, end, clamped);
+    const int row = std::max(0, int(std::distance(begin, it)) - 1);
     const int col = clamped - m_lineOffsets.at(row);
     return {row + 1, col + 1};
 }
@@ -278,15 +339,17 @@ void TextBuffer::applyMutation(int startOffset, int removedLen, const QString &i
         QString &line = m_lines[startRow];
         line.replace(startCol, endCol - startCol, inserted);
         m_totalLength += int(inserted.size()) - (to - from);
-        m_validOffsetsPrefix = std::min(m_validOffsetsPrefix, startRow + 1);
+        m_validOffsetsPrefix = std::max(1, std::min(m_validOffsetsPrefix, startRow + 1));
         if (!m_columnsDirty && startRow < m_lineColumns.size()) {
             const int prevCols = m_lineColumns.at(startRow);
             const int nextCols = expandedColumns(line, m_cachedTabWidth);
             m_lineColumns[startRow] = nextCols;
-            if (nextCols >= m_maxColumns) {
-                m_maxColumns = nextCols;
-            } else if (prevCols == m_maxColumns) {
-                m_columnsDirty = true;
+            if (!m_maxColumnsDirty) {
+                if (nextCols >= m_maxColumns) {
+                    m_maxColumns = nextCols;
+                } else if (prevCols == m_maxColumns) {
+                    m_maxColumnsDirty = true;
+                }
             }
         }
         return;
@@ -314,6 +377,17 @@ void TextBuffer::applyMutation(int startOffset, int removedLen, const QString &i
 
     const int oldSpan = endRow - startRow + 1;
     const int newSpan = int(replacement.size());
+    const bool trackColumns = !m_columnsDirty && int(m_lineColumns.size()) == int(m_lines.size());
+    bool lostMax = false;
+    if (trackColumns && !m_maxColumnsDirty) {
+        for (int r = startRow; r <= endRow; ++r) {
+            if (m_lineColumns.at(r) == m_maxColumns) {
+                lostMax = true;
+                break;
+            }
+        }
+    }
+
     if (newSpan == oldSpan) {
         for (int i = 0; i < newSpan; ++i) {
             m_lines[startRow + i] = std::move(replacement[i]);
@@ -339,8 +413,43 @@ void TextBuffer::applyMutation(int startOffset, int removedLen, const QString &i
     if (!m_lineOffsets.isEmpty()) {
         m_lineOffsets[0] = 0;
     }
-    m_validOffsetsPrefix = std::max(1, std::min(m_validOffsetsPrefix, startRow + 1));
-    m_columnsDirty = true;
+    m_validOffsetsPrefix = std::max(1, std::min({m_validOffsetsPrefix, startRow + 1, int(m_lineOffsets.size())}));
+    if (trackColumns) {
+        if (newSpan < oldSpan) {
+            m_lineColumns.remove(startRow + newSpan, oldSpan - newSpan);
+        } else if (newSpan > oldSpan) {
+            m_lineColumns.insert(startRow + oldSpan, newSpan - oldSpan, 0);
+        }
+        int widestInSpan = 0;
+        for (int i = 0; i < newSpan; ++i) {
+            const int cols = expandedColumns(m_lines.at(startRow + i), m_cachedTabWidth);
+            m_lineColumns[startRow + i] = cols;
+            widestInSpan = std::max(widestInSpan, cols);
+        }
+        if (!m_maxColumnsDirty) {
+            if (widestInSpan >= m_maxColumns) {
+                m_maxColumns = widestInSpan;
+            } else if (lostMax) {
+                m_maxColumnsDirty = true;
+            }
+        }
+    } else {
+        m_columnsDirty = true;
+        m_maxColumnsDirty = false;
+    }
+}
+
+qint64 TextBuffer::editOpBytes(const EditOp &op)
+{
+    return qint64(op.removedText.size() + op.insertedText.size()) * qint64(sizeof(QChar)) + qint64(sizeof(EditOp));
+}
+
+void TextBuffer::trimUndoHistory()
+{
+    while (int(m_undoStack.size()) > kMaxUndoDepth || (m_undoStack.size() > 1 && m_undoBytes > kMaxUndoBytes)) {
+        m_undoBytes = std::max<qint64>(0, m_undoBytes - editOpBytes(m_undoStack.front()));
+        m_undoStack.pop_front();
+    }
 }
 
 bool TextBuffer::replaceRange(int startOffset, int endOffset, const QString &inserted, int cursorBefore,
@@ -365,14 +474,19 @@ bool TextBuffer::replaceRange(int startOffset, int endOffset, const QString &ins
     applyMutation(from, int(removed.size()), cleanInserted);
     m_redoStack.clear();
 
-    if (coalesceable && !m_undoStack.isEmpty()) {
-        EditOp &prev = m_undoStack.last();
-        if (prev.coalesceable && prev.removedText.isEmpty() && prev.startOffset + int(prev.insertedText.size()) == from
+    if (coalesceable && !m_undoStack.empty()) {
+        EditOp &prev = m_undoStack.back();
+        if (prev.coalesceable && prev.removedText.isEmpty() && prev.stateAfter != m_cleanStateId
+            && prev.startOffset + int(prev.insertedText.size()) == from
             && (nowMs - prev.timestampMs) <= kUndoCoalesceMs) {
             prev.insertedText.append(cleanInserted);
             prev.cursorAfter = cursorAfter;
             prev.anchorAfter = cursorAfter;
             prev.timestampMs = nowMs;
+            prev.stateAfter = ++m_nextStateId;
+            m_currentStateId = prev.stateAfter;
+            m_undoBytes += qint64(cleanInserted.size()) * qint64(sizeof(QChar));
+            trimUndoHistory();
             return true;
         }
     }
@@ -386,11 +500,13 @@ bool TextBuffer::replaceRange(int startOffset, int endOffset, const QString &ins
     op.cursorAfter = cursorAfter;
     op.anchorAfter = cursorAfter;
     op.timestampMs = nowMs;
+    op.stateBefore = m_currentStateId;
+    op.stateAfter = ++m_nextStateId;
     op.coalesceable = coalesceable;
+    m_currentStateId = op.stateAfter;
+    m_undoBytes += editOpBytes(op);
     m_undoStack.push_back(std::move(op));
-    if (m_undoStack.size() > kMaxUndoDepth) {
-        m_undoStack.removeFirst();
-    }
+    trimUndoHistory();
     return true;
 }
 
@@ -433,9 +549,9 @@ bool TextBuffer::insertNewlineAutoIndent(int cursorOffset, int anchorOffset, int
         return false;
     }
     const int nextCursor = from + cursorDelta;
-    if (!m_undoStack.isEmpty()) {
-        m_undoStack.last().cursorAfter = nextCursor;
-        m_undoStack.last().anchorAfter = nextCursor;
+    if (!m_undoStack.empty()) {
+        m_undoStack.back().cursorAfter = nextCursor;
+        m_undoStack.back().anchorAfter = nextCursor;
     }
     if (newCursorOut) {
         *newCursorOut = nextCursor;
@@ -525,19 +641,20 @@ bool TextBuffer::indentSelection(int cursorOffset, int anchorOffset, bool outden
         return false;
     }
 
+    const int endLineNewStart = offsetForLine(endPos.line);
     const auto adjustOffset = [&](int offset) {
         if (offset == selStart) {
             return std::max(blockStartOffset, offset + firstLineDelta);
         }
-        return std::max(blockStartOffset, offset + totalDelta);
+        return std::max(endLineNewStart, offset + totalDelta);
     };
     const int nextCursor = std::clamp(adjustOffset(clampedCursor), 0, m_totalLength);
     const int nextAnchor =
         (clampedCursor == clampedAnchor) ? nextCursor : std::clamp(adjustOffset(clampedAnchor), 0, m_totalLength);
 
-    if (!m_undoStack.isEmpty()) {
-        m_undoStack.last().cursorAfter = nextCursor;
-        m_undoStack.last().anchorAfter = nextAnchor;
+    if (!m_undoStack.empty()) {
+        m_undoStack.back().cursorAfter = nextCursor;
+        m_undoStack.back().anchorAfter = nextAnchor;
     }
     if (newCursorOut) {
         *newCursorOut = nextCursor;
@@ -550,11 +667,14 @@ bool TextBuffer::indentSelection(int cursorOffset, int anchorOffset, bool outden
 
 bool TextBuffer::undo(int *cursorOut, int *anchorOut)
 {
-    if (m_undoStack.isEmpty()) {
+    if (m_undoStack.empty()) {
         return false;
     }
-    EditOp op = m_undoStack.takeLast();
+    EditOp op = std::move(m_undoStack.back());
+    m_undoStack.pop_back();
+    m_undoBytes = std::max<qint64>(0, m_undoBytes - editOpBytes(op));
     applyMutation(op.startOffset, int(op.insertedText.size()), op.removedText);
+    m_currentStateId = op.stateBefore;
     if (cursorOut) {
         *cursorOut = std::clamp(op.cursorBefore, 0, m_totalLength);
     }
@@ -567,18 +687,22 @@ bool TextBuffer::undo(int *cursorOut, int *anchorOut)
 
 bool TextBuffer::redo(int *cursorOut, int *anchorOut)
 {
-    if (m_redoStack.isEmpty()) {
+    if (m_redoStack.empty()) {
         return false;
     }
-    EditOp op = m_redoStack.takeLast();
+    EditOp op = std::move(m_redoStack.back());
+    m_redoStack.pop_back();
     applyMutation(op.startOffset, int(op.removedText.size()), op.insertedText);
+    m_currentStateId = op.stateAfter;
     if (cursorOut) {
         *cursorOut = std::clamp(op.cursorAfter, 0, m_totalLength);
     }
     if (anchorOut) {
         *anchorOut = std::clamp(op.anchorAfter, 0, m_totalLength);
     }
+    m_undoBytes += editOpBytes(op);
     m_undoStack.push_back(std::move(op));
+    trimUndoHistory();
     return true;
 }
 
@@ -586,4 +710,12 @@ void TextBuffer::clearHistory()
 {
     m_undoStack.clear();
     m_redoStack.clear();
+    m_undoBytes = 0;
+}
+
+void TextBuffer::breakUndoCoalescing()
+{
+    if (!m_undoStack.empty()) {
+        m_undoStack.back().coalesceable = false;
+    }
 }

@@ -11,7 +11,9 @@
 #include <QSet>
 #include <QUrl>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 
 class MarkdownRemoteImageLoader final : public QObject {
     Q_OBJECT
@@ -24,6 +26,7 @@ public:
     };
 
     explicit MarkdownRemoteImageLoader(QObject *parent = nullptr);
+    ~MarkdownRemoteImageLoader() override;
 
     void setNetworkPolicyForTesting(NetworkPolicy policy);
     void setMaximumCachedImagesForTesting(qsizetype count);
@@ -56,6 +59,7 @@ private:
     NetworkPolicy m_policy;
     QNetworkAccessManager m_network;
     QSet<QUrl> m_pending;
+    QSet<QUrl> m_inFlight;
     QSet<QUrl> m_failed;
     QHash<QUrl, qint64> m_failedAt;
     QSet<QUrl> m_current;
@@ -66,4 +70,5 @@ private:
     qsizetype m_maximumCachedImages;
     int m_activeRequests = 0;
     quint64 m_generation = 0;
+    std::shared_ptr<std::atomic<quint64>> m_liveGeneration;
 };

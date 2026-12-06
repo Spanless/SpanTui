@@ -3,6 +3,7 @@
 #include "git/git_worktree_layout.h"
 
 #include <QDir>
+#include <QSignalSpy>
 #include <QTest>
 #include <QVariantList>
 #include <QVariantMap>
@@ -53,6 +54,9 @@ private slots:
     void parsesPublicGitFormats();
     void parsesQuotedAndBinaryDiffHeaders();
     void boundsDiffBodies();
+    void cachesDiffBodyVariantAndSlicesUnifiedDiffs();
+    void parsesConsolidatedCommitDetailsAndCoalescesModel();
+    void replaceKeepsHashRowsValidAcrossIntermediateSignals();
     void branchNameRules_data();
     void branchNameRules();
 };
@@ -360,6 +364,206 @@ void GitUnitTest::boundsDiffBodies()
     store.clear();
     QCOMPARE(store.size(), 0);
     QCOMPARE(store.bytes(), 0);
+}
+
+void GitUnitTest::cachesDiffBodyVariantAndSlicesUnifiedDiffs()
+{
+    GitDiffBody body;
+    body.digest = 0x123456789abcdef0ULL;
+    body.additions = 1;
+    body.append(GitDiffLine::Add, 0, 1, QStringLiteral("first"));
+    const QVariantMap initial = body.toVariant();
+    QCOMPARE(initial.value(QStringLiteral("digest")).toString(), QStringLiteral("123456789abcdef0"));
+    QCOMPARE(initial.value(QStringLiteral("lines")).toList().size(), 1);
+    QCOMPARE(body.toVariant(), initial);
+
+    body.additions = 2;
+    body.append(GitDiffLine::Add, 0, 2, QStringLiteral("second"));
+    const QVariantMap updated = body.toVariant();
+    QCOMPARE(updated.value(QStringLiteral("lines")).toList().size(), 2);
+    QCOMPARE(updated.value(QStringLiteral("totalLines")).toInt(), 2);
+    QCOMPARE(updated.value(QStringLiteral("additions")).toInt(), 2);
+
+    body.digest = 0xfedcba9876543210ULL;
+    QCOMPARE(body.toVariant().value(QStringLiteral("digest")).toString(), QStringLiteral("fedcba9876543210"));
+
+    const QByteArray crlfMulti = "diff --git a/one.txt b/one.txt\r\n"
+                                 "--- a/one.txt\r\n"
+                                 "+++ b/one.txt\r\n"
+                                 "@@ -1 +1 @@\r\n"
+                                 "-old\r\n"
+                                 "\\ No newline at end of file\r\n"
+                                 "+new\r\n"
+                                 "diff --git a/two.txt b/two.txt\r\n"
+                                 "--- a/two.txt\r\n"
+                                 "+++ b/two.txt\r\n"
+                                 "@@ -1 +1,2 @@\r\n"
+                                 " keep\r\n"
+                                 "+tail";
+    const QList<GitDiffFile> parsedA = GitRepositoryService::parseUnifiedDiffFiles(crlfMulti);
+    const QList<GitDiffFile> parsedB = GitRepositoryService::parseUnifiedDiffFiles(crlfMulti);
+    QCOMPARE(parsedA.size(), 2);
+    QCOMPARE(parsedA.at(0).body->lines.size(), 2);
+    QCOMPARE(parsedA.at(0).body->additions, 1);
+    QCOMPARE(parsedA.at(0).body->deletions, 1);
+    QCOMPARE(parsedA.at(1).body->lines.size(), 2);
+    QCOMPARE(parsedA.at(1).body->lines.last().text, QStringLiteral("tail"));
+    const QString digestA = parsedA.at(0).body->toVariant().value(QStringLiteral("digest")).toString();
+    const QString digestB = parsedB.at(0).body->toVariant().value(QStringLiteral("digest")).toString();
+    const QString digestOther = parsedA.at(1).body->toVariant().value(QStringLiteral("digest")).toString();
+    QVERIFY(!digestA.isEmpty());
+    QCOMPARE(digestA, digestB);
+    QVERIFY(digestA != digestOther);
+}
+
+void GitUnitTest::parsesConsolidatedCommitDetailsAndCoalescesModel()
+{
+    QByteArray rawOutput("Line one\n\nLine two\n");
+    rawOutput += '\0';
+    rawOutput += '\n';
+    rawOutput += QByteArray(":100644 100644 1111111 2222222 M") + '\0' + "src/app.cpp" + '\0';
+    rawOutput +=
+        QByteArray(":100644 100644 3333333 4444444 R095") + '\0' + "old/a\tb.txt" + '\0' + "new/a\tb.txt" + '\0';
+    rawOutput += QByteArray(":000000 100644 0000000 5555555 A") + '\0' + "assets/logo.png" + '\0';
+    rawOutput += QByteArray(":100644 000000 6666666 0000000 D") + '\0' + "gone.txt" + '\0';
+    rawOutput += '\0';
+    rawOutput += QByteArray("3\t1\tsrc/app.cpp") + '\0';
+    rawOutput += QByteArray("2\t4\t") + '\0' + "old/a\tb.txt" + '\0' + "new/a\tb.txt" + '\0';
+    rawOutput += QByteArray("-\t-\tassets/logo.png") + '\0';
+    rawOutput += QByteArray("0\t5\tgone.txt") + '\0';
+
+    QString body;
+    QVariantList files;
+    GitRepositoryService::parseCommitDetails(rawOutput, &body, &files);
+    QCOMPARE(body, QStringLiteral("Line one\n\nLine two"));
+    QCOMPARE(files.size(), 4);
+
+    const QVariantMap modified = files.at(0).toMap();
+    QCOMPARE(modified.value(QStringLiteral("path")).toString(), QStringLiteral("src/app.cpp"));
+    QCOMPARE(modified.value(QStringLiteral("name")).toString(), QStringLiteral("app.cpp"));
+    QCOMPARE(modified.value(QStringLiteral("status")).toString(), QStringLiteral("modified"));
+    QCOMPARE(modified.value(QStringLiteral("additions")).toInt(), 3);
+    QCOMPARE(modified.value(QStringLiteral("deletions")).toInt(), 1);
+    QVERIFY(!modified.value(QStringLiteral("binary")).toBool());
+
+    const QVariantMap renamed = files.at(1).toMap();
+    QCOMPARE(renamed.value(QStringLiteral("path")).toString(), QStringLiteral("new/a\tb.txt"));
+    QCOMPARE(renamed.value(QStringLiteral("oldPath")).toString(), QStringLiteral("old/a\tb.txt"));
+    QCOMPARE(renamed.value(QStringLiteral("name")).toString(), QStringLiteral("a\tb.txt"));
+    QCOMPARE(renamed.value(QStringLiteral("status")).toString(), QStringLiteral("renamed"));
+    QCOMPARE(renamed.value(QStringLiteral("additions")).toInt(), 2);
+    QCOMPARE(renamed.value(QStringLiteral("deletions")).toInt(), 4);
+
+    const QVariantMap addedBinary = files.at(2).toMap();
+    QCOMPARE(addedBinary.value(QStringLiteral("path")).toString(), QStringLiteral("assets/logo.png"));
+    QCOMPARE(addedBinary.value(QStringLiteral("status")).toString(), QStringLiteral("added"));
+    QVERIFY(addedBinary.value(QStringLiteral("binary")).toBool());
+
+    const QVariantMap deleted = files.at(3).toMap();
+    QCOMPARE(deleted.value(QStringLiteral("path")).toString(), QStringLiteral("gone.txt"));
+    QCOMPARE(deleted.value(QStringLiteral("status")).toString(), QStringLiteral("deleted"));
+    QCOMPARE(deleted.value(QStringLiteral("deletions")).toInt(), 5);
+
+    QString emptyBody;
+    QVariantList emptyFiles;
+    GitRepositoryService::parseCommitDetails(QByteArray("only body\n") + '\0' + '\n', &emptyBody, &emptyFiles);
+    QCOMPARE(emptyBody, QStringLiteral("only body"));
+    QVERIFY(emptyFiles.isEmpty());
+
+    const auto commitRow = [](const QByteArray &hash, const QByteArray &parents) {
+        return QByteArrayList{hash, hash.left(7), parents, "A", "a@example.com", "2026-01-01T00:00:00Z", "", hash, ""}
+                   .join('\0')
+            + '\x1e';
+    };
+    GitRepositoryService::HistoryGraph graph;
+    const QVariantList chain =
+        GitRepositoryService::parseHistoryPage(commitRow("C", "B") + commitRow("B", "A") + commitRow("A", ""), &graph);
+    QCOMPARE(chain.size(), 3);
+    QVERIFY(graph.lanes.isEmpty());
+    QVERIFY(graph.lineColor.isEmpty());
+
+    const auto item = [](const QString &hash, const QString &label) {
+        return QVariant(QVariantMap{{QStringLiteral("hash"), hash}, {QStringLiteral("label"), label}});
+    };
+    GitItemModel model;
+    model.replace({item(QStringLiteral("a"), QStringLiteral("1")), item(QStringLiteral("b"), QStringLiteral("2")),
+                   item(QStringLiteral("c"), QStringLiteral("3")), item(QStringLiteral("d"), QStringLiteral("4")),
+                   item(QStringLiteral("e"), QStringLiteral("5"))});
+    QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+    QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+    QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+    QVERIFY(
+        model.replace({item(QStringLiteral("a"), QStringLiteral("1x")), item(QStringLiteral("x"), QStringLiteral("10")),
+                       item(QStringLiteral("y"), QStringLiteral("11")), item(QStringLiteral("d"), QStringLiteral("4")),
+                       item(QStringLiteral("e"), QStringLiteral("5x"))}));
+    QCOMPARE(removed.count(), 1);
+    QCOMPARE(removed.constFirst().at(1).toInt(), 1);
+    QCOMPARE(removed.constFirst().at(2).toInt(), 2);
+    QCOMPARE(inserted.count(), 1);
+    QCOMPARE(inserted.constFirst().at(1).toInt(), 1);
+    QCOMPARE(inserted.constFirst().at(2).toInt(), 2);
+    QCOMPARE(changed.count(), 2);
+    QCOMPARE(model.count(), 5);
+    QCOMPARE(model.itemAt(0).value(QStringLiteral("label")).toString(), QStringLiteral("1x"));
+    QCOMPARE(model.itemAt(1).value(QStringLiteral("hash")).toString(), QStringLiteral("x"));
+    QCOMPARE(model.itemAt(2).value(QStringLiteral("hash")).toString(), QStringLiteral("y"));
+    QCOMPARE(model.itemAt(4).value(QStringLiteral("label")).toString(), QStringLiteral("5x"));
+}
+
+void GitUnitTest::replaceKeepsHashRowsValidAcrossIntermediateSignals()
+{
+    const auto item = [](const QString &hash, const QString &label) {
+        return QVariant(QVariantMap{{QStringLiteral("hash"), hash}, {QStringLiteral("label"), label}});
+    };
+    GitItemModel model;
+    model.replace({item(QStringLiteral("a"), QStringLiteral("1")), item(QStringLiteral("b"), QStringLiteral("2")),
+                   item(QStringLiteral("c"), QStringLiteral("3")), item(QStringLiteral("d"), QStringLiteral("4")),
+                   item(QStringLiteral("e"), QStringLiteral("5"))});
+    QCOMPARE(model.rowOfHash(QStringLiteral("d")), 3);
+
+    int rowOfDBeforeRemove = -2;
+    int rowOfDAfterRemove = -2;
+    int rowOfBAfterRemove = -2;
+    int rowOfDBeforeInsert = -2;
+    int rowOfXAfterInsert = -2;
+    int rowOfDAfterInsert = -2;
+    QObject::connect(&model, &QAbstractItemModel::rowsAboutToBeRemoved, &model,
+                     [&]() { rowOfDBeforeRemove = model.rowOfHash(QStringLiteral("d")); });
+    QObject::connect(&model, &QAbstractItemModel::rowsRemoved, &model, [&]() {
+        rowOfDAfterRemove = model.rowOfHash(QStringLiteral("d"));
+        rowOfBAfterRemove = model.rowOfHash(QStringLiteral("b"));
+    });
+    QObject::connect(&model, &QAbstractItemModel::rowsAboutToBeInserted, &model,
+                     [&]() { rowOfDBeforeInsert = model.rowOfHash(QStringLiteral("d")); });
+    QObject::connect(&model, &QAbstractItemModel::rowsInserted, &model, [&]() {
+        rowOfXAfterInsert = model.rowOfHash(QStringLiteral("x"));
+        rowOfDAfterInsert = model.rowOfHash(QStringLiteral("d"));
+    });
+
+    QVERIFY(
+        model.replace({item(QStringLiteral("a"), QStringLiteral("1x")), item(QStringLiteral("x"), QStringLiteral("10")),
+                       item(QStringLiteral("y"), QStringLiteral("11")), item(QStringLiteral("d"), QStringLiteral("4")),
+                       item(QStringLiteral("e"), QStringLiteral("5x"))}));
+    QCOMPARE(rowOfDBeforeRemove, 3);
+    QCOMPARE(rowOfDAfterRemove, 1);
+    QCOMPARE(rowOfBAfterRemove, -1);
+    QCOMPARE(rowOfDBeforeInsert, 1);
+    QCOMPARE(rowOfXAfterInsert, 1);
+    QCOMPARE(rowOfDAfterInsert, 3);
+    QCOMPARE(model.rowOfHash(QStringLiteral("a")), 0);
+    QCOMPARE(model.rowOfHash(QStringLiteral("x")), 1);
+    QCOMPARE(model.rowOfHash(QStringLiteral("y")), 2);
+    QCOMPARE(model.rowOfHash(QStringLiteral("d")), 3);
+    QCOMPARE(model.rowOfHash(QStringLiteral("e")), 4);
+    QCOMPARE(model.rowOfHash(QStringLiteral("b")), -1);
+    QCOMPARE(model.rowOfHash(QStringLiteral("c")), -1);
+
+    QVERIFY(model.replace({}));
+    QCOMPARE(model.rowOfHash(QStringLiteral("a")), -1);
+    QVERIFY(model.replace(
+        {item(QStringLiteral("x"), QStringLiteral("1")), item(QStringLiteral("d"), QStringLiteral("2"))}));
+    QCOMPARE(model.rowOfHash(QStringLiteral("x")), 0);
+    QCOMPARE(model.rowOfHash(QStringLiteral("d")), 1);
 }
 
 void GitUnitTest::branchNameRules_data()

@@ -18,6 +18,7 @@ class RemoteShellChannelTest final : public QObject {
 private slots:
     void parserSkipsLoginNoiseAndSplitChunks();
     void parserIgnoresForeignNonce();
+    void parserDrainsLargeFrameBuffer();
     void pathHelpersStayInsideTheTree();
     void fileModelRefusesUnsafeRequestsLocally();
     void listingParsesFindRecords();
@@ -61,6 +62,20 @@ void RemoteShellChannelTest::parserIgnoresForeignNonce()
     const auto frames = parser.feed(frameFor("abc", 2, "real", 0));
     QCOMPARE(frames.size(), 1);
     QCOMPARE(frames.at(0).payload, QByteArray("real"));
+}
+
+void RemoteShellChannelTest::parserDrainsLargeFrameBuffer()
+{
+    RemoteShellFrameParser parser("abc");
+    const QByteArray large(300 * 1024, 'x');
+    const auto frames = parser.feed(frameFor("abc", 1, large, 0));
+    QCOMPARE(frames.size(), 1);
+    QCOMPARE(frames.at(0).payload, large);
+    QCOMPARE(parser.bufferedBytes(), 0);
+    const auto next = parser.feed(frameFor("abc", 2, "ok", 0));
+    QCOMPARE(next.size(), 1);
+    QCOMPARE(next.at(0).payload, QByteArray("ok"));
+    QCOMPARE(parser.bufferedBytes(), 0);
 }
 
 void RemoteShellChannelTest::pathHelpersStayInsideTheTree()
@@ -127,11 +142,15 @@ void RemoteShellChannelTest::listingParsesFindRecords()
     QCOMPARE(listing.entries.size(), 3);
     QCOMPARE(listing.entries.at(0).path, QStringLiteral("/home/me/src"));
     QVERIFY(listing.entries.at(0).isDir);
+    QVERIFY(listing.entries.at(0).sizeText.isEmpty());
+    QVERIFY(!listing.entries.at(0).modifiedText.isEmpty());
     QVERIFY(listing.entries.at(1).isLink);
     QVERIFY(listing.entries.at(1).isDir);
     QCOMPARE(listing.entries.at(2).name, QStringLiteral("name\twith tab"));
     QCOMPARE(listing.entries.at(2).size, qint64(12));
     QCOMPARE(listing.entries.at(2).modifiedSecs, qint64(1700000002));
+    QVERIFY(!listing.entries.at(2).sizeText.isEmpty());
+    QVERIFY(!listing.entries.at(2).modifiedText.isEmpty());
     QCOMPARE(listing.entries.at(2).owner, QStringLiteral("root"));
 }
 

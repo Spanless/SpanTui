@@ -50,12 +50,14 @@ struct TerminalBoxDrawingGeometry {
 
 class TerminalBoxDrawing final {
 public:
+    static bool supports(char32_t codepoint);
     static bool supports(const QString &text);
     static TerminalBoxDrawingGeometry geometry(const QString &text, const QRectF &cell, qreal devicePixelRatio);
 };
 
 class TerminalBlockElements final {
 public:
+    static bool supports(char32_t codepoint);
     static bool supports(const QString &text);
     static QVector<QRectF> rectangles(const QString &text, const QRectF &cell, qreal devicePixelRatio);
 };
@@ -72,6 +74,7 @@ struct TerminalBrailleGeometry {
 
 class TerminalBraille final {
 public:
+    static bool supports(char32_t codepoint);
     static bool supports(const QString &text);
     static TerminalBrailleGeometry geometry(const QString &text, const QRectF &cell, qreal devicePixelRatio);
 };

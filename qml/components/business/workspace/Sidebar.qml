@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
@@ -5,13 +7,14 @@ import SpanTui
 
 Item {
     id: root
-    property int sessionRevision: 0
+    property int sessionListRevision: 0
+    property int sessionStateRevision: 0
     readonly property Window hostWindow: Window.window
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
     readonly property real topBandHeight: hostWindow && hostWindow.topBarHeight > 0
                                           ? hostWindow.topBarHeight : Theme.paneHeaderH
 
-    function openProjectMenu(source, x, y, projectPath, projectName) {
+    function openProjectMenu(source: Item, x: real, y: real, projectPath: string, projectName: string): void {
         ProjectRegistry.refreshFolders()
         OpenTargets.refresh()
         const mainProject = ProjectRegistry.parentProject(projectPath)
@@ -103,7 +106,7 @@ Item {
         contextMenu.openAt(source, x, y, items)
     }
 
-    function openSessionMenu(source, x, y, sessionIndex, sessionId, sessionName) {
+    function openSessionMenu(source: Item, x: real, y: real, sessionIndex: int, sessionId: string, sessionName: string): void {
         contextMenu.openAt(source, x, y, [
             { text: qsTr("Rename session"), icon: "pencil",
               action: function() {
@@ -123,7 +126,7 @@ Item {
         ])
     }
 
-    function openHostMenu(source, x, y, hostId, hostName) {
+    function openHostMenu(source: Item, x: real, y: real, hostId: string, hostName: string): void {
         contextMenu.openAt(source, x, y, [
             { text: qsTr("New terminal"), icon: "terminal",
               action: function() { WorkspaceController.createRemoteSession(hostId) } },
@@ -180,11 +183,9 @@ Item {
         readonly property int sessionIndex: modelData.index
         readonly property string sessionId: modelData.sessionId
         readonly property string sessionName: modelData.name
-        readonly property TerminalSession termSession: {
-            const _ = root.sessionRevision
-            return TerminalManager.session(sessionRow.sessionId)
-        }
-        readonly property bool isBusy: termSession ? (termSession.running && termSession.active) : false
+        readonly property TerminalSession termSession:
+            root.sessionStateRevision >= 0 ? TerminalManager.session(sessionRow.sessionId) : null
+        readonly property bool isBusy: termSession !== null && termSession.running && termSession.active
         readonly property color statusColor: {
             if (!termSession || !termSession.running)
                 return Theme.muted
@@ -193,15 +194,12 @@ Item {
         icon: "terminal"
         contentColor: statusColor
         shimmer: isBusy
-        label: {
-            const _ = root.sessionRevision
-            return TerminalManager.sessionTitle(sessionRow.sessionId)
-                  || sessionRow.sessionName || qsTr("Terminal")
-        }
-        selected: SessionModel.activeSessionId === sessionId
+        label: (termSession ? termSession.title : "")
+               || sessionRow.sessionName || qsTr("Terminal")
+        selected: root.sessionStateRevision >= 0 && SessionModel.activeSessionId === sessionRow.sessionId
         onClicked: mouse => {
             if (mouse.button === Qt.RightButton) {
-                root.openSessionMenu(mouseArea, mouse.x, mouse.y,
+                root.openSessionMenu(sessionRow.mouseArea, mouse.x, mouse.y,
                     sessionIndex, sessionId, sessionName)
                 return
             }
@@ -220,10 +218,8 @@ Item {
         property int nestedCount: 0
         default property alias nested: nestedColumn.data
         readonly property real childIndent: worktree ? Theme.iconMd + Theme.spaceSm : 0
-        readonly property var sessions: {
-            const revision = root.sessionRevision
-            return SessionModel.sessionsForProject(path)
-        }
+        readonly property var sessions:
+            root.sessionListRevision >= 0 ? SessionModel.sessionsForProject(path) : []
         spacing: Theme.spaceSm
 
         ListItem {
@@ -234,7 +230,7 @@ Item {
             onToggled: ProjectRegistry.setExpanded(node.path, !node.expanded)
             onClicked: mouse => {
                 if (mouse.button === Qt.RightButton)
-                    root.openProjectMenu(mouseArea, mouse.x, mouse.y, node.path, node.name)
+                    root.openProjectMenu(nodeHeader.mouseArea, mouse.x, mouse.y, node.path, node.name)
             }
             RowLayout {
                 id: projectHeaderRow
@@ -277,8 +273,8 @@ Item {
                     onClicked: WorkspaceController.createSession(node.path)
                 }
             }
-            Tip {
-                visible: nodeHeader.hovered && !node.available
+            HoverTip {
+                shown: nodeHeader.hovered && !node.available
                 text: qsTr("Folder not found: %1 — right-click to remove it from the list").arg(node.path)
             }
         }
@@ -311,12 +307,12 @@ Item {
 
     Connections {
         target: SessionModel
-        function onSessionsChanged() { root.sessionRevision += 1 }
-        function onActiveSessionIdChanged() { root.sessionRevision += 1 }
+        function onSessionsChanged(): void { root.sessionListRevision += 1 }
+        function onActiveSessionIdChanged(): void { root.sessionStateRevision += 1 }
     }
     Connections {
         target: TerminalManager
-        function onSessionStatesChanged() { root.sessionRevision += 1 }
+        function onSessionStatesChanged(): void { root.sessionStateRevision += 1 }
     }
 
     Item {
@@ -549,10 +545,8 @@ Item {
                     required property string name
                     required property string address
                     required property bool expanded
-                    readonly property var sessions: {
-                        const revision = root.sessionRevision
-                        return SessionModel.sessionsForRemoteHost(hostId)
-                    }
+                    readonly property var sessions:
+                        root.sessionListRevision >= 0 ? SessionModel.sessionsForRemoteHost(hostId) : []
                     width: hostList.width - Theme.spaceMd
                     height: hostColumn.implicitHeight
 
@@ -569,7 +563,7 @@ Item {
                             onToggled: RemoteHosts.setExpanded(hostItem.hostId, !hostItem.expanded)
                             onClicked: mouse => {
                                 if (mouse.button === Qt.RightButton) {
-                                    root.openHostMenu(mouseArea, mouse.x, mouse.y,
+                                    root.openHostMenu(hostHeader.mouseArea, mouse.x, mouse.y,
                                                       hostItem.hostId, hostItem.name)
                                 }
                             }
@@ -587,8 +581,8 @@ Item {
                                     elide: Text.ElideRight
                                 }
                             }
-                            Tip {
-                                visible: hostHeader.hovered
+                            HoverTip {
+                                shown: hostHeader.hovered
                                 text: qsTr("%1 — double-click to open a terminal").arg(hostItem.address)
                             }
                         }

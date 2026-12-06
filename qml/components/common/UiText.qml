@@ -14,6 +14,11 @@ RenderText {
     property color shimmerColor: Theme.dark ? "#ffffff" : "#a7f3d0" // style-ok: shimmer beam tint
     readonly property int shimmerSweepMs: 1300
     readonly property int shimmerGapMs: 1100
+    readonly property Window hostWindow: Window.window
+    readonly property bool windowVisible: hostWindow !== null
+                                          && hostWindow.visible
+                                          && hostWindow.visibility !== Window.Minimized
+                                          && hostWindow.visibility !== Window.Hidden
 
     readonly property int pixelSize: {
         const _revision = Appearance.fontRevision
@@ -45,7 +50,7 @@ RenderText {
     Loader {
         id: shimmerLoader
         anchors.fill: parent
-        active: root.shimmer && root.visible && !Appearance.reduceMotion
+        active: root.shimmer && root.visible && root.windowVisible && !Appearance.reduceMotion
         sourceComponent: Item {
             id: shimmerHost
             anchors.fill: parent

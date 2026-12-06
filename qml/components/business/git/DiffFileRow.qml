@@ -151,16 +151,13 @@ ListItem {
         }
     }
 
-    // Lazy Loader: instantiating a ToolTip per row hurts scroll performance.
-    Loader {
-        anchors.fill: parent
-        active: root.hovered && (nameText.truncated || oldText.truncated
-                                 || (dirText.visible && dirText.truncated))
-        sourceComponent: Item {
-            Tip {
-                visible: true
-                text: root.renamed ? root.oldPath + " → " + root.path : root.path
-            }
-        }
+    readonly property bool tipNeeded: nameText.truncated || oldText.truncated
+                                      || (dirText.visible && dirText.truncated)
+
+    HoverTip {
+        shown: root.hovered && root.tipNeeded
+        text: root.path.length > 0
+              ? (root.renamed ? root.oldPath + " → " + root.path : root.path)
+              : ""
     }
 }

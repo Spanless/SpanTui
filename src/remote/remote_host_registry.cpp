@@ -11,10 +11,15 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QThreadPool>
 #include <QUuid>
+#include <QWaitCondition>
 
 #include <algorithm>
 
@@ -85,11 +90,20 @@ bool sameDestination(const SshEndpoint &a, const SshEndpoint &b)
 
 } // namespace
 
+struct RemoteHostRegistry::OrphanCleanup {
+    QMutex mutex;
+    QSet<QString> keptIds;
+    bool active = false;
+    bool canceled = false;
+    QWaitCondition done;
+};
+
 RemoteHostRegistry::RemoteHostRegistry(QString databasePath, SshAskpassBroker *broker, QObject *parent)
     : QAbstractListModel(parent),
       m_databasePath(std::move(databasePath)),
       m_connectionName(QStringLiteral("remote-hosts-%1").arg(QUuid::createUuid().toString(QUuid::Id128))),
-      m_broker(broker)
+      m_broker(broker),
+      m_orphanCleanup(std::make_shared<OrphanCleanup>())
 {
     m_loaded = load();
     if (m_loaded) {
@@ -103,6 +117,13 @@ RemoteHostRegistry::RemoteHostRegistry(QString databasePath, SshAskpassBroker *b
 
 RemoteHostRegistry::~RemoteHostRegistry()
 {
+    {
+        QMutexLocker lock(&m_orphanCleanup->mutex);
+        m_orphanCleanup->canceled = true;
+        while (m_orphanCleanup->active) {
+            m_orphanCleanup->done.wait(&m_orphanCleanup->mutex);
+        }
+    }
     {
         QSqlDatabase db = QSqlDatabase::database(m_connectionName, false);
         if (db.isValid()) {
@@ -284,6 +305,12 @@ QString RemoteHostRegistry::saveHost(const QVariantMap &fields)
         typedSecrets.insert(int(SshPromptKind::Password), QString());
     }
 
+    {
+        QMutexLocker lock(&m_orphanCleanup->mutex);
+        m_orphanCleanup->keptIds.insert(host.id);
+        m_orphanCleanup->keptIds.insert(host.id + QStringLiteral(".staged"));
+        m_orphanCleanup->keptIds.insert(host.id + QStringLiteral(".previous"));
+    }
     const QString copyPath = keyCopyPath(host.id);
     const QString stagedPath = copyPath + QStringLiteral(".staged");
     const QString previousPath = copyPath + QStringLiteral(".previous");
@@ -518,6 +545,9 @@ bool RemoteHostRegistry::load()
         qWarning().noquote() << "Cannot open the SSH host list:" << db.lastError().text();
         return false;
     }
+    QSqlQuery pragma(db);
+    pragma.exec(span::core::kSqliteBusyTimeoutPragma);
+    pragma.exec(QStringLiteral("pragma synchronous=NORMAL"));
     QSqlQuery query(db);
     if (!query.exec(QStringLiteral("select id,name,host,port,user,identity_file,password,key_passphrase,"
                                    "expanded,sort_order from remote_hosts order by sort_order asc,name asc"))) {
@@ -548,18 +578,54 @@ bool RemoteHostRegistry::load()
     return true;
 }
 
-void RemoteHostRegistry::removeOrphanKeyCopies() const
+void RemoteHostRegistry::removeOrphanKeyCopies()
 {
-    QDir keys(QFileInfo(keyCopyPath(QStringLiteral("x"))).absolutePath());
-    const QStringList files = keys.entryList(QDir::Files | QDir::Hidden);
-    for (const QString &name : files) {
-        if (indexForId(name) >= 0) {
-            continue;
+    const QString keysPath = QFileInfo(keyCopyPath(QStringLiteral("x"))).absolutePath();
+    {
+        QMutexLocker lock(&m_orphanCleanup->mutex);
+        for (const Host &host : std::as_const(m_hosts)) {
+            m_orphanCleanup->keptIds.insert(host.id);
         }
-        if (!keys.remove(name)) {
-            qWarning().noquote() << "Cannot delete the unused SSH key copy" << keys.filePath(name);
-        }
+        m_orphanCleanup->active = true;
     }
+    QThreadPool::globalInstance()->start([cleanup = m_orphanCleanup, keysPath]() {
+        struct Guard {
+            std::shared_ptr<OrphanCleanup> state;
+            ~Guard()
+            {
+                QMutexLocker lock(&state->mutex);
+                state->active = false;
+                state->done.wakeAll();
+            }
+        } finish{cleanup};
+        {
+            QMutexLocker lock(&cleanup->mutex);
+            if (cleanup->canceled) {
+                return;
+            }
+        }
+        QDir keys(keysPath);
+        if (!keys.exists()) {
+            return;
+        }
+        const QStringList files = keys.entryList(QDir::Files | QDir::Hidden);
+        for (const QString &name : files) {
+            bool removed = true;
+            {
+                QMutexLocker lock(&cleanup->mutex);
+                if (cleanup->canceled) {
+                    return;
+                }
+                if (cleanup->keptIds.contains(name)) {
+                    continue;
+                }
+                removed = keys.remove(name);
+            }
+            if (!removed) {
+                qWarning().noquote() << "Cannot delete the unused SSH key copy" << keys.filePath(name);
+            }
+        }
+    });
 }
 
 QString RemoteHostRegistry::keyCopyPath(const QString &hostId) const

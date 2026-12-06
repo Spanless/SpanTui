@@ -30,7 +30,6 @@ class QMimeData;
 namespace span::terminal {
 
 class TerminalSession;
-struct TerminalCursorResolution;
 
 class TerminalView : public QQuickItem {
     Q_OBJECT
@@ -161,6 +160,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
     void wheelEvent(QWheelEvent *event) override;
     void inputMethodEvent(QInputMethodEvent *event) override;
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
@@ -175,9 +175,9 @@ private:
     };
 
     struct DrawnRows {
-        QVector<std::shared_ptr<const TerminalPreparedRow>> rows;
         qint64 firstLine = 0;
         qint64 firstIndex = 0;
+        qsizetype count = 0;
         qreal fraction = 0;
         int liveRow = 0;
         int missing = 0;
@@ -207,7 +207,8 @@ private:
     bool ownsRenderConsumer() const;
     bool acceptsDrop(const QMimeData *mime) const;
     void refreshViewportMetrics();
-    TerminalCursorResolution resolveCursor() const;
+    std::optional<Cursor> resolveVisualCursor() const;
+    TerminalImeAnchor resolveImeAnchor() const;
     std::optional<Cursor> inputMethodCursor() const;
     QRectF compositionCursorRectangle() const;
     bool reanchorComposition();
@@ -219,17 +220,19 @@ private:
     GridPoint pointAt(const QPointF &position) const;
     TerminalViewportCell liveCellAt(const QPointF &position) const;
     void clearSelection();
+    void cancelSelectionGesture();
     void sendSelectionEvent(TerminalSelectionEvent::Kind kind, QMouseEvent *event);
     bool useLocalMouse(const QInputEvent *event) const;
     void forwardMouse(QMouseEvent *event, bool pressed);
     QString linkAt(const GridPoint &point) const;
     void updateCursorAnimation();
-    void resetCursorAnimation();
+    bool resetCursorAnimation();
     void noteCursorHoldRestart();
     bool handleShortcut(QKeyEvent *event);
     const TerminalSearchStatus *searchStatus() const;
     CursorShape defaultCursorShape() const;
     void sampleContentFrameRate();
+    void startFrameRateSampling();
     void syncFrameRateSampling();
     void resetContentFrameRate();
     TerminalSession *m_session = nullptr;
@@ -290,6 +293,18 @@ private:
     QHash<int, QStringList> m_applicationTable;
     QString m_pressedLink;
     QPointF m_linkPressPosition;
+    struct HoverLinkCache {
+        bool valid = false;
+        qint64 row = 0;
+        int column = 0;
+        TerminalRowId lineId;
+        quint64 lineRevision = 0;
+        quint64 snapshotSequence = 0;
+        quint64 sceneGeneration = 0;
+        bool hasLink = false;
+    };
+    HoverLinkCache m_hoverLinkCache;
+    Qt::CursorShape m_hoverCursorShape = Qt::IBeamCursor;
     bool m_altGrActive = false;
     QString m_cursorStyle = kCursorStyleBlock;
     int m_maximumFrameRate = kDefaultFrameRate;
@@ -323,6 +338,7 @@ private:
     };
     WindowBinding m_windowBinding;
     TerminalImeCompositionState m_imeComposition;
+    QFont m_isolatedPreeditFont;
     bool m_resettingInputMethod = false;
 };
 

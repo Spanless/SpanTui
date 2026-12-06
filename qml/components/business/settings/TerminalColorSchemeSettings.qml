@@ -12,21 +12,25 @@ SettingsSection {
     property var schemes: []
     property var schemeNames: []
     property bool editorOpen: false
+    property var _editScheme: null
+    property string _editName: ""
 
-    function refresh() {
+    function refresh(): void {
         schemes = TerminalSettings.colorSchemes()
         schemeNames = schemes.map(scheme => scheme.name)
     }
 
-    function closeEditor() {
+    function closeEditor(): void {
         root.editorOpen = false
     }
 
-    function openEditor(scheme, asCopy) {
-        editor.sourceScheme = scheme
-        editor.editingName = asCopy || scheme.builtIn ? "" : scheme.name
-        editor.loadDraft()
+    function openEditor(scheme: var, asCopy: bool): void {
+        const wasOpen = root.editorOpen
+        root._editScheme = scheme
+        root._editName = asCopy || !scheme || scheme.builtIn ? "" : scheme.name
         root.editorOpen = true
+        if (wasOpen && editorLoader.item)
+            editorLoader.item.loadDraft()
     }
 
     Component.onCompleted: refresh()
@@ -238,10 +242,17 @@ SettingsSection {
         }
     }
 
-    ColorSchemeEditor {
-        id: editor
+    Loader {
+        id: editorLoader
         Layout.fillWidth: true
+        active: root.editorOpen
         visible: root.editorOpen
-        onFinished: root.editorOpen = false
+        sourceComponent: Component {
+            ColorSchemeEditor {
+                sourceScheme: root._editScheme
+                editingName: root._editName
+                onFinished: root.editorOpen = false
+            }
+        }
     }
 }

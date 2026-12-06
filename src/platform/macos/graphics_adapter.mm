@@ -7,6 +7,8 @@
 
 namespace span::platform {
 
+void configureGraphicsEnvironment() {}
+
 GraphicsAdapter graphicsAdapter(QQuickWindow *window)
 {
     GraphicsAdapter adapter;

@@ -7,6 +7,8 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 
+#include <algorithm>
+
 #import <AppKit/AppKit.h>
 
 namespace {
@@ -230,9 +232,23 @@ void WindowChrome::setTitleBarHeight(int logicalHeight)
 
 void WindowChrome::addInteractiveItem(QQuickItem *item)
 {
-    if (item && !m_interactiveItems.contains(item)) {
-        m_interactiveItems.push_back(item);
+    if (!item) {
+        return;
     }
+    m_interactiveItems.erase(std::remove_if(m_interactiveItems.begin(), m_interactiveItems.end(),
+                                            [](const QPointer<QQuickItem> &entry) { return entry.isNull(); }),
+                             m_interactiveItems.end());
+    if (m_interactiveItems.contains(item)) {
+        return;
+    }
+    m_interactiveItems.push_back(item);
+    connect(item, &QObject::destroyed, this, [this](QObject *destroyed) {
+        m_interactiveItems.erase(std::remove_if(m_interactiveItems.begin(), m_interactiveItems.end(),
+                                                [destroyed](const QPointer<QQuickItem> &entry) {
+                                                    return entry.isNull() || entry.data() == destroyed;
+                                                }),
+                                 m_interactiveItems.end());
+    });
 }
 
 bool WindowChrome::nativeEventFilter(const QByteArray &, void *, qintptr *)

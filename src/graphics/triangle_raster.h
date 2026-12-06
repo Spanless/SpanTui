@@ -4,7 +4,7 @@
 #include <cmath>
 #include <utility>
 
-namespace span::terminal {
+namespace span::graphics {
 
 template <typename Visit>
 void rasterizeTriangle(const float (&cornerX)[3], const float (&cornerY)[3], int width, int height, Visit &&visit)
@@ -45,4 +45,4 @@ void rasterizeTriangle(const float (&cornerX)[3], const float (&cornerY)[3], int
     }
 }
 
-} // namespace span::terminal
+} // namespace span::graphics

@@ -7,6 +7,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <memory>
+
 class UiIconCatalog final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool ready READ ready CONSTANT FINAL)
@@ -29,11 +31,18 @@ private:
         QHash<QString, QString> ids;
     };
 
+    struct PendingMotion {
+        QString filePath;
+        QHash<QString, QString> pathIds;
+    };
+
     bool load();
-    static ParsedIcon parseSvg(const QString &filePath);
+    static ParsedIcon parseSvg(const QString &filePath, bool collectIds);
 
     bool m_ready = false;
     QHash<QString, QString> m_paths;
     QHash<QString, bool> m_filled;
-    QHash<QString, IconMotionSpec> m_motions;
+    mutable QHash<QString, PendingMotion> m_pendingMotions;
+    // Heap-allocate specs so lazy QHash growth never invalidates pointers held by IconMotion.
+    mutable QHash<QString, std::shared_ptr<IconMotionSpec>> m_motions;
 };

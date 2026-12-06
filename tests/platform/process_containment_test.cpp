@@ -1,4 +1,5 @@
 #include "platform/process_containment.h"
+#include "platform/script_launch.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -57,6 +58,7 @@ private slots:
     void applicationJobContainsCurrentProcessAfterInstall();
     void unaffiliatedChildBreaksAwayFromApplicationJob();
     void argumentsReachTheChildUnchanged();
+    void scriptCommandLineNeutralizesPowerShellQuotes();
 };
 
 void ProcessContainmentTest::applicationJobContainsCurrentProcessAfterInstall()
@@ -126,6 +128,26 @@ void ProcessContainmentTest::argumentsReachTheChildUnchanged()
     QFile file(recorded);
     QVERIFY(file.open(QIODevice::ReadOnly));
     QCOMPARE(QString::fromUtf8(file.readAll()).split(QLatin1Char('\n')), arguments);
+}
+
+void ProcessContainmentTest::scriptCommandLineNeutralizesPowerShellQuotes()
+{
+    const QString asciiQuoted = span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\test's.ps1"));
+    QVERIFY(asciiQuoted.contains(QStringLiteral("& 'C:\\proj\\test''s.ps1'")));
+
+    const QString injected = QStringLiteral("C:\\proj\\evil\u2019; calc; \u2018\u201a\u201b.ps1");
+    const QString safe = span::platform::scriptCommandLine(injected);
+    const QString expected =
+        QStringLiteral("& 'C:\\proj\\evil\u2019\u2019; calc; \u2018\u2018\u201a\u201a\u201b\u201b.ps1'");
+    QVERIFY2(safe.contains(expected), qPrintable(safe));
+
+    QCOMPARE(span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\bad\"quote.ps1")), QString());
+    QCOMPARE(span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\bad\u201cquote.ps1")), QString());
+    QCOMPARE(span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\bad\u201dquote.ps1")), QString());
+    QCOMPARE(span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\bad\u201equote.ps1")), QString());
+    QCOMPARE(span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\bad\nline.ps1")), QString());
+    QCOMPARE(span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\bad\rline.ps1")), QString());
+    QCOMPARE(span::platform::scriptCommandLine(QStringLiteral("C:\\proj\\notes.txt")), QString());
 }
 
 QTEST_GUILESS_MAIN(ProcessContainmentTest)

@@ -72,15 +72,19 @@ Item {
                                         : root.effectiveResizeDeferred ? root.lifecycleMoving
                                                                        : root.lifecycleNormal
     readonly property ProjectContext projectContext:
-        projectPath.length > 0 ? WorkspaceController.projectContext(projectPath)
-                               : null
+        root.visible && projectPath.length > 0
+        ? WorkspaceController.projectContext(projectPath)
+        : null
     readonly property FileTreeModel projectFileTree:
         projectContext ? projectContext.fileTree : null
     readonly property GitRepository projectGit:
         projectContext ? projectContext.gitRepository : null
     readonly property DocumentManager editorDocuments:
-        tileKind === "editor" && projectContext
+        root.visible && tileKind === "editor" && projectContext
         ? projectContext.editorDocuments(tileId) : null
+
+    property bool _branchPopupLoaded: false
+    property bool _closeDialogLoaded: false
 
     signal dragStarted(point scenePos, point pressScenePos)
     signal dragMoved(point scenePos)
@@ -94,19 +98,24 @@ Item {
     readonly property bool hasPaneHeader: tileKind !== "projects"
     readonly property bool isRightmostCenterColumn: tileZone === "center" && touchesRight
     readonly property RemoteSystemMonitor remoteMonitor: {
-        const context = projectPath.length > 0 ? WorkspaceController.remoteContextForScope(projectPath) : null
+        if (!root.visible || tileKind !== "terminal" || projectPath.length === 0)
+            return null
+        const context = WorkspaceController.remoteContextForScope(projectPath)
         return context ? context.systemMonitor : null
     }
 
-    function closeThis() {
+    function closeThis(): void {
         if (root.tileKind === "terminal") {
-            terminalCloseDialog.openFor(TerminalSettings.terminateOnTileClose,
-                                        function(terminateSession) {
-                TerminalSettings.terminateOnTileClose = terminateSession
-                root.closing = true
-                if (!WorkspaceController.closeTerminalTile(root.tileId, terminateSession))
-                    root.closing = false
-            })
+            root._closeDialogLoaded = true
+            if (closeDialogLoader.item) {
+                closeDialogLoader.item.openFor(TerminalSettings.terminateOnTileClose,
+                                               function(terminateSession) {
+                    TerminalSettings.terminateOnTileClose = terminateSession
+                    root.closing = true
+                    if (!WorkspaceController.closeTerminalTile(root.tileId, terminateSession))
+                        root.closing = false
+                })
+            }
             return
         }
         WorkspaceController.requestCloseTile(root.tileId)
@@ -125,6 +134,8 @@ Item {
     }
 
     onWindowFocusItemChanged: {
+        if (!root.visible)
+            return
         let item = root.windowFocusItem
         while (item) {
             if (item === root) {
@@ -143,11 +154,13 @@ Item {
 
     Connections {
         target: TerminalManager
-        function onSessionStatesChanged() { root.sessionRevision += 1 }
+        enabled: root.visible && root.tileKind === "terminal"
+        function onSessionStatesChanged(): void { root.sessionRevision += 1 }
     }
     Connections {
         target: SessionModel
-        function onSessionsChanged() { root.sessionRevision += 1 }
+        enabled: root.visible && root.tileKind === "terminal"
+        function onSessionsChanged(): void { root.sessionRevision += 1 }
     }
     Connections {
         target: root.editorDocuments
@@ -211,6 +224,7 @@ Item {
 
             leading: Loader {
                 anchors.fill: parent
+                active: root.visible && (root.tileKind === "terminal" || root.tileKind === "editor")
                 sourceComponent: {
                     switch (root.tileKind) {
                     case "terminal": return terminalHeader
@@ -298,16 +312,21 @@ Item {
             branchName: root.projectGit ? root.projectGit.currentBranch : ""
             diffAdditions: root.projectGit ? root.projectGit.diffAdditions : 0
             diffDeletions: root.projectGit ? root.projectGit.diffDeletions : 0
-            branchMenuOpen: terminalBranchPopup.opened
+            branchMenuOpen: Boolean(branchPopupLoader.item && branchPopupLoader.item.opened)
             sessionId: root.sessionId
             remoteMonitor: root.remoteMonitor
             onBranchClicked: anchor => {
                 root.activateThis()
-                if (!terminalBranchPopup.opened)
+                if (!branchPopupLoader.item || !branchPopupLoader.item.opened)
                     terminalHeaderRow.dismissResources()
-                terminalBranchPopup.openBelow(anchor)
+                root._branchPopupLoaded = true
+                if (branchPopupLoader.item)
+                    branchPopupLoader.item.openBelow(anchor)
             }
-            onResourceDetailOpening: terminalBranchPopup.close()
+            onResourceDetailOpening: {
+                if (branchPopupLoader.item)
+                    branchPopupLoader.item.close()
+            }
         }
     }
 
@@ -413,10 +432,21 @@ Item {
         }
     }
 
-    BranchPopup {
-        id: terminalBranchPopup
-        repository: root.projectGit
-        parent: root.hostWindow ? root.hostWindow.contentItem : root
+    Loader {
+        id: branchPopupLoader
+        active: root.visible && root.tileKind === "terminal" && root._branchPopupLoaded
+        sourceComponent: Component {
+            BranchPopup {
+                repository: root.projectGit
+                parent: root.hostWindow ? root.hostWindow.contentItem : root
+            }
+        }
     }
-    TerminalCloseDialog { id: terminalCloseDialog }
+    Loader {
+        id: closeDialogLoader
+        active: root.visible && root.tileKind === "terminal" && root._closeDialogLoaded
+        sourceComponent: Component {
+            TerminalCloseDialog {}
+        }
+    }
 }

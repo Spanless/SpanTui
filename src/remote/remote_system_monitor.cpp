@@ -10,7 +10,8 @@ namespace span::remote {
 namespace {
 
 constexpr int kDefaultIntervalMs = 3000;
-constexpr int kUnsupportedExitCode = 3;
+constexpr int kIdleIntervalMultiplier = 5;
+constexpr int kDiskSampleEveryTicks = 10;
 
 bool countedInterface(const QByteArray &name)
 {
@@ -29,15 +30,36 @@ qint64 kibibytes(const QByteArray &field)
 
 } // namespace
 
-QString remoteSystemSampleScript()
+QString remoteSystemSampleScript(bool includeDisk)
 {
-    return QStringLiteral("[ -r /proc/stat ] || exit 3\n"
-                          "head -n 1 /proc/stat\n"
-                          "grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached):' /proc/meminfo 2>/dev/null\n"
-                          "[ -r /proc/net/dev ] && tail -n +3 /proc/net/dev | sed 's/^/net /'\n"
-                          "df -Pk / 2>/dev/null | tail -n 1 | sed 's/^/df /'\n"
-                          "[ -r /proc/loadavg ] && sed 's/^/load /' /proc/loadavg\n"
-                          "true");
+    QString script =
+        QStringLiteral("[ -r /proc/stat ] || exit 3\n"
+                       "l=; IFS= read -r l < /proc/stat || [ -n \"$l\" ] && printf '%s\\n' \"$l\"\n"
+                       "if [ -r /proc/meminfo ]; then\n"
+                       "  while IFS= read -r l || [ -n \"$l\" ]; do\n"
+                       "    case \"$l\" in\n"
+                       "      MemTotal:*|MemFree:*|MemAvailable:*|Buffers:*|Cached:*) printf '%s\\n' \"$l\" ;;\n"
+                       "    esac\n"
+                       "  done < /proc/meminfo\n"
+                       "fi\n"
+                       "if [ -r /proc/net/dev ]; then\n"
+                       "  { IFS= read -r _; IFS= read -r _;\n"
+                       "    while IFS= read -r l || [ -n \"$l\" ]; do printf 'net %s\\n' \"$l\"; done;\n"
+                       "  } < /proc/net/dev\n"
+                       "fi\n"
+                       "if [ -r /proc/loadavg ]; then\n"
+                       "  l=; IFS= read -r l < /proc/loadavg || [ -n \"$l\" ] && printf 'load %s\\n' \"$l\"\n"
+                       "fi\n");
+    if (includeDisk) {
+        script += QStringLiteral("d=$(df -Pk / 2>/dev/null)\n"
+                                 "if [ -n \"$d\" ]; then\n"
+                                 "  nl='\n'\n"
+                                 "  l=${d##*\"$nl\"}\n"
+                                 "  printf 'df %s\\n' \"$l\"\n"
+                                 "fi\n");
+    }
+    script += QStringLiteral("true");
+    return script;
 }
 
 std::optional<RemoteSystemSample> parseRemoteSystemSample(const QByteArray &payload)
@@ -101,9 +123,11 @@ std::optional<RemoteSystemSample> parseRemoteSystemSample(const QByteArray &payl
 
 RemoteSystemMonitor::RemoteSystemMonitor(RemoteShellChannel *channel, QObject *parent)
     : QObject(parent),
-      m_channel(channel)
+      m_channel(channel),
+      m_baseIntervalMs(kDefaultIntervalMs)
 {
-    m_timer.setInterval(kDefaultIntervalMs);
+    m_timer.setTimerType(Qt::CoarseTimer);
+    m_timer.setInterval(effectiveIntervalMs());
     connect(&m_timer, &QTimer::timeout, this, &RemoteSystemMonitor::poll);
     if (channel) {
         connect(channel, &RemoteShellChannel::replied, this, &RemoteSystemMonitor::handleReply);
@@ -121,9 +145,50 @@ qint64 RemoteSystemMonitor::memoryUsedBytes() const
     return std::max<qint64>(0, m_current.memoryTotalBytes - m_current.memoryAvailableBytes);
 }
 
+int RemoteSystemMonitor::effectiveIntervalMs() const
+{
+    return m_baseIntervalMs * (m_idle ? kIdleIntervalMultiplier : 1);
+}
+
+bool RemoteSystemMonitor::shouldBeActive() const
+{
+    return !m_visibleConsumers.isEmpty() && !m_paused;
+}
+
+void RemoteSystemMonitor::applyEffectiveInterval()
+{
+    m_timer.setInterval(effectiveIntervalMs());
+}
+
 void RemoteSystemMonitor::setInterval(int milliseconds)
 {
-    m_timer.setInterval(std::max(1, milliseconds));
+    const int clamped = std::max(1, milliseconds);
+    if (m_baseIntervalMs == clamped) {
+        return;
+    }
+    m_baseIntervalMs = clamped;
+    applyEffectiveInterval();
+}
+
+void RemoteSystemMonitor::setIdle(bool idle)
+{
+    if (m_idle == idle) {
+        return;
+    }
+    m_idle = idle;
+    applyEffectiveInterval();
+    if (!m_idle && m_timer.isActive()) {
+        poll();
+    }
+}
+
+void RemoteSystemMonitor::setPaused(bool paused)
+{
+    if (m_paused == paused) {
+        return;
+    }
+    m_paused = paused;
+    setActive(shouldBeActive());
 }
 
 void RemoteSystemMonitor::setConsumerVisible(QObject *consumer, bool visible)
@@ -134,12 +199,12 @@ void RemoteSystemMonitor::setConsumerVisible(QObject *consumer, bool visible)
     if (visible && !m_visibleConsumers.contains(consumer)) {
         m_visibleConsumers.insert(consumer, connect(consumer, &QObject::destroyed, this, [this](QObject *gone) {
                                       m_visibleConsumers.remove(gone);
-                                      setActive(!m_visibleConsumers.isEmpty());
+                                      setActive(shouldBeActive());
                                   }));
     } else if (!visible) {
         disconnect(m_visibleConsumers.take(consumer));
     }
-    setActive(!m_visibleConsumers.isEmpty());
+    setActive(shouldBeActive());
 }
 
 void RemoteSystemMonitor::setActive(bool active)
@@ -150,10 +215,13 @@ void RemoteSystemMonitor::setActive(bool active)
     if (!active) {
         m_timer.stop();
         m_pending = 0;
+        m_pendingIncludedDisk = false;
         return;
     }
     m_previous.reset();
     m_sampleClock.invalidate();
+    m_ticksUntilDiskSample = 0;
+    m_timer.setInterval(effectiveIntervalMs());
     m_timer.start();
     poll();
 }
@@ -164,7 +232,9 @@ void RemoteSystemMonitor::poll()
     if (!m_channel || m_pending != 0 || m_unsupported || m_channel->state() == RemoteShellChannel::State::Failed) {
         return;
     }
-    m_pending = m_channel->submit(remoteSystemSampleScript());
+    const bool includeDisk = m_ticksUntilDiskSample <= 0;
+    m_pendingIncludedDisk = includeDisk;
+    m_pending = m_channel->submit(remoteSystemSampleScript(includeDisk));
 }
 
 void RemoteSystemMonitor::handleReply(quint64 id, int exitCode, const QByteArray &payload)
@@ -172,32 +242,44 @@ void RemoteSystemMonitor::handleReply(quint64 id, int exitCode, const QByteArray
     if (id != m_pending) {
         return;
     }
+    const bool includedDisk = m_pendingIncludedDisk;
     m_pending = 0;
+    m_pendingIncludedDisk = false;
     const std::optional<RemoteSystemSample> sample = exitCode == 0 ? parseRemoteSystemSample(payload) : std::nullopt;
     if (!sample) {
         m_unsupported = true;
         clear();
         return;
     }
+    if (includedDisk) {
+        m_ticksUntilDiskSample = kDiskSampleEveryTicks - 1;
+    } else if (m_ticksUntilDiskSample > 0) {
+        --m_ticksUntilDiskSample;
+    }
+    RemoteSystemSample nextSample = *sample;
+    if (!includedDisk && nextSample.diskTotalBytes < 0) {
+        nextSample.diskTotalBytes = m_current.diskTotalBytes;
+        nextSample.diskUsedBytes = m_current.diskUsedBytes;
+    }
     const qint64 elapsedMs = m_sampleClock.isValid() ? m_sampleClock.restart() : 0;
     if (!m_sampleClock.isValid()) m_sampleClock.start();
     m_cpuPercent = 0;
     m_rxRate = 0;
     m_txRate = 0;
-    if (m_previous && sample->cpuTotal >= m_previous->cpuTotal) {
-        const quint64 total = sample->cpuTotal - m_previous->cpuTotal;
-        const quint64 idle = std::min(total, sample->cpuIdle - std::min(sample->cpuIdle, m_previous->cpuIdle));
+    if (m_previous && nextSample.cpuTotal >= m_previous->cpuTotal) {
+        const quint64 total = nextSample.cpuTotal - m_previous->cpuTotal;
+        const quint64 idle = std::min(total, nextSample.cpuIdle - std::min(nextSample.cpuIdle, m_previous->cpuIdle));
         m_cpuPercent = total > 0 ? 100.0 * double(total - idle) / double(total) : 0;
     }
-    if (m_previous && elapsedMs > 0 && sample->rxBytes >= 0 && m_previous->rxBytes >= 0) {
+    if (m_previous && elapsedMs > 0 && nextSample.rxBytes >= 0 && m_previous->rxBytes >= 0) {
         const double seconds = double(elapsedMs) / 1000.0;
-        m_rxRate = double(std::max<qint64>(0, sample->rxBytes - m_previous->rxBytes)) / seconds;
-        m_txRate = double(std::max<qint64>(0, sample->txBytes - m_previous->txBytes)) / seconds;
+        m_rxRate = double(std::max<qint64>(0, nextSample.rxBytes - m_previous->rxBytes)) / seconds;
+        m_txRate = double(std::max<qint64>(0, nextSample.txBytes - m_previous->txBytes)) / seconds;
     }
-    m_previous = sample;
-    m_current = *sample;
+    m_previous = nextSample;
+    m_current = nextSample;
     m_available = true;
-    m_networkAvailable = sample->rxBytes >= 0;
+    m_networkAvailable = nextSample.rxBytes >= 0;
     emit sampleChanged();
 }
 
@@ -207,6 +289,7 @@ void RemoteSystemMonitor::handleFailure(quint64 id)
         return;
     }
     m_pending = 0;
+    m_pendingIncludedDisk = false;
     clear();
 }
 
@@ -219,10 +302,12 @@ void RemoteSystemMonitor::handleChannelState()
     case RemoteShellChannel::State::Idle:
         m_unsupported = false;
         m_pending = 0;
+        m_pendingIncludedDisk = false;
         clear();
         break;
     case RemoteShellChannel::State::Failed:
         m_pending = 0;
+        m_pendingIncludedDisk = false;
         clear();
         break;
     case RemoteShellChannel::State::Connecting:
@@ -234,6 +319,7 @@ void RemoteSystemMonitor::clear()
 {
     m_previous.reset();
     m_sampleClock.invalidate();
+    m_ticksUntilDiskSample = 0;
     if (!m_available) {
         return;
     }

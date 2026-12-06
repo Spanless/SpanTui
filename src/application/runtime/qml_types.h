@@ -1,5 +1,9 @@
 #pragma once
 
+#include "application/git_commit_diff_row_model.h"
+#include "application/git_commit_graph_item.h"
+#include "application/git_history_filter_model.h"
+#include "application/git_refs_list_model.h"
 #include "application/graphics_mode_service.h"
 #include "application/icon_motion.h"
 #include "application/message_center.h"
@@ -90,6 +94,30 @@ struct PixelSnapQml {
     Q_GADGET
     QML_FOREIGN(PixelSnap)
     QML_NAMED_ELEMENT(PixelSnap)
+};
+
+struct GitCommitDiffRowModelQml {
+    Q_GADGET
+    QML_FOREIGN(GitCommitDiffRowModel)
+    QML_NAMED_ELEMENT(GitCommitDiffRowModel)
+};
+
+struct GitHistoryFilterModelQml {
+    Q_GADGET
+    QML_FOREIGN(GitHistoryFilterModel)
+    QML_NAMED_ELEMENT(GitHistoryFilterModel)
+};
+
+struct GitRefsListModelQml {
+    Q_GADGET
+    QML_FOREIGN(GitRefsListModel)
+    QML_NAMED_ELEMENT(GitRefsListModel)
+};
+
+struct GitCommitGraphItemQml {
+    Q_GADGET
+    QML_FOREIGN(GitCommitGraphItem)
+    QML_NAMED_ELEMENT(GitCommitGraphItem)
 };
 
 struct MarkdownDocumentRendererQml {

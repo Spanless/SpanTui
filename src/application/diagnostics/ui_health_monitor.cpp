@@ -29,7 +29,7 @@ namespace {
 
 constexpr int kHeartbeatMs = 250;
 constexpr int kWatchdogPollMs = 250;
-constexpr int kMinimizedBackoff = 5;
+constexpr int kIdleBackoff = 5;
 constexpr size_t kStallReportCapacity = 12288;
 constexpr size_t kStackSampleCapacity = 4096;
 
@@ -61,9 +61,12 @@ struct UiHealthMonitor::Snapshot {
     std::mutex wakeMutex;
     std::condition_variable wake;
     std::atomic_bool stopping{false};
+    std::atomic_bool paused{false};
     std::atomic<quint64> lastHeartbeatMs{0};
     std::atomic<quint64> heartbeatSerial{0};
     std::atomic<int> heartbeatSlackMs{0};
+    std::atomic<int> watchdogPollMs{kWatchdogPollMs};
+    std::atomic<unsigned> watchdogPollEpoch{0};
     std::atomic<quint64> guiThreadId{0};
     std::atomic<quint64> transitionEpoch{0};
     std::atomic<quint64> visualCommitRevision{0};
@@ -191,10 +194,24 @@ void UiHealthMonitor::watchdogLoop(const std::shared_ptr<Snapshot> &snapshot)
     while (!snapshot->stopping.load(std::memory_order_acquire)) {
         {
             std::unique_lock lock(snapshot->wakeMutex);
-            if (snapshot->wake.wait_for(lock, std::chrono::milliseconds(kWatchdogPollMs),
-                                        [&snapshot]() { return snapshot->stopping.load(std::memory_order_acquire); })) {
-                break;
+            if (snapshot->paused.load(std::memory_order_acquire)) {
+                stalled = false;
+                snapshot->wake.wait(lock, [&snapshot]() {
+                    return snapshot->stopping.load(std::memory_order_acquire)
+                        || !snapshot->paused.load(std::memory_order_acquire);
+                });
+                continue;
             }
+            const int pollMs = snapshot->watchdogPollMs.load(std::memory_order_relaxed);
+            const unsigned pollEpoch = snapshot->watchdogPollEpoch.load(std::memory_order_relaxed);
+            snapshot->wake.wait_for(lock, std::chrono::milliseconds(pollMs), [&snapshot, pollEpoch]() {
+                return snapshot->stopping.load(std::memory_order_acquire)
+                    || snapshot->paused.load(std::memory_order_acquire)
+                    || snapshot->watchdogPollEpoch.load(std::memory_order_acquire) != pollEpoch;
+            });
+        }
+        if (snapshot->stopping.load(std::memory_order_acquire) || snapshot->paused.load(std::memory_order_acquire)) {
+            continue;
         }
         const quint64 now = monotonicMilliseconds();
         const quint64 heartbeat = snapshot->lastHeartbeatMs.load(
@@ -235,33 +252,76 @@ UiHealthMonitor::UiHealthMonitor(span::application::WindowTransitionCoordinator 
     QDir().mkpath(directory);
     m_snapshot->logPath = QDir(directory).filePath(QStringLiteral("hang-latest.log")).toStdU16String();
     m_heartbeatTimer.setInterval(kHeartbeatMs);
-    m_heartbeatTimer.setTimerType(Qt::PreciseTimer);
+    m_heartbeatTimer.setTimerType(Qt::CoarseTimer);
     connect(&m_heartbeatTimer, &QTimer::timeout,
             this, &UiHealthMonitor::pulse);
     if (m_transition) {
         connect(m_transition, &span::application::WindowTransitionCoordinator::phaseChanged, this,
                 &UiHealthMonitor::applyHeartbeatInterval);
-        applyHeartbeatInterval();
     }
+    if (m_resources) {
+        connect(m_resources, &ResourceMonitor::idleChanged, this, &UiHealthMonitor::applyHeartbeatInterval);
+    }
+    applyHeartbeatInterval();
+}
+
+void UiHealthMonitor::setIdle(bool idle)
+{
+    if (m_idle == idle) {
+        return;
+    }
+    m_idle = idle;
+    applyHeartbeatInterval();
 }
 
 void UiHealthMonitor::applyHeartbeatInterval()
 {
     const bool minimized =
         m_transition && m_transition->phase() == span::application::WindowTransitionCoordinator::Minimized;
-    const int interval = minimized ? kHeartbeatMs * kMinimizedBackoff : kHeartbeatMs;
-    if (m_heartbeatTimer.interval() == interval) {
+    const bool wasPaused = m_snapshot->paused.load(std::memory_order_acquire);
+    if (minimized) {
+        m_heartbeatTimer.stop();
+        if (!wasPaused) {
+            {
+                const std::lock_guard lock(m_snapshot->wakeMutex);
+                m_snapshot->paused.store(true, std::memory_order_release);
+                m_snapshot->watchdogPollEpoch.fetch_add(1, std::memory_order_release);
+            }
+            m_snapshot->wake.notify_one();
+        }
         return;
     }
-    if (minimized) {
+    const bool idle = m_idle || (m_resources && m_resources->idle());
+    const int interval = idle ? kHeartbeatMs * kIdleBackoff : kHeartbeatMs;
+    const int pollMs = idle ? std::min(kWatchdogPollMs * kIdleBackoff, m_snapshot->stallThresholdMs) : kWatchdogPollMs;
+    const bool pollChanged = m_snapshot->watchdogPollMs.load(std::memory_order_acquire) != pollMs;
+    if (!wasPaused && m_heartbeatTimer.interval() == interval && !pollChanged) {
+        return;
+    }
+    if (idle) {
         // Widen slack before slowing pulse; narrow only after a fresh pulse.
         m_snapshot->heartbeatSlackMs.store(interval - kHeartbeatMs, std::memory_order_release);
-    } else if (m_started.load(std::memory_order_acquire)) {
+    }
+    if (m_started.load(std::memory_order_acquire) && (wasPaused || !idle)) {
         pulse();
     }
     m_heartbeatTimer.setInterval(interval);
-    if (!minimized) {
+    if (wasPaused && m_started.load(std::memory_order_acquire)) {
+        m_heartbeatTimer.start();
+    }
+    if (!idle) {
         m_snapshot->heartbeatSlackMs.store(0, std::memory_order_release);
+    }
+    if (wasPaused || pollChanged) {
+        {
+            const std::lock_guard lock(m_snapshot->wakeMutex);
+            m_snapshot->paused.store(false, std::memory_order_release);
+            m_snapshot->watchdogPollMs.store(pollMs, std::memory_order_release);
+            m_snapshot->watchdogPollEpoch.fetch_add(1, std::memory_order_release);
+        }
+        if (wasPaused || !idle) {
+            m_snapshot->wake.notify_one();
+        }
     }
 }
 
@@ -272,7 +332,10 @@ UiHealthMonitor::~UiHealthMonitor()
     if (!snapshot) {
         return;
     }
-    snapshot->stopping.store(true, std::memory_order_release);
+    {
+        const std::lock_guard lock(snapshot->wakeMutex);
+        snapshot->stopping.store(true, std::memory_order_release);
+    }
     snapshot->wake.notify_one();
 }
 
@@ -283,7 +346,9 @@ void UiHealthMonitor::start()
         return;
     }
     pulse();
-    m_heartbeatTimer.start();
+    if (!m_snapshot->paused.load(std::memory_order_acquire)) {
+        m_heartbeatTimer.start();
+    }
     const auto snapshot = m_snapshot;
     // Detach watchdog at creation, never in destructor (avoids Windows shutdown race);
     // shared_ptr<Snapshot> keeps teardown UAF-free without joining.

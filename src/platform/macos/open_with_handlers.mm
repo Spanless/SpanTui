@@ -4,6 +4,8 @@
 #include <QSet>
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
 
 #import <AppKit/AppKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -60,7 +62,13 @@ QString fileExplorerExecutable()
 
 bool openFolderWith(const QString &executable, const QString &folder, QString *error)
 {
-    __block QString failure;
+    struct State {
+        std::mutex mutex;
+        QString failure;
+        bool timedOut = false;
+    };
+    const auto state = std::make_shared<State>();
+    QString failure;
     @autoreleasepool {
         NSURL *application = [NSURL fileURLWithPath:executable.toNSString() isDirectory:YES];
         NSURL *target = [NSURL fileURLWithPath:folder.toNSString() isDirectory:YES];
@@ -70,11 +78,24 @@ bool openFolderWith(const QString &executable, const QString &folder, QString *e
                            withApplicationAtURL:application
                                   configuration:[NSWorkspaceOpenConfiguration configuration]
                               completionHandler:^(NSRunningApplication *, NSError *openError) {
-                                  if (openError) failure = QString::fromNSString(openError.localizedDescription);
+                                  const QString message =
+                                      openError ? QString::fromNSString(openError.localizedDescription) : QString();
+                                  {
+                                      std::lock_guard<std::mutex> lock(state->mutex);
+                                      if (!state->timedOut && !message.isEmpty()) {
+                                          state->failure = message;
+                                      }
+                                  }
                                   dispatch_semaphore_signal(done);
                               }];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, kOpenTimeoutSeconds * NSEC_PER_SEC)) != 0) {
+        const bool timedOut =
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, kOpenTimeoutSeconds * NSEC_PER_SEC)) != 0;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (timedOut) {
+            state->timedOut = true;
             failure = QStringLiteral("The application did not respond.");
+        } else {
+            failure = state->failure;
         }
     }
     if (failure.isEmpty()) return true;

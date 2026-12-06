@@ -2,7 +2,16 @@
 
 #include "remote/ssh_command.h"
 
+#include <QByteArrayView>
+#include <QDateTime>
+#include <QLocale>
+
+#include <array>
+
 namespace span::remote {
+namespace {
+constexpr int kListingFieldCount = 7;
+} // namespace
 
 QString remoteHomeScript()
 {
@@ -52,41 +61,49 @@ QString remoteRemoveScript(const QStringList &paths)
 bool parseRemoteListing(const QByteArray &payload, RemoteListing *listing)
 {
     // Directory record is NUL-terminated so shell errors starting with '/' won't parse as listings.
-    const QList<QByteArray> records = payload.split('\0');
-    if (records.size() < 2 || records.constFirst().isEmpty()
-        || !records.constFirst().startsWith('/')) {
+    const QByteArrayView all(payload);
+    const qsizetype firstNul = all.indexOf('\0');
+    if (firstNul <= 0 || all.front() != '/') {
         return false;
     }
     RemoteListing result;
-    result.directory = QString::fromUtf8(records.constFirst());
-    for (qsizetype i = 1; i < records.size(); ++i) {
-        const QByteArray &record = records.at(i);
+    result.directory = QString::fromUtf8(all.first(firstNul));
+    const QLocale locale;
+    const QString dateFormat = QStringLiteral("yyyy-MM-dd HH:mm");
+    for (qsizetype pos = firstNul + 1; pos < all.size();) {
+        const qsizetype nul = all.indexOf('\0', pos);
+        const qsizetype end = nul < 0 ? all.size() : nul;
+        const QByteArrayView record = all.sliced(pos, end - pos);
+        pos = nul < 0 ? all.size() : nul + 1;
         if (record.isEmpty()) {
             continue;
         }
+        std::array<QByteArrayView, kListingFieldCount> fields;
         qsizetype from = 0;
-        QList<QByteArray> fields;
-        for (int field = 0; field < 7; ++field) {
+        int fieldCount = 0;
+        for (; fieldCount < kListingFieldCount; ++fieldCount) {
             const qsizetype tab = record.indexOf('\t', from);
             if (tab < 0) {
                 break;
             }
-            fields << record.mid(from, tab - from);
+            fields[fieldCount] = record.sliced(from, tab - from);
             from = tab + 1;
         }
-        if (fields.size() != 7 || from >= record.size()) {
+        if (fieldCount != kListingFieldCount || from >= record.size()) {
             continue;
         }
         RemoteFileEntry entry;
-        entry.name = QString::fromUtf8(record.mid(from));
+        entry.name = QString::fromUtf8(record.sliced(from));
         entry.path = remoteChildPath(result.directory, entry.name);
-        entry.isLink = fields.at(0) == "l";
-        entry.isDir = fields.at(0) == "d" || (entry.isLink && fields.at(1) == "d");
-        entry.size = fields.at(2).toLongLong();
-        entry.modifiedSecs = qint64(fields.at(3).toDouble());
-        entry.permissions = QString::fromLatin1(fields.at(4));
-        entry.owner = QString::fromUtf8(fields.at(5));
-        entry.group = QString::fromUtf8(fields.at(6));
+        entry.isLink = fields[0] == QByteArrayView("l");
+        entry.isDir = fields[0] == QByteArrayView("d") || (entry.isLink && fields[1] == QByteArrayView("d"));
+        entry.size = fields[2].toLongLong();
+        entry.modifiedSecs = qint64(fields[3].toDouble());
+        entry.sizeText = entry.isDir ? QString() : locale.formattedDataSize(entry.size);
+        entry.modifiedText = QDateTime::fromSecsSinceEpoch(entry.modifiedSecs).toString(dateFormat);
+        entry.permissions = QString::fromLatin1(fields[4]);
+        entry.owner = QString::fromUtf8(fields[5]);
+        entry.group = QString::fromUtf8(fields[6]);
         result.entries.push_back(std::move(entry));
     }
     if (listing) {

@@ -11,6 +11,9 @@ struct GraphicsAdapter {
     bool software = false;
 };
 
+// Call before QGuiApplication exists to apply platform graphics defaults.
+void configureGraphicsEnvironment();
+
 // Valid only after the window has rendered.
 GraphicsAdapter graphicsAdapter(QQuickWindow *window);
 

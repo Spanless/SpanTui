@@ -11,26 +11,61 @@ AppDialog {
     property bool hasKeyPassphrase: false
     property bool clearPassword: false
     property bool clearKeyPassphrase: false
-    readonly property var fields: ({
-        id: dialog.hostId,
-        name: nameField.text,
-        host: hostField.text,
-        port: Number(portField.text),
-        user: userField.text,
-        identityFile: keyField.text,
-        password: passwordField.text,
-        clearPassword: dialog.clearPassword,
-        keyPassphrase: passphraseField.text,
-        clearKeyPassphrase: dialog.clearKeyPassphrase
-    })
+    property string keyProblem: ""
     readonly property bool keepsPassword: hasPassword && !clearPassword
-                                          && !RemoteHosts.movesHost(fields)
+                                          && !RemoteHosts.movesHost({
+                                              id: dialog.hostId,
+                                              host: hostField.text,
+                                              port: Number(portField.text),
+                                              user: userField.text
+                                          })
+    readonly property string endpointProblem: hostField.text.trim().length === 0
+                                              ? ""
+                                              : RemoteHosts.validationError({
+                                                  id: "",
+                                                  host: hostField.text,
+                                                  port: Number(portField.text),
+                                                  user: userField.text,
+                                                  identityFile: ""
+                                              })
     readonly property string problem: hostField.text.trim().length === 0
-                                      ? "" : RemoteHosts.validationError(fields)
+                                      ? ""
+                                      : (endpointProblem.length > 0 ? endpointProblem : keyProblem)
 
     signal sessionStarted()
 
+    function currentFields() {
+        return {
+            id: dialog.hostId,
+            name: nameField.text,
+            host: hostField.text,
+            port: Number(portField.text),
+            user: userField.text,
+            identityFile: keyField.text,
+            password: passwordField.text,
+            clearPassword: dialog.clearPassword,
+            keyPassphrase: passphraseField.text,
+            clearKeyPassphrase: dialog.clearKeyPassphrase
+        }
+    }
+
+    function checkKeyFile() {
+        keyCheckTimer.stop()
+        if (keyField.text.trim().length === 0) {
+            keyProblem = ""
+            return
+        }
+        keyProblem = RemoteHosts.validationError({
+            id: dialog.hostId,
+            host: "a",
+            port: 22,
+            user: "a",
+            identityFile: keyField.text
+        })
+    }
+
     function openFor(id, prefill) {
+        keyCheckTimer.stop()
         const details = id.length > 0 ? RemoteHosts.hostDetails(id) : (prefill || ({}))
         hostId = details.id || ""
         nameField.text = details.name || ""
@@ -44,14 +79,17 @@ AppDialog {
         hasKeyPassphrase = details.hasKeyPassphrase === true
         clearPassword = false
         clearKeyPassphrase = false
+        checkKeyFile()
         open()
     }
 
     function accept() {
+        if (keyCheckTimer.running)
+            checkKeyFile()
         if (!confirmEnabled)
             return
         const isNew = hostId.length === 0
-        const saved = RemoteHosts.saveHost(fields)
+        const saved = RemoteHosts.saveHost(currentFields())
         if (saved.length === 0)
             return
         close()
@@ -69,6 +107,7 @@ AppDialog {
 
     onCancelled: dialog.close()
     onConfirmed: dialog.accept()
+    onClosed: keyCheckTimer.stop()
     onOpened: (hostField.text.length > 0 ? nameField : hostField).forceActiveFocus()
 
     GridLayout {
@@ -139,6 +178,14 @@ AppDialog {
             role: "mono"
             fadeOverflow: true
             placeholderText: qsTr("Optional — ssh-agent and default keys otherwise")
+            onTextChanged: {
+                if (text.trim().length === 0) {
+                    keyCheckTimer.stop()
+                    dialog.keyProblem = ""
+                } else if (dialog.visible) {
+                    keyCheckTimer.restart()
+                }
+            }
             onAccepted: dialog.accept()
             trailing: ChromeButton {
                 kind: "ghost"
@@ -195,10 +242,19 @@ AppDialog {
         wrapMode: Text.WordWrap
     }
 
+    Timer {
+        id: keyCheckTimer
+        interval: Theme.durMid
+        onTriggered: dialog.checkKeyFile()
+    }
+
     FileDialog {
         id: keyDialog
         title: qsTr("Choose private key file")
         fileMode: FileDialog.OpenFile
-        onAccepted: keyField.text = RemoteHosts.keyPathFromUrl(selectedFile)
+        onAccepted: {
+            keyField.text = RemoteHosts.keyPathFromUrl(selectedFile)
+            dialog.checkKeyFile()
+        }
     }
 }

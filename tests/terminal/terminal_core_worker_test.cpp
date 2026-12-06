@@ -1,10 +1,13 @@
 #include "terminal/api/terminal_process.h"
+#include "terminal/core/terminal_color.h"
 #include "terminal/core/terminal_core_worker.h"
+#include "terminal/render/terminal_ime_anchor_resolver.h"
 #include "terminal/shared/terminal_frame_store.h"
 #include "terminal/shared/terminal_output_queue.h"
 
 #include <QTest>
 
+#include <cmath>
 #include <memory>
 #include <utility>
 
@@ -176,6 +179,13 @@ private slots:
     void keysTypedDuringMultiSlicePasteFollowClosingBracket();
     void interruptRevokesBackedUpUserWritesWithoutDroppingProtocolReplies();
     void protocolScannerMatchesChunkedAndWholeStreams();
+    void backgroundWorkerDefersStreamingSnapshotsUntilIdleOrReattach();
+    void backgroundWorkerPublishesInitialDirtyStateWithoutStalling();
+    void selectionSyncsWithPublishedFrameAndTracksUpdates();
+    void cursorResolverSplitsVisualCursorFromReverseVideoImeAnchor();
+    void colorLuminanceLutMatchesFormulaAndPreservesContrastFloor();
+    void outputQueueChunkedTakePreservesWriteBoundariesAndBackpressureHysteresis();
+    void searchStepPublishesMatchesAcrossStreamingOutput();
 };
 
 void TerminalCoreWorkerTest::forceEndsStalledSynchronizedUpdateSoLaterFramesPublish()
@@ -270,6 +280,259 @@ void TerminalCoreWorkerTest::protocolScannerMatchesChunkedAndWholeStreams()
     QCOMPARE(whole.events.at(7).modifyOtherKeys, 0);
     QCOMPARE(whole.events.at(8).boundary, SynchronizedUpdateBoundary::End);
     QCOMPARE(scanPieces(singleBytePieces(sample)), whole);
+}
+
+void TerminalCoreWorkerTest::backgroundWorkerDefersStreamingSnapshotsUntilIdleOrReattach()
+{
+    auto queue = std::make_shared<TerminalOutputQueue>();
+    auto store = std::make_shared<TerminalFrameStore>();
+    QVERIFY(queue->open() || queue->size() == 0);
+
+    TerminalCoreWorker worker(QStringLiteral("background"), 20, 4, 64, queue, store);
+    worker.initialize();
+
+    queue->append(QByteArrayLiteral("row\r\n").repeated(12));
+    worker.drainOutput();
+    QCOMPARE(store->latest().sequence, quint64(0));
+
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > 0, 1500);
+    const TerminalFrameSnapshot idleSnapshot = store->latest();
+    QVERIFY(idleSnapshot.frame.lines.size() <= idleSnapshot.frame.rows + 2);
+
+    queue->append(QByteArrayLiteral("more\r\n"));
+    worker.drainOutput();
+    QCOMPARE(store->latest().sequence, idleSnapshot.sequence);
+
+    worker.setRenderConsumer(true, 60);
+    const TerminalFrameSnapshot attachedSnapshot = store->latest();
+    QVERIFY(attachedSnapshot.sequence > idleSnapshot.sequence);
+    QVERIFY(attachedSnapshot.frame.lines.size() > attachedSnapshot.frame.rows + 2);
+    worker.shutdown();
+}
+
+void TerminalCoreWorkerTest::backgroundWorkerPublishesInitialDirtyStateWithoutStalling()
+{
+    auto queue = std::make_shared<TerminalOutputQueue>();
+    auto store = std::make_shared<TerminalFrameStore>();
+    QVERIFY(queue->open() || queue->size() == 0);
+
+    TerminalCoreWorker worker(QStringLiteral("background-initial"), 20, 4, 64, queue, store);
+    worker.initialize();
+    worker.setRenderConsumer(false, 60);
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > 0, 500);
+    worker.shutdown();
+}
+
+void TerminalCoreWorkerTest::selectionSyncsWithPublishedFrameAndTracksUpdates()
+{
+    auto queue = std::make_shared<TerminalOutputQueue>();
+    auto store = std::make_shared<TerminalFrameStore>();
+    QVERIFY(queue->open() || queue->size() == 0);
+
+    TerminalCoreWorker worker(QStringLiteral("selection"), 20, 4, 64, queue, store);
+    worker.initialize();
+    worker.setCellPixelSize(QSize(10, 20));
+    worker.setRenderConsumer(true, 60);
+    queue->append(QByteArrayLiteral("alpha beta\r\n"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > 1, 1000);
+
+    TerminalSelectionEvent press;
+    press.kind = TerminalSelectionEvent::Kind::Press;
+    press.row = 0;
+    press.column = 0;
+    press.offset = 0;
+    press.x = 2.5;
+    press.y = 10.0;
+    press.timeMs = 100;
+    worker.selectionEvent(press);
+
+    TerminalSelectionEvent drag = press;
+    drag.kind = TerminalSelectionEvent::Kind::Drag;
+    drag.column = 5;
+    drag.x = 52.5;
+    drag.timeMs = 110;
+    worker.selectionEvent(drag);
+    if (!store->latest().frame.hasSelection) {
+        QCOMPARE(store->selectedText(), QString());
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().frame.hasSelection, 1000);
+    QCOMPARE(store->selectedText(), QStringLiteral("alpha"));
+
+    const quint64 afterFirstDrag = store->latest().sequence;
+    TerminalSelectionEvent extend = drag;
+    extend.column = 10;
+    extend.x = 102.5;
+    extend.timeMs = 115;
+    worker.selectionEvent(extend);
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > afterFirstDrag, 1000);
+    QCOMPARE(store->selectedText(), QStringLiteral("alpha beta"));
+
+    TerminalSelectionEvent release = extend;
+    release.kind = TerminalSelectionEvent::Kind::Release;
+    release.timeMs = 120;
+    worker.selectionEvent(release);
+    QCOMPARE(store->selectedText(), QStringLiteral("alpha beta"));
+
+    worker.selectAll();
+    QVERIFY(store->selectedText().contains(QStringLiteral("alpha beta")));
+
+    worker.clearSelection();
+    QCOMPARE(store->selectedText(), QString());
+    worker.shutdown();
+}
+
+void TerminalCoreWorkerTest::cursorResolverSplitsVisualCursorFromReverseVideoImeAnchor()
+{
+    Frame frame;
+    frame.columns = 6;
+    frame.rows = 3;
+    frame.viewportRow = 0;
+    frame.cursor.row = 0;
+    frame.cursor.column = 2;
+    frame.cursor.visible = false;
+    frame.lines.resize(3);
+    frame.lines[0].cells.resize(6);
+    frame.lines[1].cells.resize(6);
+    frame.lines[2].cells.resize(6);
+    frame.lines[1].cells[3].style.setReverse(true);
+
+    QVERIFY(!TerminalCursorResolver::resolveVisualCursor(frame, 1, true).has_value());
+    const TerminalImeAnchor reverseAnchor = TerminalCursorResolver::resolveImeAnchor(frame, 1, true);
+    QCOMPARE(reverseAnchor.source, TerminalImeAnchorSource::ReverseVideoCell);
+    QCOMPARE(reverseAnchor.cursor.row, 1);
+    QCOMPARE(reverseAnchor.cursor.column, 3);
+
+    frame.cursor.row = -1;
+    frame.cursor.column = -1;
+    const TerminalImeAnchor offscreenHiddenAnchor = TerminalCursorResolver::resolveImeAnchor(frame, 1, true);
+    QCOMPARE(offscreenHiddenAnchor.source, TerminalImeAnchorSource::ReverseVideoCell);
+    QCOMPARE(offscreenHiddenAnchor.cursor.row, 1);
+    QCOMPARE(offscreenHiddenAnchor.cursor.column, 3);
+    frame.cursor.row = 0;
+    frame.cursor.column = 2;
+
+    frame.lines[2].cells[4].style.setReverse(true);
+    QVERIFY(!TerminalCursorResolver::resolveImeAnchor(frame, 1, true).isValid());
+
+    frame.cursor.visible = true;
+    const std::optional<Cursor> visual = TerminalCursorResolver::resolveVisualCursor(frame, 1, true);
+    QVERIFY(visual.has_value());
+    QCOMPARE(visual->row, 0);
+    QCOMPARE(visual->column, 2);
+    const TerminalImeAnchor protocolAnchor = TerminalCursorResolver::resolveImeAnchor(frame, 1, true);
+    QCOMPARE(protocolAnchor.source, TerminalImeAnchorSource::ProtocolCursor);
+    QCOMPARE(protocolAnchor.cursor.row, 0);
+    QCOMPARE(protocolAnchor.cursor.column, 2);
+}
+
+void TerminalCoreWorkerTest::colorLuminanceLutMatchesFormulaAndPreservesContrastFloor()
+{
+    QCOMPARE(relativeLuminance(QColor(0, 0, 0)), 0.0);
+    QCOMPARE(relativeLuminance(QColor(255, 255, 255)), 1.0);
+
+    const QColor darkSample(10, 5, 0);
+    const qreal expectedDark =
+        0.2126 * (qreal(darkSample.redF()) / 12.92) + 0.7152 * (qreal(darkSample.greenF()) / 12.92);
+    QCOMPARE(relativeLuminance(darkSample), expectedDark);
+
+    const QColor midSample(128, 64, 192);
+    const qreal expectedMid = 0.2126 * std::pow((qreal(midSample.redF()) + 0.055) / 1.055, 2.4)
+        + 0.7152 * std::pow((qreal(midSample.greenF()) + 0.055) / 1.055, 2.4)
+        + 0.0722 * std::pow((qreal(midSample.blueF()) + 0.055) / 1.055, 2.4);
+    QCOMPARE(relativeLuminance(midSample), expectedMid);
+
+    const QColor adjusted = ensureMinimumContrast(QColor(30, 30, 30), QColor(20, 20, 20));
+    QVERIFY(contrastRatio(adjusted, QColor(20, 20, 20)) >= kMinimumReadableContrast);
+}
+
+void TerminalCoreWorkerTest::outputQueueChunkedTakePreservesWriteBoundariesAndBackpressureHysteresis()
+{
+    TerminalOutputQueue queue;
+    QVERIFY(!queue.open());
+    QVERIFY(queue.append(QByteArrayLiteral("abc"), false));
+    QVERIFY(queue.append(QByteArrayLiteral("def"), true));
+    QVERIFY(queue.append(QByteArrayLiteral("ghij"), true));
+    QCOMPARE(queue.size(), qsizetype(10));
+
+    QByteArray taken;
+    bool endsWrite = true;
+    QVERIFY(queue.take(&taken, 4, &endsWrite));
+    QCOMPARE(taken, QByteArrayLiteral("abcd"));
+    QVERIFY(!endsWrite);
+
+    QVERIFY(queue.take(&taken, 10, &endsWrite));
+    QCOMPARE(taken, QByteArrayLiteral("ef"));
+    QVERIFY(endsWrite);
+
+    QVERIFY(queue.take(&taken, 10, &endsWrite));
+    QCOMPARE(taken, QByteArrayLiteral("ghij"));
+    QVERIFY(endsWrite);
+    QCOMPARE(queue.size(), qsizetype(0));
+
+    int spaceNotifications = 0;
+    queue.setSpaceCallback([&spaceNotifications]() { ++spaceNotifications; });
+    const qsizetype half = kOutputQueueMaximumBytes / 2;
+    bool backpressured = true;
+    QVERIFY(queue.tryAppend(QByteArray(half, 'a'), false, &backpressured));
+    QVERIFY(!backpressured);
+    QVERIFY(!queue.isBackpressured());
+
+    QVERIFY(queue.tryAppend(QByteArray(half + 128, 'b'), true, &backpressured));
+    QVERIFY(backpressured);
+    QVERIFY(queue.isBackpressured());
+
+    QVERIFY(queue.take(&taken, 64, &endsWrite));
+    QCOMPARE(taken.size(), qsizetype(64));
+    QVERIFY(queue.isBackpressured());
+    QCOMPARE(spaceNotifications, 0);
+
+    QVERIFY(queue.take(&taken, half + 64, &endsWrite));
+    QCOMPARE(queue.size(), half);
+    QVERIFY(!queue.isBackpressured());
+    QCOMPARE(spaceNotifications, 1);
+
+    queue.clearSpaceCallback();
+    queue.close();
+}
+
+void TerminalCoreWorkerTest::searchStepPublishesMatchesAcrossStreamingOutput()
+{
+    auto queue = std::make_shared<TerminalOutputQueue>();
+    auto store = std::make_shared<TerminalFrameStore>();
+    QVERIFY(queue->open() || queue->size() == 0);
+
+    TerminalCoreWorker worker(QStringLiteral("search"), 20, 4, 64, queue, store);
+    worker.initialize();
+    worker.setRenderConsumer(true, 60);
+    queue->append(QByteArrayLiteral("alpha one\r\nbeta\r\n"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > 1, 1000);
+
+    worker.setSearchNeedle(QStringLiteral("alpha"));
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().search.complete && store->latest().search.total == 1, 1000);
+    QCOMPARE(store->latest().frame.searchMatches.size(), 1);
+    QCOMPARE(store->latest().frame.searchMatches.first().startColumn, 0);
+
+    const quint64 afterFirst = store->latest().sequence;
+    queue->append(QByteArrayLiteral("gamma\r\n"));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > afterFirst, 1000);
+    QCOMPARE(store->latest().search.total, 1);
+
+    const quint64 afterGamma = store->latest().sequence;
+    queue->append(QByteArrayLiteral("\x1b[1;1H   alpha  "));
+    worker.drainOutput();
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().sequence > afterGamma, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(store->latest().frame.searchMatches.size() == 1
+                                 && store->latest().frame.searchMatches.first().startColumn == 3,
+                             1000);
+    QCOMPARE(store->latest().search.total, 1);
+
+    queue->append(QByteArrayLiteral("\x1b[4;1Halpha two\r\n"));
+    worker.drainOutput();
+    QTRY_COMPARE_WITH_TIMEOUT(store->latest().search.total, 2, 1000);
+    worker.shutdown();
 }
 
 std::unique_ptr<QObject> createTerminalCoreWorkerTest()

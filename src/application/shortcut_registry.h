@@ -13,6 +13,7 @@ class ShortcutRegistry final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantMap terminalBindings READ terminalBindings NOTIFY bindingsChanged FINAL)
     Q_PROPERTY(QVariantMap applicationBindings READ applicationBindings NOTIFY bindingsChanged FINAL)
+    Q_PROPERTY(bool commandKey READ commandKey CONSTANT FINAL)
     Q_PROPERTY(bool nativeMenuBar READ nativeMenuBar CONSTANT FINAL)
     Q_PROPERTY(int revision READ revision NOTIFY bindingsChanged FINAL)
 
@@ -43,6 +44,7 @@ public:
 
     QVariantMap terminalBindings() const;
     QVariantMap applicationBindings() const;
+    bool commandKey() const;
     bool nativeMenuBar() const;
     int revision() const { return m_revision; }
 

@@ -25,6 +25,7 @@ namespace {
 constexpr int kMaxProblems = 6;
 constexpr int kMaxProblemLength = 500;
 
+QMutex g_launchLogMutex;
 QFile *g_launchLog = nullptr;
 QMutex g_problemsMutex;
 QStringList g_problems;
@@ -111,7 +112,11 @@ void showFailureDialog(LaunchFailure kind)
     }
     const QString logPath =
         QDir::toNativeSeparators(span::core::ProductPaths::launchLogPath());
-    const bool logWritten = g_launchLog && g_launchLog->isOpen();
+    bool logWritten = false;
+    {
+        const QMutexLocker lock(&g_launchLogMutex);
+        logWritten = g_launchLog && g_launchLog->isOpen();
+    }
     body << QString()
          << (logWritten ? g_text.logLine : g_text.logMissingLine).arg(logPath);
     if (!logWritten) {
@@ -131,10 +136,13 @@ void launchMessageHandler(QtMsgType type,
     const QString line = qFormatLogMessage(type, context, message);
     fprintf(stderr, "%s\n", qPrintable(line));
     fflush(stderr);
-    if (g_launchLog && g_launchLog->isOpen()) {
-        QTextStream stream(g_launchLog);
-        stream << line << '\n';
-        stream.flush();
+    {
+        const QMutexLocker lock(&g_launchLogMutex);
+        if (g_launchLog && g_launchLog->isOpen()) {
+            QTextStream stream(g_launchLog);
+            stream << line << '\n';
+            stream.flush();
+        }
     }
     recordProblem(type, message);
     crash_handler::noteMessage(type, line);
@@ -153,21 +161,30 @@ void installLaunchLogging()
     const QString path = span::core::ProductPaths::launchLogPath();
     QDir().mkpath(QFileInfo(path).absolutePath());
     auto *file = new QFile(path);
-    if (file->open(QIODevice::WriteOnly | QIODevice::Truncate
-                   | QIODevice::Text)) {
-        g_launchLog = file;
+    QString openFileName;
+    const bool opened = file->open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text);
+    if (opened) {
+        openFileName = file->fileName();
     } else {
         delete file;
+        file = nullptr;
     }
+    QFile *previous = nullptr;
+    {
+        const QMutexLocker lock(&g_launchLogMutex);
+        previous = g_launchLog;
+        g_launchLog = file;
+    }
+    delete previous;
     qInstallMessageHandler(launchMessageHandler);
-    if (!g_launchLog) {
+    if (openFileName.isEmpty()) {
         qWarning().noquote() << "SpanTui launch log could not be written:"
                              << QDir::toNativeSeparators(path);
         return;
     }
     qInfo().noquote() << "SpanTui product data root:"
                       << span::core::ProductPaths::root();
-    qInfo().noquote() << "SpanTui launch log:" << g_launchLog->fileName();
+    qInfo().noquote() << "SpanTui launch log:" << openFileName;
     if (!crash_handler::latestCrashLogPath().isEmpty()) {
         qInfo().noquote()
             << "SpanTui crash log:"

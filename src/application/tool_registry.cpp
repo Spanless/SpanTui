@@ -9,6 +9,10 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QVersionNumber>
+#include <QtConcurrent>
+
+#include <iterator>
+#include <utility>
 
 namespace span::application {
 namespace {
@@ -69,6 +73,11 @@ QString statusKey(ToolRegistry::Status status)
     return {};
 }
 
+bool isValidOverrideExecutable(const QString &configured)
+{
+    const QFileInfo info(configured);
+    return QDir::isAbsolutePath(configured) && info.isFile() && info.isExecutable();
+}
 }
 
 ToolRegistry::ToolRegistry(WorkspaceSettings *settings, QObject *parent)
@@ -84,6 +93,13 @@ ToolRegistry::ToolRegistry(WorkspaceSettings *settings, QObject *parent)
 
 ToolRegistry::~ToolRegistry()
 {
+    ++m_resolveGeneration;
+    if (m_resolveWatcher) {
+        m_resolveWatcher->disconnect(this);
+    }
+    if (m_resolveJob.isRunning()) {
+        m_resolveJob.waitForFinished();
+    }
     for (Entry &item : m_entries) {
         if (item.probe) {
             item.probe->disconnect(this);
@@ -157,6 +173,9 @@ quint32 ToolRegistry::availabilityBits() const
 
 bool ToolRegistry::checking() const
 {
+    if (m_resolving) {
+        return true;
+    }
     for (const Entry &item : m_entries) {
         if (item.status == Status::Checking) {
             return true;
@@ -167,8 +186,11 @@ bool ToolRegistry::checking() const
 
 bool ToolRegistry::available(ExternalTool tool) const
 {
-    const Status current = entry(tool).status;
-    return current == Status::Available || current == Status::Checking;
+    const Entry &item = entry(tool);
+    if (m_resolving) {
+        return !item.published.isEmpty();
+    }
+    return item.status == Status::Available || item.status == Status::Checking;
 }
 
 ToolRegistry::Status ToolRegistry::status(ExternalTool tool) const
@@ -178,8 +200,20 @@ ToolRegistry::Status ToolRegistry::status(ExternalTool tool) const
 
 void ToolRegistry::refresh()
 {
+    if (m_refreshedOnce) {
+        span::core::invalidateExecutableSearchPathCache();
+    }
+    m_refreshedOnce = true;
     const bool wasChecking = checking();
     const quint32 availableWas = availabilityBits();
+    const quint64 generation = ++m_resolveGeneration;
+    if (m_resolveWatcher) {
+        m_resolveWatcher->disconnect(this);
+        m_resolveWatcher->deleteLater();
+        m_resolveWatcher = nullptr;
+    }
+    const QVariantMap overrides = m_settings ? m_settings->toolPathOverrides() : QVariantMap();
+    QVector<ExternalTool> publishedTools;
     for (Entry &item : m_entries) {
         if (item.probe) {
             item.probe->disconnect(this);
@@ -187,16 +221,66 @@ void ToolRegistry::refresh()
             item.probe->deleteLater();
             item.probe = nullptr;
         }
-        resolve(item);
-        publish(item);
-        if (item.status == Status::Checking) {
-            startProbe(item);
+        item.version.clear();
+        const QString configured = overrides.value(toolId(item.tool)).toString().trimmed();
+        if (!configured.isEmpty()) {
+            const QString nativePath = QDir::toNativeSeparators(configured);
+            const bool valid = isValidOverrideExecutable(configured);
+            item.path = nativePath;
+            item.status = valid ? Status::Checking : Status::InvalidOverride;
+            const QString usable = valid ? nativePath : QString();
+            if (!item.publishedOnce || usable != item.published) {
+                item.publishedOnce = true;
+                item.published = usable;
+                span::core::setToolExecutable(item.tool, usable);
+                publishedTools.push_back(item.tool);
+            }
+        } else {
+            item.status = Status::Checking;
         }
     }
+    m_resolving = true;
     if (!m_entries.isEmpty()) {
         emit dataChanged(index(0), index(int(m_entries.size()) - 1));
     }
     settle(wasChecking, availableWas);
+    for (const ExternalTool tool : publishedTools) {
+        emit executableChanged(tool);
+    }
+
+    auto *watcher = new QFutureWatcher<QVector<ResolvedTool>>(this);
+    m_resolveWatcher = watcher;
+    connect(watcher, &QFutureWatcher<QVector<ResolvedTool>>::finished, this, [this, watcher, generation]() {
+        const QVector<ResolvedTool> resolved = watcher->result();
+        if (m_resolveWatcher == watcher) {
+            m_resolveWatcher = nullptr;
+        }
+        watcher->deleteLater();
+        applyResolved(generation, resolved);
+    });
+    m_resolveJob = QtConcurrent::run([overrides]() {
+        QVector<ResolvedTool> resolved;
+        resolved.reserve(int(std::size(kTools)));
+        for (const ExternalTool tool : kTools) {
+            ResolvedTool item;
+            item.tool = tool;
+            const QString configured = overrides.value(toolId(tool)).toString().trimmed();
+            if (!configured.isEmpty()) {
+                item.path = QDir::toNativeSeparators(configured);
+                item.status = isValidOverrideExecutable(configured) ? Status::Checking : Status::InvalidOverride;
+            } else {
+                item.path = span::core::defaultToolExecutable(tool);
+                item.status = item.path.isEmpty() ? Status::Missing : Status::Checking;
+            }
+            // sftp has no version flag; treat as available once found.
+            if (item.status == Status::Checking && probeArguments(tool).isEmpty()) {
+                item.status = Status::Available;
+            }
+            resolved.push_back(std::move(item));
+        }
+        return resolved;
+    });
+    watcher->setFuture(m_resolveJob);
 }
 
 void ToolRegistry::setOverridePath(const QString &toolId, const QString &path)
@@ -254,24 +338,28 @@ bool ToolRegistry::meetsMinimum(ExternalTool tool, const QString &version)
     return !parsed.isNull() && parsed >= minimum;
 }
 
-void ToolRegistry::resolve(Entry &item)
+void ToolRegistry::applyResolved(quint64 generation, const QVector<ResolvedTool> &resolved)
 {
-    item.version.clear();
-    const QString configured =
-        m_settings ? m_settings->toolPathOverrides().value(toolId(item.tool)).toString().trimmed() : QString();
-    if (!configured.isEmpty()) {
-        const QFileInfo info(configured);
-        item.path = QDir::toNativeSeparators(configured);
-        item.status = QDir::isAbsolutePath(configured) && info.isFile() && info.isExecutable()
-            ? Status::Checking : Status::InvalidOverride;
-    } else {
-        item.path = span::core::defaultToolExecutable(item.tool);
-        item.status = item.path.isEmpty() ? Status::Missing : Status::Checking;
+    if (generation != m_resolveGeneration) {
+        return;
     }
-    // sftp has no version flag; treat as available once found.
-    if (item.status == Status::Checking && probeArguments(item.tool).isEmpty()) {
-        item.status = Status::Available;
+    const bool wasChecking = checking();
+    const quint32 availableWas = availabilityBits();
+    m_resolving = false;
+    for (const ResolvedTool &result : resolved) {
+        Entry &item = entry(result.tool);
+        item.path = result.path;
+        item.status = result.status;
+        item.version.clear();
+        publish(item);
+        if (item.status == Status::Checking) {
+            startProbe(item);
+        }
     }
+    if (!m_entries.isEmpty()) {
+        emit dataChanged(index(0), index(int(m_entries.size()) - 1));
+    }
+    settle(wasChecking, availableWas);
 }
 
 void ToolRegistry::startProbe(Entry &item)

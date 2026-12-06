@@ -3,8 +3,7 @@
 layout(location = 0) in vec4 position;
 layout(location = 1) in vec2 texel;
 layout(location = 2) in vec4 color;
-// x: 1 for distance-field glyphs, y: 1 for colour glyphs, z: 1 for blinking
-// glyphs; w pads the vertex.
+// x: distance-field glyph, y: colour glyph, z: blinking glyph, w: padding.
 layout(location = 3) in vec4 flags;
 layout(location = 0) out vec2 atlasCoord;
 layout(location = 1) out vec4 ink;
@@ -21,10 +20,7 @@ layout(std140, binding = 0) uniform buf {
 
 out gl_PerVertex { vec4 gl_Position; };
 
-// Rows place every quad on whole device pixels of their own origin. The mesh
-// origin may sit between device pixels (an item at an odd position under
-// fractional scaling), so its origin moves to the nearest one; every vertex
-// moves alike, and bitmap texels keep mapping one to one onto pixels.
+// Snap mesh origin to whole device pixels under fractional scaling.
 void main()
 {
     atlasCoord = texel;

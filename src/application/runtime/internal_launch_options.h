@@ -28,11 +28,15 @@ struct InternalLaunchOptions {
     QString workspaceShotRightTool;
     int workspaceShotDelayMs = 1600;
     bool workspaceShotTerminal = false;
+    bool workspaceUiAudit = false;
     QString workspaceShotProjectPath;
     QString workspaceShotFilePath;
     QSize workspaceShotViewport = QSize(1600, 900);
 
-    bool isolatedVisualHarness() const { return !gallery.isEmpty() || workspaceShot || isolatedWorkspace; }
+    bool isolatedVisualHarness() const
+    {
+        return !gallery.isEmpty() || workspaceShot || workspaceUiAudit || isolatedWorkspace;
+    }
 };
 
 InternalLaunchOptions parseInternalLaunchOptions(const QStringList &arguments);

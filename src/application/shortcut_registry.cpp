@@ -84,9 +84,14 @@ QKeySequence ShortcutRegistry::defaultOf(const Action &action)
         QKeySequence::PortableText);
 }
 
-bool ShortcutRegistry::nativeMenuBar() const
+bool ShortcutRegistry::commandKey() const
 {
     return span::platform::hasCommandKey();
+}
+
+bool ShortcutRegistry::nativeMenuBar() const
+{
+    return span::platform::hasNativeMenuBar();
 }
 
 bool ShortcutRegistry::isAcceptable(const QKeySequence &sequence)

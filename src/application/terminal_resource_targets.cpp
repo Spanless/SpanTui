@@ -5,19 +5,39 @@
 
 #include <utility>
 
-QVector<ResourceSampleProvider::SessionTarget> terminalResourceTargets(const span::terminal::TerminalManager &terminals)
+namespace {
+
+ResourceSampleProvider::SessionTarget buildTarget(const span::terminal::TerminalSession &session)
 {
-    const QList<span::terminal::TerminalSession *> sessions = terminals.sessions();
+    ResourceSampleProvider::SessionTarget target;
+    target.id = session.id();
+    target.rootPid = session.processId();
+    target.jobPids = session.jobProcessIds();
+    target.running = session.running();
+    return target;
+}
+
+} // namespace
+
+QVector<ResourceSampleProvider::SessionTarget> terminalResourceTargets(const span::terminal::TerminalManager &terminals,
+                                                                       const QSet<QString> &sessionIds)
+{
     QVector<ResourceSampleProvider::SessionTarget> targets;
+    if (!sessionIds.isEmpty()) {
+        targets.reserve(sessionIds.size());
+        for (const QString &sessionId : sessionIds) {
+            if (const auto *session = terminals.session(sessionId)) {
+                targets.push_back(buildTarget(*session));
+            }
+        }
+        return targets;
+    }
+
+    const QList<span::terminal::TerminalSession *> sessions = terminals.sessions();
     targets.reserve(sessions.size());
     for (const auto *session : sessions) {
         if (!session) continue;
-        ResourceSampleProvider::SessionTarget target;
-        target.id = session->id();
-        target.rootPid = session->processId();
-        target.jobPids = session->jobProcessIds();
-        target.running = session->running();
-        targets.push_back(std::move(target));
+        targets.push_back(buildTarget(*session));
     }
     return targets;
 }

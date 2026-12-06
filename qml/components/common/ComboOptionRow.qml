@@ -28,8 +28,6 @@ ItemDelegate {
     onClicked: combo.pickIndex(index)
 
     contentItem: Item {
-        clip: true
-
         Icon {
             id: checkMark
             anchors.left: parent.left

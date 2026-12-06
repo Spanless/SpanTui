@@ -2,6 +2,7 @@
 
 #include <QQuickWindow>
 #include <QSGRendererInterface>
+#include <QtGlobal>
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -14,6 +15,14 @@ constexpr UINT kMicrosoftVendorId = 0x1414;
 constexpr UINT kBasicRenderDriverDeviceId = 0x8c;
 
 } // namespace
+
+void configureGraphicsEnvironment()
+{
+    // Avoid Qt 6 DXGI vblank thread spinning while idle; respect explicit overrides.
+    if (!qEnvironmentVariableIsSet("QT_D3D_NO_VBLANK_THREAD")) {
+        qputenv("QT_D3D_NO_VBLANK_THREAD", "1");
+    }
+}
 
 GraphicsAdapter graphicsAdapter(QQuickWindow *window)
 {

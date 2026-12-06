@@ -58,6 +58,10 @@ private slots:
     void copyMoveLeavesSourceWholeWhenItemInsideIsLocked();
     void renamesPathIncludingCaseChange();
     void discardsStaleRootLoad();
+    void cachesGitStatusAndEmitsTargetedUpdates();
+    void pausesWatcherAndRefreshesIncrementally();
+    void dirtyRefreshDoesNotStallExpandingFolderAndCoalescesSiblings();
+    void rebuildsEmptyFolderWhenLoadedOrLoadingChangesAndResumesPausedRoot();
 };
 
 void FileTreeModelTest::initTestCase()
@@ -378,6 +382,178 @@ void FileTreeModelTest::discardsStaleRootLoad()
     QCOMPARE(model.rootPath(), QFileInfo(second.path()).canonicalFilePath());
     QVERIFY(rowNamed(model, QStringLiteral("second.txt")) >= 0);
     QCOMPARE(rowNamed(model, QStringLiteral("first.txt")), -1);
+}
+
+void FileTreeModelTest::cachesGitStatusAndEmitsTargetedUpdates()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("src")));
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("docs")));
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("tests")));
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("build")));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("src/alpha.cpp")), "int a = 1;\n"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("src/beta.cpp")), "int b = 2;\n"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("docs/readme.md")), "# doc\n"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("tests/app_test.cpp")), "int t = 0;\n"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("build/out.obj")), "bin"));
+
+    FileTreeModel model;
+    model.setRootPath(dir.path());
+    waitForIdle(model);
+
+    const int srcRow = rowNamed(model, QStringLiteral("src"));
+    QVERIFY(srcRow >= 0);
+    model.toggleExpanded(srcRow);
+    waitForIdle(model);
+
+    const auto categoryOf = [&model](const QString &name) {
+        return model.data(model.index(rowNamed(model, name), 0), FileTreeModel::CategoryRole).toString();
+    };
+    QCOMPARE(categoryOf(QStringLiteral("build")), QStringLiteral("build"));
+    QCOMPARE(categoryOf(QStringLiteral("docs")), QStringLiteral("docs"));
+    QCOMPARE(categoryOf(QStringLiteral("tests")), QStringLiteral("test"));
+
+    const int alphaRow = rowNamed(model, QStringLiteral("alpha.cpp"));
+    const int betaRow = rowNamed(model, QStringLiteral("beta.cpp"));
+    QVERIFY(alphaRow >= 0);
+    QVERIFY(betaRow >= 0);
+
+    model.setGitStatusMap({{QStringLiteral("src/alpha.cpp"), QStringLiteral("modified")}}, model.rootPath());
+    QCOMPARE(model.data(model.index(alphaRow, 0), FileTreeModel::GitStatusRole).toString(), QStringLiteral("modified"));
+    QCOMPARE(model.data(model.index(srcRow, 0), FileTreeModel::AggregateGitStatusRole).toString(),
+             QStringLiteral("modified"));
+    QCOMPARE(model.data(model.index(0, 0), FileTreeModel::AggregateGitStatusRole).toString(),
+             QStringLiteral("modified"));
+    QCOMPARE(model.data(model.index(betaRow, 0), FileTreeModel::GitStatusRole).toString(), QString());
+
+    QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+    model.setGitStatusMap({{QStringLiteral("src/alpha.cpp"), QStringLiteral("modified")},
+                           {QStringLiteral("src/beta.cpp"), QStringLiteral("added")}},
+                          model.rootPath());
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(changed.constFirst().at(0).toModelIndex().row(), betaRow);
+    QCOMPARE(changed.constFirst().at(1).toModelIndex().row(), betaRow);
+    QCOMPARE(model.data(model.index(betaRow, 0), FileTreeModel::GitStatusRole).toString(), QStringLiteral("added"));
+
+    model.setGitStatusMap({{QStringLiteral("src/alpha.cpp"), QStringLiteral("modified")},
+                           {QStringLiteral("src/beta.cpp"), QStringLiteral("added")}},
+                          model.rootPath());
+    QCOMPARE(changed.count(), 1);
+}
+
+void FileTreeModelTest::pausesWatcherAndRefreshesIncrementally()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("dirA")));
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("dirB")));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("dirA/one.txt")), "1\n"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("dirB/two.txt")), "2\n"));
+
+    FileTreeModel model;
+    model.setWatchCoalesceIntervalForTesting(20);
+    model.setRootPath(dir.path());
+    waitForIdle(model);
+    QVERIFY(model.watchActive());
+
+    model.toggleExpanded(rowNamed(model, QStringLiteral("dirA")));
+    waitForIdle(model);
+    model.toggleExpanded(rowNamed(model, QStringLiteral("dirB")));
+    waitForIdle(model);
+
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("dirA/added.txt")), "new\n"));
+    QVERIFY(QTest::qWaitFor([&model]() { return rowNamed(model, QStringLiteral("added.txt")) >= 0; }, 5000));
+    QVERIFY(rowNamed(model, QStringLiteral("two.txt")) >= 0);
+
+    model.setWatchActive(false);
+    QVERIFY(!model.watchActive());
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("dirB/while_paused.txt")), "later\n"));
+    model.setWatchActive(true);
+    QVERIFY(model.watchActive());
+    QVERIFY(QTest::qWaitFor([&model]() { return rowNamed(model, QStringLiteral("while_paused.txt")) >= 0; }, 5000));
+    QVERIFY(rowNamed(model, QStringLiteral("added.txt")) >= 0);
+}
+
+void FileTreeModelTest::dirtyRefreshDoesNotStallExpandingFolderAndCoalescesSiblings()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("dirA")));
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("dirB")));
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("dirC")));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("dirA/a0.txt")), "a\n"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("dirB/b0.txt")), "b\n"));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("dirC/c0.txt")), "c\n"));
+
+    FileTreeModel model;
+    model.setRootPath(dir.path());
+    waitForIdle(model);
+
+    model.toggleExpanded(rowNamed(model, QStringLiteral("dirA")));
+    waitForIdle(model);
+    model.toggleExpanded(rowNamed(model, QStringLiteral("dirB")));
+    waitForIdle(model);
+
+    const int dirCRow = rowNamed(model, QStringLiteral("dirC"));
+    QVERIFY(dirCRow >= 0);
+    model.toggleExpanded(dirCRow);
+    model.createFile(dir.filePath(QStringLiteral("dirA")), QStringLiteral("a1.txt"));
+    model.createFile(dir.filePath(QStringLiteral("dirB")), QStringLiteral("b1.txt"));
+    waitForIdle(model);
+
+    const int updatedDirCRow = rowNamed(model, QStringLiteral("dirC"));
+    QVERIFY(updatedDirCRow >= 0);
+    QVERIFY(model.data(model.index(updatedDirCRow, 0), FileTreeModel::ExpandedRole).toBool());
+    QVERIFY(!model.data(model.index(updatedDirCRow, 0), FileTreeModel::LoadingRole).toBool());
+    QVERIFY(rowNamed(model, QStringLiteral("c0.txt")) >= 0);
+    QVERIFY(rowNamed(model, QStringLiteral("a1.txt")) >= 0);
+    QVERIFY(rowNamed(model, QStringLiteral("b1.txt")) >= 0);
+}
+
+void FileTreeModelTest::rebuildsEmptyFolderWhenLoadedOrLoadingChangesAndResumesPausedRoot()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("emptyDir")));
+
+    FileTreeModel model;
+    model.setWatchCoalesceIntervalForTesting(20);
+    model.setRootPath(dir.path());
+    waitForIdle(model);
+
+    const int emptyRow = rowNamed(model, QStringLiteral("emptyDir"));
+    QVERIFY(emptyRow >= 0);
+    model.toggleExpanded(emptyRow);
+    model.refresh();
+    waitForIdle(model);
+
+    const int refreshedEmptyRow = rowNamed(model, QStringLiteral("emptyDir"));
+    QVERIFY(refreshedEmptyRow >= 0);
+    QVERIFY(model.data(model.index(refreshedEmptyRow, 0), FileTreeModel::ExpandedRole).toBool());
+    QVERIFY(!model.data(model.index(refreshedEmptyRow, 0), FileTreeModel::LoadingRole).toBool());
+
+    model.toggleExpanded(refreshedEmptyRow);
+    const int fileCount = FileTreeModel::mountedChildLimit() + 5;
+    for (int i = 0; i < fileCount; ++i) {
+        QVERIFY(writeFile(dir.filePath(QStringLiteral("emptyDir/item_%1.txt").arg(i))));
+    }
+    model.refresh();
+    waitForIdle(model);
+
+    model.toggleExpanded(rowNamed(model, QStringLiteral("emptyDir")));
+    waitForIdle(model);
+    QVERIFY(rowNamed(model, QStringLiteral("item_0.txt")) >= 0);
+    QVERIFY(rowNamed(model, QStringLiteral("item_%1.txt").arg(fileCount - 1)) >= 0);
+
+    QTemporaryDir pausedDir;
+    QVERIFY(pausedDir.isValid());
+    model.setWatchActive(false);
+    model.setRootPath(pausedDir.path());
+    waitForIdle(model);
+    QVERIFY(writeFile(pausedDir.filePath(QStringLiteral("paused_new.txt")), "x\n"));
+    model.setWatchActive(true);
+    QVERIFY(QTest::qWaitFor([&model]() { return rowNamed(model, QStringLiteral("paused_new.txt")) >= 0; }, 5000));
 }
 
 namespace spantui::test {

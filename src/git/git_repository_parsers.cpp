@@ -1,12 +1,17 @@
 #include "git/git_repository_service.h"
 
+#include "git/git_constants.h"
+
+#include <QByteArrayView>
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
+#include <QLatin1StringView>
 #include <QMap>
 #include <QRegularExpression>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
 constexpr int kGraphColorCount = 8;
@@ -74,26 +79,28 @@ QString decode(const QByteArray &bytes) {
     return QString::fromUtf8(bytes);
 }
 
-QString decodePatchPath(QByteArray value) {
+QString decodePatchPath(QByteArrayView value)
+{
     if (value.endsWith('\r')) value.chop(1);
-    if (value == QByteArrayLiteral("/dev/null")) return {};
+    if (value == QByteArrayView("/dev/null")) return {};
+    QString path;
     if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-        value = value.mid(1, value.size() - 2);
+        const QByteArrayView inner = value.sliced(1, value.size() - 2);
         QByteArray decoded;
-        decoded.reserve(value.size());
-        for (int index = 0; index < value.size(); ++index) {
-            char ch = value.at(index);
-            if (ch != '\\' || index + 1 >= value.size()) {
+        decoded.reserve(inner.size());
+        for (qsizetype index = 0; index < inner.size(); ++index) {
+            char ch = inner.at(index);
+            if (ch != '\\' || index + 1 >= inner.size()) {
                 decoded += ch;
                 continue;
             }
-            ch = value.at(++index);
+            ch = inner.at(++index);
             if (ch >= '0' && ch <= '7') {
                 int octal = ch - '0';
                 int digits = 1;
-                while (digits < 3 && index + 1 < value.size()
-                       && value.at(index + 1) >= '0' && value.at(index + 1) <= '7') {
-                    octal = octal * 8 + value.at(++index) - '0';
+                while (digits < 3 && index + 1 < inner.size() && inner.at(index + 1) >= '0'
+                       && inner.at(index + 1) <= '7') {
+                    octal = octal * 8 + inner.at(++index) - '0';
                     ++digits;
                 }
                 decoded += char(octal);
@@ -109,40 +116,40 @@ QString decodePatchPath(QByteArray value) {
             default: decoded += ch; break;
             }
         }
-        value = decoded;
+        path = QString::fromUtf8(decoded);
+    } else {
+        path = QString::fromUtf8(value);
     }
-    QString path = decode(value);
-    if (path.startsWith(QStringLiteral("a/")) || path.startsWith(QStringLiteral("b/")))
-        path.remove(0, 2);
+    if (path.startsWith(QLatin1StringView("a/")) || path.startsWith(QLatin1StringView("b/"))) path.remove(0, 2);
     return normalizedGitPath(path);
 }
 
-bool parseDiffGitHeader(const QByteArray &header, QByteArray &outA, QByteArray &outB) {
+bool parseDiffGitHeader(QByteArrayView header, QByteArrayView &outA, QByteArrayView &outB)
+{
     if (header.isEmpty()) return false;
     if (header.startsWith('"')) {
-        int pos = 1;
+        qsizetype pos = 1;
         while (pos < header.size()) {
-            if (header.at(pos) == '"' && header.at(pos - 1) != '\\')
-                break;
+            if (header.at(pos) == '"' && header.at(pos - 1) != '\\') break;
             ++pos;
         }
         if (pos >= header.size()) return false;
-        outA = header.mid(0, pos + 1);
-        int next = pos + 1;
+        outA = header.sliced(0, pos + 1);
+        qsizetype next = pos + 1;
         while (next < header.size() && header.at(next) == ' ') ++next;
-        outB = header.mid(next).trimmed();
+        outB = header.sliced(next).trimmed();
         return true;
     }
-    int quotePos = header.indexOf(" \"");
+    const qsizetype quotePos = header.indexOf(" \"");
     if (quotePos != -1) {
-        outA = header.left(quotePos);
-        outB = header.mid(quotePos + 1).trimmed();
+        outA = header.first(quotePos);
+        outB = header.sliced(quotePos + 1).trimmed();
         return true;
     }
-    int sep = header.lastIndexOf(" b/");
+    const qsizetype sep = header.lastIndexOf(" b/");
     if (sep != -1) {
-        outA = header.left(sep);
-        outB = header.mid(sep + 1);
+        outA = header.first(sep);
+        outB = header.sliced(sep + 1);
         return true;
     }
     return false;
@@ -222,17 +229,17 @@ QString GitRepositoryService::cleanError(const QByteArray &stderrData) {
     return value;
 }
 
-QVariantMap GitRepositoryService::changeItem(const QString &path, const QString &oldPath,
-                                             const QString &status, bool staged, bool untracked,
-                                             bool conflict) {
-    return {{QStringLiteral("path"), normalizedGitPath(path)},
-            {QStringLiteral("oldPath"), normalizedGitPath(oldPath)},
-            {QStringLiteral("name"), QFileInfo(path).fileName()},
-            {QStringLiteral("status"), status},
-            {QStringLiteral("staged"), staged},
-            {QStringLiteral("untracked"), untracked},
-            {QStringLiteral("conflict"), conflict},
-            {QStringLiteral("additions"), 0}, {QStringLiteral("deletions"), 0}};
+QVariantMap GitRepositoryService::changeItem(const QString &path, const QString &oldPath, const QString &status,
+                                             bool staged, bool untracked, bool conflict)
+{
+    const QString normalizedPath = normalizedGitPath(path);
+    const qsizetype slash = normalizedPath.lastIndexOf(QLatin1Char('/'));
+    const QString name = slash < 0 ? normalizedPath : normalizedPath.mid(slash + 1);
+    return {{QStringLiteral("path"), normalizedPath}, {QStringLiteral("oldPath"), normalizedGitPath(oldPath)},
+            {QStringLiteral("name"), name},           {QStringLiteral("status"), status},
+            {QStringLiteral("staged"), staged},       {QStringLiteral("untracked"), untracked},
+            {QStringLiteral("conflict"), conflict},   {QStringLiteral("additions"), 0},
+            {QStringLiteral("deletions"), 0}};
 }
 
 QVariantMap GitRepositoryService::parseStatus(const QByteArray &output, QVariantList *staged,
@@ -318,15 +325,21 @@ QVariantList GitRepositoryService::parseBranches(const QByteArray &output) {
         }
         // Uses local remote-tracking refs from last fetch (no auto-fetch).
         int ahead = 0, behind = 0;
+        bool upstreamGone = false;
         const QString upstream = decode(fields.at(3));
-        const QString track = decode(fields.at(4));
-        static const QRegularExpression aheadPattern(QStringLiteral(R"(ahead (\d+))"));
-        static const QRegularExpression behindPattern(QStringLiteral(R"(behind (\d+))"));
-        QRegularExpressionMatch match = aheadPattern.match(track);
-        if (match.hasMatch()) ahead = match.captured(1).toInt();
-        match = behindPattern.match(track);
-        if (match.hasMatch()) behind = match.captured(1).toInt();
-        const bool upstreamGone = track == QStringLiteral("[gone]");
+        if (!fields.at(4).isEmpty()) {
+            const QString track = decode(fields.at(4));
+            if (track == QLatin1String("[gone]")) {
+                upstreamGone = true;
+            } else {
+                static const QRegularExpression aheadPattern(QStringLiteral(R"(ahead (\d+))"));
+                static const QRegularExpression behindPattern(QStringLiteral(R"(behind (\d+))"));
+                QRegularExpressionMatch match = aheadPattern.match(track);
+                if (match.hasMatch()) ahead = match.captured(1).toInt();
+                match = behindPattern.match(track);
+                if (match.hasMatch()) behind = match.captured(1).toInt();
+            }
+        }
         result.push_back(QVariantMap{{QStringLiteral("fullRef"), fullRef},
                                      {QStringLiteral("name"), name},
                                      {QStringLiteral("kind"), kind},
@@ -557,6 +570,7 @@ QVariantMap decorateHistoryCommit(QVariantMap item, HistoryGraphState *state)
     item.insert(QStringLiteral("graphSegments"), segments);
     item.insert(QStringLiteral("decorations"), decorations);
     state->lanes = after;
+    if (!state->lanes.contains(hash)) state->lineColor.remove(hash);
     return item;
 }
 }
@@ -638,122 +652,254 @@ QHash<QString, GitRepositoryService::GitNumstatEntry> GitRepositoryService::pars
     return result;
 }
 
+void GitRepositoryService::parseCommitDetails(const QByteArray &output, QString *bodyOut, QVariantList *filesOut)
+{
+    if (bodyOut) bodyOut->clear();
+    if (filesOut) filesOut->clear();
+    if (output.isEmpty()) return;
+
+    const QByteArrayView all(output);
+    const qsizetype sep = all.indexOf('\0');
+    if (sep < 0) {
+        if (bodyOut) *bodyOut = QString::fromUtf8(all).trimmed();
+        return;
+    }
+    if (bodyOut) *bodyOut = QString::fromUtf8(all.first(sep)).trimmed();
+    if (!filesOut) return;
+
+    const QByteArrayView diff = all.sliced(sep + 1);
+    qsizetype pos = 0;
+    const auto nextToken = [diff, &pos](QByteArrayView *token) -> bool {
+        if (pos >= diff.size()) return false;
+        const qsizetype nul = diff.indexOf('\0', pos);
+        if (nul < 0) {
+            *token = diff.sliced(pos);
+            pos = diff.size();
+        } else {
+            *token = diff.sliced(pos, nul - pos);
+            pos = nul + 1;
+        }
+        return true;
+    };
+
+    QVariantList entries;
+    QHash<QString, GitNumstatEntry> stats;
+    QByteArrayView token;
+    while (nextToken(&token)) {
+        while (!token.isEmpty() && (token.front() == '\n' || token.front() == '\r')) token = token.sliced(1);
+        if (token.isEmpty()) continue;
+
+        if (token.front() == ':') {
+            const qsizetype space = token.lastIndexOf(' ');
+            if (space < 0 || space + 1 >= token.size()) continue;
+            const QByteArrayView code = token.sliced(space + 1);
+            QByteArrayView firstPath;
+            if (!nextToken(&firstPath)) break;
+            QString oldPath;
+            QString path = QString::fromUtf8(firstPath);
+            if (code.front() == 'R' || code.front() == 'C') {
+                QByteArrayView secondPath;
+                if (!nextToken(&secondPath)) break;
+                oldPath = std::move(path);
+                path = QString::fromUtf8(secondPath);
+            }
+            const QString status = statusName(QChar::fromLatin1(code.front()));
+            entries.push_back(changeItem(path, oldPath, status, false, false, status == QLatin1String("conflict")));
+            continue;
+        }
+
+        const qsizetype tab1 = token.indexOf('\t');
+        if (tab1 <= 0) continue;
+        const qsizetype tab2 = token.indexOf('\t', tab1 + 1);
+        if (tab2 <= tab1) continue;
+        const QByteArrayView addView = token.first(tab1);
+        const QByteArrayView delView = token.sliced(tab1 + 1, tab2 - tab1 - 1);
+        const QByteArrayView pathView = token.sliced(tab2 + 1);
+
+        GitNumstatEntry entry;
+        if (addView == QByteArrayView("-") || delView == QByteArrayView("-")) {
+            entry.binary = true;
+        } else {
+            entry.additions = addView.toInt();
+            entry.deletions = delView.toInt();
+        }
+
+        QString path;
+        if (pathView.isEmpty()) {
+            QByteArrayView ignoredOld;
+            QByteArrayView newPath;
+            if (!nextToken(&ignoredOld) || !nextToken(&newPath)) break;
+            path = normalizedGitPath(QString::fromUtf8(newPath));
+        } else {
+            path = normalizedGitPath(QString::fromUtf8(pathView));
+        }
+        stats.insert(path, entry);
+    }
+
+    if (!stats.isEmpty()) {
+        for (QVariant &itemVal : entries) {
+            QVariantMap map = itemVal.toMap();
+            const QString path = map.value(QStringLiteral("path")).toString();
+            const auto it = stats.constFind(path);
+            if (it != stats.cend()) {
+                map.insert(QStringLiteral("additions"), it->additions);
+                map.insert(QStringLiteral("deletions"), it->deletions);
+                map.insert(QStringLiteral("binary"), it->binary);
+                itemVal = map;
+            }
+        }
+    }
+    *filesOut = std::move(entries);
+}
+
 namespace {
+bool parseHunkHeader(QByteArrayView raw, int *oldLine, int *newLine)
+{
+    if (!raw.startsWith("@@ -")) return false;
+    qsizetype pos = 4;
+    const auto readNumber = [raw, &pos](int *out) {
+        const qsizetype start = pos;
+        while (pos < raw.size() && raw.at(pos) >= '0' && raw.at(pos) <= '9') ++pos;
+        if (pos == start) return false;
+        if (out) *out = raw.sliced(start, pos - start).toInt();
+        return true;
+    };
+    int parsedOld = 0;
+    if (!readNumber(&parsedOld)) return false;
+    if (pos < raw.size() && raw.at(pos) == ',') {
+        ++pos;
+        if (!readNumber(nullptr)) return false;
+    }
+    if (!raw.sliced(pos).startsWith(" +")) return false;
+    pos += 2;
+    int parsedNew = 0;
+    if (!readNumber(&parsedNew)) return false;
+    if (pos < raw.size() && raw.at(pos) == ',') {
+        ++pos;
+        if (!readNumber(nullptr)) return false;
+    }
+    if (!raw.sliced(pos).startsWith(" @@")) return false;
+    *oldLine = parsedOld;
+    *newLine = parsedNew;
+    return true;
+}
+
 // "--- "/"+++ " headers appear only before hunks; inside hunks they are content lines.
-QSharedPointer<GitDiffBody> parseDiffBody(const QByteArray &section, bool binary) {
+QSharedPointer<GitDiffBody> parseDiffBody(QByteArrayView section, bool binary)
+{
     auto body = QSharedPointer<GitDiffBody>::create();
     body->binary = binary;
     body->digest = qHash(section);
-    int oldLine = 0, newLine = 0;
+    int oldLine = 0;
+    int newLine = 0;
     bool inHunk = false;
-    static const QRegularExpression hunk(QStringLiteral(R"(^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@)"));
-    const QByteArrayView all(section);
-    for (qsizetype start = 0; start < all.size();) {
+    for (qsizetype start = 0; start < section.size();) {
         qsizetype end = section.indexOf('\n', start);
-        if (end < 0)
-            end = all.size();
-        QByteArrayView raw = all.sliced(start, end - start);
+        if (end < 0) end = section.size();
+        QByteArrayView raw = section.sliced(start, end - start);
         start = end + 1;
-        if (raw.endsWith('\r'))
-            raw.chop(1);
-        if (raw.isEmpty())
-            continue;
+        if (raw.endsWith('\r')) raw.chop(1);
+        if (raw.isEmpty()) continue;
         if (raw.startsWith("@@")) {
-            const auto match = hunk.match(decode(raw.toByteArray()));
-            if (match.hasMatch()) {
-                oldLine = match.captured(1).toInt();
-                newLine = match.captured(3).toInt();
-                inHunk = true;
-            }
+            if (parseHunkHeader(raw, &oldLine, &newLine)) inHunk = true;
             continue;
         }
-        if (!inHunk)
-            continue;
+        if (!inHunk) continue;
         const char lead = raw.front();
-        const QString text = QString::fromUtf8(raw.mid(1));
+        if (lead != '-' && lead != '+' && lead != ' ') continue;
+        const bool capped = body->lines.size() >= kGitDiffMaxLines;
+        QString text = capped ? QString() : QString::fromUtf8(raw.sliced(1));
         if (lead == '-') {
             ++body->deletions;
-            body->append(GitDiffLine::Delete, oldLine++, 0, text);
+            body->append(GitDiffLine::Delete, oldLine++, 0, std::move(text));
         } else if (lead == '+') {
             ++body->additions;
-            body->append(GitDiffLine::Add, 0, newLine++, text);
-        } else if (lead == ' ') {
-            body->append(GitDiffLine::Context, oldLine++, newLine++, text);
+            body->append(GitDiffLine::Add, 0, newLine++, std::move(text));
+        } else {
+            body->append(GitDiffLine::Context, oldLine++, newLine++, std::move(text));
         }
     }
     return body;
 }
 }
 
-QList<GitDiffFile> GitRepositoryService::parseUnifiedDiffFiles(const QByteArray &output) {
+QList<GitDiffFile> GitRepositoryService::parseUnifiedDiffFiles(const QByteArray &output)
+{
     QList<GitDiffFile> files;
-    QByteArray section;
+    const QByteArrayView all(output);
+    qsizetype sectionStart = 0;
     QString oldPath;
     QString path;
     QString status = QStringLiteral("modified");
     bool binary = false;
     bool inHunk = false;
 
-    const auto flush = [&]() {
-        if (section.isEmpty()) return;
+    const auto flush = [&](qsizetype sectionEnd) {
+        if (sectionEnd <= sectionStart) return;
         const QString displayPath = path.isEmpty() ? oldPath : path;
-        if (displayPath.isEmpty()) {
-            section.clear();
-            return;
-        }
-        QSharedPointer<GitDiffBody> body = parseDiffBody(section, binary);
+        if (displayPath.isEmpty()) return;
+        QSharedPointer<GitDiffBody> body = parseDiffBody(all.sliced(sectionStart, sectionEnd - sectionStart), binary);
         QString resolvedStatus = status;
-        if (oldPath.isEmpty() && !path.isEmpty()) resolvedStatus = QStringLiteral("added");
-        else if (!oldPath.isEmpty() && path.isEmpty()) resolvedStatus = QStringLiteral("deleted");
-        QVariantMap item = changeItem(displayPath,
-                                      oldPath != displayPath ? oldPath : QString(),
-                                      resolvedStatus, false, false, false);
+        if (oldPath.isEmpty() && !path.isEmpty())
+            resolvedStatus = QStringLiteral("added");
+        else if (!oldPath.isEmpty() && path.isEmpty())
+            resolvedStatus = QStringLiteral("deleted");
+        QVariantMap item =
+            changeItem(displayPath, oldPath != displayPath ? oldPath : QString(), resolvedStatus, false, false, false);
         item.insert(QStringLiteral("additions"), body->additions);
         item.insert(QStringLiteral("deletions"), body->deletions);
         item.insert(QStringLiteral("binary"), binary);
-        files.push_back(GitDiffFile{item, body});
-        section.clear();
+        files.push_back(GitDiffFile{std::move(item), std::move(body)});
     };
-    const QList<QByteArray> rows = output.split('\n');
-    for (const QByteArray &row : rows) {
+
+    for (qsizetype lineStart = 0; lineStart < all.size();) {
+        const qsizetype newline = all.indexOf('\n', lineStart);
+        const qsizetype lineEnd = newline < 0 ? all.size() : newline;
+        QByteArrayView row = all.sliced(lineStart, lineEnd - lineStart);
+        if (row.endsWith('\r')) row.chop(1);
         if (row.startsWith("diff --git ")) {
-            flush();
+            flush(lineStart);
+            sectionStart = lineStart;
             oldPath.clear();
             path.clear();
             status = QStringLiteral("modified");
             binary = false;
             inHunk = false;
-            const QByteArray header = row.mid(11);
-            QByteArray aBytes, bBytes;
-            if (parseDiffGitHeader(header, aBytes, bBytes)) {
+            QByteArrayView aBytes;
+            QByteArrayView bBytes;
+            if (parseDiffGitHeader(row.sliced(11), aBytes, bBytes)) {
                 oldPath = decodePatchPath(aBytes);
                 path = decodePatchPath(bBytes);
             }
+        } else if (!inHunk) {
+            if (row.startsWith("@@")) {
+                inHunk = true;
+            } else if (row.startsWith("--- ")) {
+                oldPath = decodePatchPath(row.sliced(4));
+            } else if (row.startsWith("+++ ")) {
+                path = decodePatchPath(row.sliced(4));
+            } else if (row.startsWith("new file mode ")) {
+                status = QStringLiteral("added");
+            } else if (row.startsWith("deleted file mode ")) {
+                status = QStringLiteral("deleted");
+            } else if (row.startsWith("rename from ")) {
+                oldPath = decodePatchPath(row.sliced(12));
+                status = QStringLiteral("renamed");
+            } else if (row.startsWith("rename to ")) {
+                path = decodePatchPath(row.sliced(10));
+                status = QStringLiteral("renamed");
+            } else if (row.startsWith("copy from ")) {
+                oldPath = decodePatchPath(row.sliced(10));
+                status = QStringLiteral("copied");
+            } else if (row.startsWith("copy to ")) {
+                path = decodePatchPath(row.sliced(8));
+                status = QStringLiteral("copied");
+            } else if (row.startsWith("Binary files ") || row == QByteArrayView("GIT binary patch")) {
+                binary = true;
+            }
         }
-        section += row;
-        section += '\n';
-        if (inHunk) continue;
-        if (row.startsWith("@@")) inHunk = true;
-        else if (row.startsWith("--- ")) oldPath = decodePatchPath(row.mid(4));
-        else if (row.startsWith("+++ ")) path = decodePatchPath(row.mid(4));
-        else if (row.startsWith("new file mode ")) status = QStringLiteral("added");
-        else if (row.startsWith("deleted file mode ")) status = QStringLiteral("deleted");
-        else if (row.startsWith("rename from ")) {
-            oldPath = decodePatchPath(row.mid(12));
-            status = QStringLiteral("renamed");
-        } else if (row.startsWith("rename to ")) {
-            path = decodePatchPath(row.mid(10));
-            status = QStringLiteral("renamed");
-        } else if (row.startsWith("copy from ")) {
-            oldPath = decodePatchPath(row.mid(10));
-            status = QStringLiteral("copied");
-        } else if (row.startsWith("copy to ")) {
-            path = decodePatchPath(row.mid(8));
-            status = QStringLiteral("copied");
-        } else if (row.startsWith("Binary files ") || row == QByteArrayLiteral("GIT binary patch")) {
-            binary = true;
-        }
+        lineStart = newline < 0 ? all.size() : newline + 1;
     }
-    flush();
+    flush(all.size());
     return files;
 }

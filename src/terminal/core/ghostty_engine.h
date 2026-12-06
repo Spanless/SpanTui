@@ -94,6 +94,7 @@ private:
         Line line;
         bool seen = false;
     };
+    struct FrameReadContext;
 
     static void writePtyCallback(GhosttyTerminal, void *user, const uint8_t *data, size_t length);
     static void bellCallback(GhosttyTerminal, void *user);
@@ -109,7 +110,7 @@ private:
     static GhosttyString xtversionCallback(GhosttyTerminal, void *user);
 
     void applyColors();
-    void applyOverscan();
+    void applyOverscan(std::optional<bool> atBottom = std::nullopt);
     GhosttyColorRgb basePaletteColor(int index) const;
     void respond(const QByteArray &bytes);
     void emitHostEvent(const TerminalHostEvent &event);
@@ -125,11 +126,9 @@ private:
     GhosttySelectionGestureGeometry gestureGeometry() const;
     std::optional<GhosttyGridRef> screenRef(qint64 screenRow, int column) const;
     std::optional<GhosttyPointCoordinate> screenPoint(const GhosttyGridRef &ref) const;
-    void readLine(qint64 screenRow, const GhosttyRenderStateColors &colors, Line *line) const;
-    void readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Line *line, Cell *cell) const;
-    void convertStyle(const GhosttyStyle &style, const GhosttyRenderStateColors &colors, CellStyle *cellStyle) const;
-    bool resolveColor(const GhosttyStyleColor &color, const GhosttyRenderStateColors &colors,
-                      PackedColor *resolved) const;
+    void readLine(qint64 screenRow, FrameReadContext &context, Line *line);
+    void convertStyle(const GhosttyStyle &style, const FrameReadContext &context, CellStyle *cellStyle) const;
+    bool resolveColor(const GhosttyStyleColor &color, const FrameReadContext &context, PackedColor *resolved) const;
     void readSearchMatches(Frame &frame, qint64 firstScreenRow) const;
     void readGraphics(Frame &frame);
     void readCursor(Frame &frame) const;
@@ -160,6 +159,8 @@ private:
     int m_rows = kDefaultRows;
     QSize m_cellPixelSize;
     bool m_wideOverscan = true;
+    uint16_t m_overscanAbove = 0;
+    uint16_t m_overscanBelow = 0;
     QColor m_defaultForeground;
     QColor m_defaultBackground;
     QVector<QColor> m_ansiPalette;
@@ -177,6 +178,8 @@ private:
     quint64 m_nextRevision = 1;
     quint64 m_graphicsRevision = 1;
     quint64 m_placementsGeneration = 0;
+    bool m_graphicsInitialized = false;
+    QVector<GraphicPlacement> m_cachedGraphics;
     QHash<QString, std::shared_ptr<const GraphicResource>> m_graphicResources;
 };
 

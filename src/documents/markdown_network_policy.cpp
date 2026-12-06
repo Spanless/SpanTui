@@ -21,12 +21,10 @@ bool MarkdownNetworkPolicy::isPublicAddress(const QHostAddress &address) {
         return false;
     if (normalized.protocol() == QAbstractSocket::IPv4Protocol) {
         static const QList<QPair<QHostAddress, int>> blockedSubnets{
-            {QHostAddress(QStringLiteral("0.0.0.0")), 8},
-            {QHostAddress(QStringLiteral("10.0.0.0")), 8},
-            {QHostAddress(QStringLiteral("100.64.0.0")), 10},
-            {QHostAddress(QStringLiteral("172.16.0.0")), 12},
-            {QHostAddress(QStringLiteral("192.168.0.0")), 16},
-            {QHostAddress(QStringLiteral("198.18.0.0")), 15}
+            {QHostAddress(QStringLiteral("0.0.0.0")), 8},      {QHostAddress(QStringLiteral("10.0.0.0")), 8},
+            {QHostAddress(QStringLiteral("100.64.0.0")), 10},  {QHostAddress(QStringLiteral("172.16.0.0")), 12},
+            {QHostAddress(QStringLiteral("192.168.0.0")), 16}, {QHostAddress(QStringLiteral("198.18.0.0")), 15},
+            {QHostAddress(QStringLiteral("240.0.0.0")), 4},
         };
         return std::none_of(blockedSubnets.cbegin(), blockedSubnets.cend(),
                             [&normalized](const auto &subnet) {
@@ -34,8 +32,11 @@ bool MarkdownNetworkPolicy::isPublicAddress(const QHostAddress &address) {
                             });
     }
     static const QList<QPair<QHostAddress, int>> blockedV6Subnets{
-        {QHostAddress(QStringLiteral("fc00::")), 7},
-        {QHostAddress(QStringLiteral("fe80::")), 10}
+        {QHostAddress(QStringLiteral("::")), 96},         {QHostAddress(QStringLiteral("::ffff:0:0:0")), 96},
+        {QHostAddress(QStringLiteral("64:ff9b::")), 96},  {QHostAddress(QStringLiteral("64:ff9b:1::")), 48},
+        {QHostAddress(QStringLiteral("100::")), 64},      {QHostAddress(QStringLiteral("2001::")), 32},
+        {QHostAddress(QStringLiteral("2001:db8::")), 32}, {QHostAddress(QStringLiteral("2002::")), 16},
+        {QHostAddress(QStringLiteral("fc00::")), 7},      {QHostAddress(QStringLiteral("fe80::")), 10},
     };
     return std::none_of(blockedV6Subnets.cbegin(), blockedV6Subnets.cend(),
                         [&normalized](const auto &subnet) {

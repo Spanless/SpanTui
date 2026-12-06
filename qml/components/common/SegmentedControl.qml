@@ -220,9 +220,9 @@ Item {
                     onClicked: segment.activate()
                 }
 
-                Tip {
+                HoverTip {
+                    shown: segmentMouse.containsMouse
                     text: segment.tip
-                    visible: segment.tip.length > 0 && segmentMouse.containsMouse
                 }
             }
         }

@@ -12,6 +12,11 @@ Item {
     property int barHeight: 6
     property bool motionActive: true
     property bool indeterminate: progress < 0
+    readonly property Window hostWindow: Window.window
+    readonly property bool windowVisible: hostWindow !== null
+                                          && hostWindow.visible
+                                          && hostWindow.visibility !== Window.Minimized
+                                          && hostWindow.visibility !== Window.Hidden
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
     readonly property bool reduceMotion: Appearance.reduceMotion
     readonly property bool overflowActive: indeterminate
@@ -74,9 +79,10 @@ Item {
 
         Rectangle {
             id: sheen
+            x: -width
             width: root.sheenW
             height: parent.height
-            visible: !root.reduceMotion && fillClip.width > 0
+            visible: root.sweeping
             radius: height / 2
             gradient: Gradient {
                 orientation: Gradient.Horizontal
@@ -94,23 +100,36 @@ Item {
     readonly property int sheenSweepIdleMs: 1400
     readonly property int sheenPauseActiveMs: 80
     readonly property int sheenPauseIdleMs: 160
+    readonly property bool sweeping: !root.reduceMotion && root.visible && root.windowVisible
+                                     && fillClip.width > 0 && root.motionActive
 
-    SequentialAnimation {
+    onSweepingChanged: {
+        if (sweeping) {
+            sheenSweep.restart()
+        } else {
+            sheenSweep.stop()
+            sheenGap.stop()
+            sheen.x = -sheen.width
+        }
+    }
+    Component.onCompleted: if (sweeping) sheenSweep.start()
+
+    NumberAnimation {
         id: sheenSweep
-        running: sheen.visible && fillClip.width > 0 && root.motionActive
-        loops: Animation.Infinite
-        NumberAnimation {
-            target: sheen
-            property: "x"
-            from: -root.sheenW
-            to: fillClip.width + (root.overflowActive ? root.sheenW * 0.15 : 0)
-            duration: root.overflowActive ? root.sheenSweepActiveMs
-                                          : root.sheenSweepIdleMs
-            easing.type: root.overflowActive ? Easing.InOutSine : Easing.Linear
-        }
-        PauseAnimation {
-            duration: root.overflowActive ? root.sheenPauseActiveMs
-                                          : root.sheenPauseIdleMs
-        }
+        target: sheen
+        property: "x"
+        from: -root.sheenW
+        to: fillClip.width + (root.overflowActive ? root.sheenW * 0.15 : 0)
+        duration: root.overflowActive ? root.sheenSweepActiveMs
+                                      : root.sheenSweepIdleMs
+        easing.type: root.overflowActive ? Easing.InOutSine : Easing.Linear
+        onFinished: if (root.sweeping) sheenGap.start()
+    }
+    // Timer, not PauseAnimation: any running animation keeps rendering every vsync.
+    Timer {
+        id: sheenGap
+        interval: root.overflowActive ? root.sheenPauseActiveMs
+                                      : root.sheenPauseIdleMs
+        onTriggered: if (root.sweeping) sheenSweep.start()
     }
 }

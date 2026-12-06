@@ -547,6 +547,8 @@ bool StartupInfo::attachPseudoConsole(HPCON pseudoConsole, HANDLE job, QString *
     }
 
     if (!InitializeProcThreadAttributeList(m_info.lpAttributeList, attributeCount, 0, &bytesRequired)) {
+        HeapFree(GetProcessHeap(), 0, m_info.lpAttributeList);
+        m_info.lpAttributeList = nullptr;
         if (errorMessage) {
             *errorMessage = windowsErrorMessage(QStringLiteral("Could not initialize terminal startup attributes."));
         }

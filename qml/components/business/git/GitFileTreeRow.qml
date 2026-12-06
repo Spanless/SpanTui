@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Layouts
 import SpanTui
@@ -31,7 +33,7 @@ ListItem {
     toggleOnPress: false
     height: revealed ? rowHeight : 0
     implicitHeight: height
-    clip: true
+    clip: height < rowHeight
     enabled: height > 1
     opacity: height > 0.5 ? 1 : 0 // style-ok: half-grown collapse threshold
 
@@ -55,6 +57,7 @@ ListItem {
                             ? root.depth * Theme.treeDepthStep : 0
         spacing: Theme.spaceSm
         z: Theme.zRaised
+        visible: root.opacity > 0
 
         TreeChevron {
             Layout.preferredWidth: Theme.iconSm
@@ -65,12 +68,12 @@ ListItem {
             onToggled: root.toggled()
         }
 
-        LoadingSpinner {
+        Loader {
             Layout.preferredWidth: Theme.iconSm
             Layout.preferredHeight: Theme.iconSm
             visible: root.contentVisible && root.directory && root.loading
-            active: visible
-            size: Theme.iconSm
+            active: root.directory && root.loading
+            sourceComponent: loadingSpinnerComponent
         }
 
         Item {
@@ -104,6 +107,14 @@ ListItem {
             status: root.effectiveGitStatus
             text: root.statusText.length > 0 ? root.statusText : statusMark.letter
             visible: root.contentVisible && root.statusVisible && text.length > 0
+        }
+    }
+
+    Component {
+        id: loadingSpinnerComponent
+        LoadingSpinner {
+            active: root.contentVisible && root.directory && root.loading
+            size: Theme.iconSm
         }
     }
 }

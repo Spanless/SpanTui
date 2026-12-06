@@ -14,9 +14,17 @@ Item {
     property bool pinned: false
     property bool collapsed: false
 
+    // Window.window is an Item attached property: read on root, not inside Connections.
+    readonly property Window hostWindow: Window.window
+    readonly property bool windowVisible: hostWindow !== null
+                                          && hostWindow.visible
+                                          && hostWindow.visibility !== Window.Minimized
+                                          && hostWindow.visibility !== Window.Hidden
     readonly property bool remote: server !== null
     readonly property bool active: running && (focused || pinned)
     readonly property bool wanted: active && !collapsed
+    readonly property bool consuming: wanted && windowVisible
+    readonly property bool localConsuming: consuming && !remote && sessionId.length > 0
     readonly property bool sampled: perf.memoryBytes !== undefined
     readonly property bool shown: wanted && (remote ? server.available : sampled)
 
@@ -94,22 +102,26 @@ Item {
     }
 
     property RemoteSystemMonitor consumedServer: null
-    function syncConsumers() {
-        ResourceMonitor.setConsumerVisible(root, wanted && !server)
+    function syncConsumers(): void {
+        const want = active && !collapsed && windowVisible
+        const wantLocal = want && server === null && sessionId.length > 0
+        ResourceMonitor.setConsumerVisible(root, wantLocal, wantLocal ? sessionId : "")
         if (consumedServer && consumedServer !== server)
             consumedServer.setConsumerVisible(root, false)
         consumedServer = server
         if (server)
-            server.setConsumerVisible(root, wanted)
+            server.setConsumerVisible(root, want)
     }
-    function dismiss() {
+    function dismiss(): void {
         pinned = false
         detail.close()
     }
-    onWantedChanged: {
+    onConsumingChanged: {
         syncConsumers()
         refreshPerf()
     }
+    onLocalConsumingChanged: syncConsumers()
+    onWantedChanged: refreshPerf()
     // Hold last shownWidth so collapsing does not shrink fitWidth and flip-flop the header;
     // Qt.callLater breaks the synchronous shown -> collapsed -> fitWidth binding loop.
     property real shownWidth: 0
@@ -146,11 +158,26 @@ Item {
     }
 
     // Refreshed imperatively per sample: qmlcachegen drops unused-local dependency reads in bindings.
-    property var perf: ({})
-    function refreshPerf() {
-        perf = wanted && !server && sessionId.length > 0 ? ResourceMonitor.sessionMetrics(sessionId) : ({})
+    readonly property var emptyPerf: ({})
+    property var perf: emptyPerf
+    function refreshPerf(): void {
+        if (!wanted || server || sessionId.length === 0) {
+            if (perf !== emptyPerf)
+                perf = emptyPerf
+            return
+        }
+        const next = ResourceMonitor.sessionMetrics(sessionId)
+        if (next.memoryBytes === undefined) {
+            if (perf !== emptyPerf)
+                perf = emptyPerf
+            return
+        }
+        perf = next
     }
-    onSessionIdChanged: refreshPerf()
+    onSessionIdChanged: {
+        syncConsumers()
+        refreshPerf()
+    }
     readonly property real cpuPercent: remote ? server.cpuPercent : Number(perf.cpuPercent || 0)
     readonly property real memoryBytes: remote ? Math.max(0, server.memoryUsedBytes)
                                                : Number(perf.memoryBytes || 0)
@@ -219,18 +246,13 @@ Item {
     readonly property string widestPercent: formatPercent(100)
     readonly property string widestMemory: qsTr("%1 GB").arg("88.88")
     readonly property string widestRate: formatRate(888.8 * 1024)
-    UiText {
-        id: valueProbe
-        visible: false
-        emphasis: true
-        text: root.remote ? root.widestPercent : root.widestMemory
-    }
-    UiText { id: rateProbe; visible: false; text: "↓ " + root.widestRate }
 
     AnchorPopup {
         id: detail
         property real widest: 0
-        popupWidth: Math.max(widest, Math.ceil(table.implicitWidth))
+        property bool preparing: false
+        readonly property real contentImplicitWidth: detailLoader.item ? detailLoader.item.implicitWidth : 0
+        popupWidth: Math.max(widest, Math.ceil(contentImplicitWidth))
         heading: root.remote ? qsTr("Server resources") : qsTr("Terminal resources")
         alignRight: true
         autoSizeToContent: false
@@ -242,16 +264,42 @@ Item {
         closeOnOutside: !root.pinned
         followAnchor: !root.pinned
         z: root.pinned ? Theme.zBelow : 0
-        onOpening: widest = Math.ceil(table.implicitWidth)
-        onPopupClosed: root.pinned = false
-        readonly property bool showNetwork: root.remote && root.server.networkAvailable
-        readonly property bool showDisk: root.remote && root.server.diskTotalBytes > 0
+        onOpening: {
+            preparing = true
+            widest = Math.ceil(contentImplicitWidth)
+        }
+        onOpened: preparing = false
+        onVisibleChanged: if (!visible)
+                              preparing = false
+        onPopupClosed: {
+            preparing = false
+            root.pinned = false
+        }
 
-        contentItem: ColumnLayout {
+        contentItem: Loader {
+            id: detailLoader
+            active: detail.visible || detail.preparing
+            sourceComponent: detailContent
+        }
+    }
+
+    Component {
+        id: detailContent
+        ColumnLayout {
             id: table
+            readonly property bool showNetwork: root.remote && root.server.networkAvailable
+            readonly property bool showDisk: root.remote && root.server.diskTotalBytes > 0
             spacing: Theme.spaceSm
             onImplicitWidthChanged: if (detail.visible)
                                         detail.widest = Math.max(detail.widest, Math.ceil(implicitWidth))
+
+            UiText {
+                id: valueProbe
+                visible: false
+                emphasis: true
+                text: root.remote ? root.widestPercent : root.widestMemory
+            }
+            UiText { id: rateProbe; visible: false; text: "↓ " + root.widestRate }
 
             RowLayout {
                 Layout.fillWidth: true
@@ -325,11 +373,11 @@ Item {
                           ? qsTr("%1 / %2").arg(root.formatMemory(root.memoryBytes)).arg(root.formatMemory(root.memoryTotal))
                           : ""
                 }
-                UiText { visible: detail.showNetwork; tone: "muted"; text: qsTr("Network") }
-                Item { visible: detail.showNetwork }
-                Item { visible: detail.showNetwork }
+                UiText { visible: table.showNetwork; tone: "muted"; text: qsTr("Network") }
+                Item { visible: table.showNetwork }
+                Item { visible: table.showNetwork }
                 Row {
-                    visible: detail.showNetwork
+                    visible: table.showNetwork
                     spacing: Theme.spaceMd
                     UiText {
                         width: Math.max(implicitWidth, rateProbe.implicitWidth)
@@ -342,9 +390,9 @@ Item {
                         text: root.remote ? "↑ " + root.formatRate(root.server.txBytesPerSecond) : ""
                     }
                 }
-                UiText { visible: detail.showDisk; tone: "muted"; text: qsTr("Disk /") }
+                UiText { visible: table.showDisk; tone: "muted"; text: qsTr("Disk /") }
                 UiText {
-                    visible: detail.showDisk
+                    visible: table.showDisk
                     Layout.minimumWidth: valueProbe.implicitWidth
                     horizontalAlignment: Text.AlignRight
                     emphasis: true
@@ -352,11 +400,11 @@ Item {
                     text: root.formatPercent(root.diskPercent)
                 }
                 LoadBar {
-                    visible: detail.showDisk
+                    visible: table.showDisk
                     percent: root.diskPercent
                 }
                 UiText {
-                    visible: detail.showDisk
+                    visible: table.showDisk
                     tone: "muted"
                     text: root.remote
                           ? qsTr("%1 / %2").arg(root.formatMemory(Math.max(0, root.server.diskUsedBytes)))
@@ -367,28 +415,27 @@ Item {
         }
     }
 
-    function placePinned() {
+    function placePinned(): void {
         if (pinned && detail.opened)
             detail.reposition()
     }
     Connections {
         target: root.server
-        enabled: root.remote
-        function onSampleChanged() { root.placePinned() }
+        enabled: root.remote && root.consuming && root.pinned && detail.opened
+        function onSampleChanged(): void { root.placePinned() }
     }
     Connections {
         target: ResourceMonitor
-        enabled: !root.remote
-        function onMetricsChanged() {
+        enabled: !root.remote && root.wanted && root.windowVisible
+        function onMetricsChanged(): void {
             root.refreshPerf()
             root.placePinned()
         }
     }
-    // Window.window is an Item attached property: read on root, not inside Connections.
-    readonly property Window hostWindow: Window.window
     Connections {
         target: root.hostWindow
-        function onWidthChanged() { root.placePinned() }
-        function onHeightChanged() { root.placePinned() }
+        enabled: root.pinned && detail.opened
+        function onWidthChanged(): void { root.placePinned() }
+        function onHeightChanged(): void { root.placePinned() }
     }
 }

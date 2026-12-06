@@ -243,12 +243,12 @@ Item {
         onClicked: root.closeRequested()
     }
 
-    Tip {
-        visible: root.closeShown && closeMouse.containsMouse
+    HoverTip {
+        shown: root.closeShown && closeMouse.containsMouse
         text: root.closeTip
     }
-    Tip {
-        visible: root.tip.length > 0 && tabMouse.containsMouse && !closeMouse.containsMouse
+    HoverTip {
+        shown: tabMouse.containsMouse && !closeMouse.containsMouse
         text: root.tip
     }
 }

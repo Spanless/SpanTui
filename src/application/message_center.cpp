@@ -290,7 +290,8 @@ bool MessageCenter::initializePersistence(const QString &databasePath)
             return false;
         }
         QSqlQuery pragma(database);
-        if (!pragma.exec(span::core::kSqliteBusyTimeoutPragma)) {
+        if (!pragma.exec(span::core::kSqliteBusyTimeoutPragma)
+            || !pragma.exec(QStringLiteral("pragma synchronous=NORMAL"))) {
             disablePersistence(pragma.lastError().text());
             return false;
         }

@@ -61,7 +61,12 @@ GitRepositoryService *ProjectContext::gitRepository() const { return m_gitReposi
 void ProjectContext::setIdle(bool idle) { m_gitRepository->setIdle(idle); }
 void ProjectContext::setForeground(bool foreground)
 {
+    if (m_foreground == foreground) {
+        return;
+    }
+    m_foreground = foreground;
     m_gitRepository->setForeground(foreground);
+    m_fileTree->setWatchActive(foreground);
 }
 
 void ProjectContext::setGitEnabled(bool enabled)

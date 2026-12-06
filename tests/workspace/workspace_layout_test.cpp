@@ -5,6 +5,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRectF>
+#include <QSignalSpy>
 #include <QTest>
 #include <QVariantList>
 
@@ -193,8 +194,17 @@ void WorkspaceLayoutTest::newPanesFillTwoByTwo()
     QVERIFY(layout.setRightWidth(240, 1600));
     QCOMPARE(layout.centerArea().width(), 1110.0);
     QCOMPARE(cellOf(layout, fourth).right(), 1110.0);
+    QSignalSpy rightPageSpy(&layout, &WorkspaceLayout::rightPageChanged);
+    QSignalSpy geometrySpy(&layout, &WorkspaceLayout::geometryChanged);
+    QSignalSpy commitSpy(&layout, &WorkspaceLayout::layoutCommitted);
     QVERIFY(layout.setRightPage(QStringLiteral("diff")));
+    QCOMPARE(layout.rightPage(), QStringLiteral("diff"));
+    QCOMPARE(rightPageSpy.count(), 1);
+    QCOMPARE(geometrySpy.count(), 0);
+    QCOMPARE(commitSpy.count(), 1);
     QVERIFY(!layout.setRightPage(QStringLiteral("bogus")));
+    QCOMPARE(rightPageSpy.count(), 1);
+    QCOMPARE(geometrySpy.count(), 0);
 }
 
 void WorkspaceLayoutTest::dropPreviewIsTheLandingCell()
