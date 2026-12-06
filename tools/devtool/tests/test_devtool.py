@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from devtool.checks import RepoIndex
 from devtool.checks.qml import run_qml_check
@@ -22,6 +25,12 @@ from devtool.platform.macos_bundle import (
     rewrite_dep_to_rpath,
 )
 from devtool.platform.signing import AdHocSigning, NoSigning, SelfSignedMsixSigning, create_signer
+from devtool.platform.win_crypto import (
+    SHELL_CERT_FRIENDLY_NAME,
+    SHELL_CERT_SUBJECT,
+    WindowsCertificate,
+    select_shell_signing_cert,
+)
 
 
 class ConfigTests(unittest.TestCase):
@@ -89,6 +98,82 @@ class SigningFactoryTests(unittest.TestCase):
         self.assertIsInstance(create_signer("macos", "none"), NoSigning)
         with self.assertRaises(DevError):
             create_signer("windows", "ad-hoc")
+
+    def test_select_shell_signing_cert_filters_and_reports_diagnostics(self) -> None:
+        now = datetime(2026, 12, 6, tzinfo=timezone.utc)
+        valid = WindowsCertificate(
+            subject=SHELL_CERT_SUBJECT,
+            issuer=SHELL_CERT_SUBJECT,
+            thumbprint="C9462618286002121867811937B2D69420B33371",
+            friendly_name=SHELL_CERT_FRIENDLY_NAME,
+            has_private_key=True,
+            not_after_utc=now + timedelta(days=365),
+            code_signing=True,
+            der_bytes=b"\x30\x82\x01\x00",
+        )
+        expired = WindowsCertificate(
+            subject=SHELL_CERT_SUBJECT,
+            issuer=SHELL_CERT_SUBJECT,
+            thumbprint="1111111111111111111111111111111111111111",
+            friendly_name=SHELL_CERT_FRIENDLY_NAME,
+            has_private_key=True,
+            not_after_utc=now + timedelta(days=10),
+            code_signing=True,
+            der_bytes=b"\x30\x00",
+        )
+        no_eku = WindowsCertificate(
+            subject=SHELL_CERT_SUBJECT,
+            issuer="CN=External CA",
+            thumbprint="2222222222222222222222222222222222222222",
+            friendly_name="",
+            has_private_key=False,
+            not_after_utc=now + timedelta(days=365),
+            code_signing=False,
+            der_bytes=b"\x30\x00",
+        )
+        self.assertEqual(select_shell_signing_cert([expired, no_eku, valid], now_utc=now), valid)
+        self.assertEqual(
+            select_shell_signing_cert(
+                [expired, valid], thumbprint="c946 2618286002121867811937b2d69420b33371", now_utc=now
+            ),
+            valid,
+        )
+        with self.assertRaises(DevError) as raised:
+            select_shell_signing_cert([expired, no_eku], now_utc=now)
+        msg = str(raised.exception)
+        self.assertIn("missing code-signing EKU", msg)
+        self.assertIn("no private key", msg)
+        self.assertIn("expires 2026-12-16", msg)
+
+    def test_self_signed_msix_exports_der_without_powershell(self) -> None:
+        now = datetime(2026, 12, 6, tzinfo=timezone.utc)
+        cert = WindowsCertificate(
+            subject=SHELL_CERT_SUBJECT,
+            issuer="CN=Trusted CA",
+            thumbprint="AABBCCDD",
+            friendly_name="",
+            has_private_key=True,
+            not_after_utc=now + timedelta(days=365),
+            code_signing=True,
+            der_bytes=b"\x30\x03\x01\x01\xff",
+        )
+        ctx = SimpleNamespace(config=SimpleNamespace(msix_cert_thumbprint="AABBCCDD"))
+        signer = SelfSignedMsixSigning()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "shell.msix"
+            cer_out = Path(tmp) / "out" / "shell.cer"
+            with (
+                mock.patch("devtool.platform.signing.find_windows_tool", return_value=Path("signtool.exe")),
+                mock.patch("devtool.platform.signing.list_current_user_my_certs", return_value=[cert]),
+                mock.patch("devtool.platform.signing.run_cmd") as run_cmd_mock,
+            ):
+                signer.validate_prerequisites(ctx)  # type: ignore[arg-type]
+                self.assertFalse(signer.is_self_signed)
+                signer.sign(target, ctx, cert_out=cer_out)  # type: ignore[arg-type]
+            self.assertEqual(cer_out.read_bytes(), cert.der_bytes)
+            run_cmd_mock.assert_called_once_with(
+                ["signtool.exe", "sign", "/sha1", "AABBCCDD", "/fd", "SHA256", str(target)]
+            )
 
 
 class CiRoutingTests(unittest.TestCase):
