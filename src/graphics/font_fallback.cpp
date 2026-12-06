@@ -6,7 +6,6 @@
 #include <QHash>
 #include <QList>
 #include <QLocale>
-#include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QObject>
@@ -15,12 +14,12 @@
 #include <QReadWriteLock>
 #include <QSet>
 #include <QThread>
+#include <QThreadStorage>
 #include <QWriteLocker>
 
 #include <algorithm>
 #include <array>
 #include <memory>
-#include <mutex>
 #include <utility>
 
 namespace span::graphics {
@@ -438,27 +437,18 @@ SharedGlyphCache &sharedGlyphCache()
 
 struct ThreadGlyphProbe;
 
-struct ProbeRegistry {
-    std::mutex mutex;
-    QList<ThreadGlyphProbe *> probes;
-    bool postRoutineRegistered = false;
-};
-
-std::shared_ptr<ProbeRegistry> probeRegistry()
+QThreadStorage<ThreadGlyphProbe *> &probeStorage()
 {
-    static auto registry = std::make_shared<ProbeRegistry>();
-    return registry;
+    static QThreadStorage<ThreadGlyphProbe *> storage;
+    return storage;
 }
 
-thread_local ThreadGlyphProbe *t_activeProbe = nullptr;
+bool g_mainPostRoutineRegistered = false;
 
-void cleanupGlyphProbes();
+void cleanupMainGlyphProbe();
 
-// Thread-local QRawFont slots preserve QRawFont thread affinity on every worker thread.
+// Per-thread QRawFont cache owned by QThreadStorage so worker threads never run Qt destructors in DllMain.
 struct ThreadGlyphProbe {
-    std::shared_ptr<ProbeRegistry> registry;
-    QThread *ownerThread = nullptr;
-    QMetaObject::Connection threadFinishedConn;
     QHash<uint, bool> localKnown;
     QStringList priorityFamilies;
     QStringList puaProbeFamilies;
@@ -467,42 +457,6 @@ struct ThreadGlyphProbe {
     QHash<QString, QRawFont> rawFonts;
     bool priorityReady = false;
 
-    ThreadGlyphProbe() : registry(probeRegistry()), ownerThread(QThread::currentThread())
-    {
-        t_activeProbe = this;
-        {
-            std::lock_guard<std::mutex> lock(registry->mutex);
-            registry->probes.push_back(this);
-            if (!registry->postRoutineRegistered && QCoreApplication::instance() && !QCoreApplication::closingDown()) {
-                qAddPostRoutine(cleanupGlyphProbes);
-                registry->postRoutineRegistered = true;
-            }
-        }
-        // Clear QRawFonts on QThread::finished before QThreadStorage tears down QFontCache.
-        if (ownerThread) {
-            threadFinishedConn = QObject::connect(
-                ownerThread, &QThread::finished, ownerThread,
-                [this]() {
-                    clearRawFonts();
-                    threadFinishedConn = {};
-                },
-                static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
-        }
-    }
-
-    ~ThreadGlyphProbe()
-    {
-        if (t_activeProbe == this) t_activeProbe = nullptr;
-        if (threadFinishedConn) {
-            QObject::disconnect(threadFinishedConn);
-            threadFinishedConn = {};
-        }
-        if (registry) {
-            std::lock_guard<std::mutex> lock(registry->mutex);
-            registry->probes.removeOne(this);
-        }
-    }
-
     void clearRawFonts() { rawFonts.clear(); }
 
     bool fontSupports(const QString &family, uint codePoint)
@@ -510,13 +464,6 @@ struct ThreadGlyphProbe {
         if (QCoreApplication::closingDown()) return false;
         auto it = rawFonts.find(family);
         if (it == rawFonts.end()) {
-            if (rawFonts.isEmpty() && registry && QCoreApplication::instance()) {
-                std::lock_guard<std::mutex> lock(registry->mutex);
-                if (!registry->postRoutineRegistered && !QCoreApplication::closingDown()) {
-                    qAddPostRoutine(cleanupGlyphProbes);
-                    registry->postRoutineRegistered = true;
-                }
-            }
             QFont request(family);
             request.setStyleStrategy(QFont::NoFontMerging);
             request.setPixelSize(kProbePixelSize);
@@ -624,33 +571,36 @@ struct ThreadGlyphProbe {
     }
 };
 
-void cleanupGlyphProbes()
+void cleanupMainGlyphProbe()
 {
-    const std::shared_ptr<ProbeRegistry> registry = probeRegistry();
-    QThread *const current = QThread::currentThread();
-    QList<ThreadGlyphProbe *> toClear;
-    {
-        std::lock_guard<std::mutex> lock(registry->mutex);
-        registry->postRoutineRegistered = false;
-        for (ThreadGlyphProbe *probe : std::as_const(registry->probes)) {
-            if (probe->ownerThread == current) {
-                toClear.push_back(probe);
-            }
-        }
-    }
-    for (ThreadGlyphProbe *probe : std::as_const(toClear)) {
-        probe->clearRawFonts();
-        if (probe->threadFinishedConn) {
-            QObject::disconnect(probe->threadFinishedConn);
-            probe->threadFinishedConn = {};
-        }
+    g_mainPostRoutineRegistered = false;
+    QThreadStorage<ThreadGlyphProbe *> &storage = probeStorage();
+    if (storage.hasLocalData()) {
+        storage.setLocalData(nullptr);
     }
 }
 
 ThreadGlyphProbe &glyphProbe()
 {
-    thread_local ThreadGlyphProbe local;
-    return local;
+    QThreadStorage<ThreadGlyphProbe *> &storage = probeStorage();
+    if (!storage.hasLocalData()) {
+        auto *probe = new ThreadGlyphProbe();
+        storage.setLocalData(probe);
+        QThread *const current = QThread::currentThread();
+        QCoreApplication *const app = QCoreApplication::instance();
+        if (app && current == app->thread()) {
+            if (!g_mainPostRoutineRegistered && !QCoreApplication::closingDown()) {
+                qAddPostRoutine(cleanupMainGlyphProbe);
+                g_mainPostRoutineRegistered = true;
+            }
+        } else if (current) {
+            // Clear QRawFonts on QThread::finished before QThreadStorage tears down QFontCache.
+            QObject::connect(
+                current, &QThread::finished, current, [probe]() { probe->clearRawFonts(); },
+                static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
+        }
+    }
+    return *storage.localData();
 }
 
 struct FallbackCacheKey {
@@ -850,7 +800,10 @@ QString FontFallback::sanitizeDrawableText(const QString &text)
 
 void FontFallback::releaseThreadResources()
 {
-    if (t_activeProbe) t_activeProbe->clearRawFonts();
+    QThreadStorage<ThreadGlyphProbe *> &storage = probeStorage();
+    if (storage.hasLocalData()) {
+        storage.localData()->clearRawFonts();
+    }
 }
 
 } // namespace span::graphics

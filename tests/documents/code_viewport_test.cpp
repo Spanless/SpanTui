@@ -210,13 +210,18 @@ void CodeViewportTest::fontFallbackFiltersBitmapFontsAndSanitizesUnrenderableCod
     QCOMPARE(FontFallback::sanitizeDrawableText(QStringLiteral("\u4E2D\u6587")), QStringLiteral("\u4E2D\u6587"));
     QCOMPARE(FontFallback::sanitizeDrawableText(QStringLiteral("ok\U0010FFFE!")), QStringLiteral("ok\uFFFD!"));
 
-    QString workerResult;
-    std::unique_ptr<QThread> worker(QThread::create([&workerResult]() {
-        workerResult = FontFallback::sanitizeDrawableText(QStringLiteral("\u4E2D\u6587\U0010FFFE!"));
-    }));
-    worker->start();
-    QVERIFY(worker->wait(5000));
-    QCOMPARE(workerResult, QStringLiteral("\u4E2D\u6587\uFFFD!"));
+    class ProbeWorkerThread final : public QThread {
+    public:
+        QString result;
+        void run() override
+        {
+            result = FontFallback::sanitizeDrawableText(QStringLiteral("\u4E2D\u6587\u5B57\U0010FFFE!"));
+        }
+    };
+    ProbeWorkerThread worker;
+    worker.start();
+    QVERIFY(worker.wait(5000));
+    QCOMPARE(worker.result, QStringLiteral("\u4E2D\u6587\u5B57\uFFFD!"));
 }
 
 void CodeViewportTest::unicodeHelpersMeasureWidthsBiDiSpansAndGraphemes()

@@ -1,5 +1,7 @@
 #include "graphics/glyph_run_cache.h"
 
+#include <QThreadStorage>
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -28,11 +30,14 @@ quint64 packKey(int fontId, quint32 glyphIndex)
 
 using SharedCacheMap = QHash<qint64, std::weak_ptr<GlyphRunCache>>;
 
-// Owning-thread only (QRawFont affinity; no cross-thread sharing).
+// Owning-thread only (QRawFont affinity; QThreadStorage cleans up before OS thread detach).
 std::shared_ptr<SharedCacheMap> &sharedRunCacheRegistry()
 {
-    thread_local auto registry = std::make_shared<SharedCacheMap>();
-    return registry;
+    static QThreadStorage<std::shared_ptr<SharedCacheMap> *> storage;
+    if (!storage.hasLocalData()) {
+        storage.setLocalData(new std::shared_ptr<SharedCacheMap>(std::make_shared<SharedCacheMap>()));
+    }
+    return *storage.localData();
 }
 
 } // namespace
