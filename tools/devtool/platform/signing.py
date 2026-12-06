@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -11,6 +10,11 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from devtool.context import DevContext, DevError, run_cmd
+from devtool.platform.win_crypto import (
+    WindowsCertificate,
+    list_current_user_my_certs,
+    select_shell_signing_cert,
+)
 
 _SDK_VER_RE = re.compile(r"^\d+(\.\d+){3}$")
 
@@ -75,12 +79,11 @@ class NoSigning(SigningStrategy):
 
 
 class SelfSignedMsixSigning(SigningStrategy):
-    """Signs the Windows 11 shell identity MSIX using Cert:\\CurrentUser\\My CN=Span cert."""
+    """Signs the Windows 11 shell identity MSIX using CurrentUser\\My CN=Span cert via CryptoAPI."""
 
     def __init__(self) -> None:
         self._signtool: Optional[Path] = None
-        self._thumbprint: str = ""
-        self._self_signed: bool = True
+        self._cert: Optional[WindowsCertificate] = None
 
     @property
     def name(self) -> str:
@@ -88,51 +91,25 @@ class SelfSignedMsixSigning(SigningStrategy):
 
     @property
     def is_self_signed(self) -> bool:
-        return self._self_signed
+        return self._cert.is_self_signed if self._cert is not None else True
 
     def validate_prerequisites(self, ctx: DevContext) -> None:
         sdk_bins = windows_sdk_bins()
         self._signtool = find_windows_tool("signtool.exe", [b / "signtool.exe" for b in sdk_bins])
-        thumbprint = ctx.config.msix_cert_thumbprint
-        ps_filter = (
-            f"$_.Thumbprint -eq '{thumbprint}'"
-            if thumbprint
-            else "$_.FriendlyName -eq 'SpanTui Shell Identity Signing'"
+        self._cert = select_shell_signing_cert(
+            list_current_user_my_certs(),
+            thumbprint=ctx.config.msix_cert_thumbprint,
         )
-        script = (
-            "$certs = @(Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object { "
-            f"$_.Subject -eq 'CN=Span' -and $_.HasPrivateKey -and $_.NotAfter -gt [DateTime]::Now.AddDays(30) -and ({ps_filter}) "
-            "}); "
-            "if ($certs.Count -ne 1) { Write-Error ('FOUND=' + $certs.Count); exit 2 }; "
-            "$c = $certs[0]; "
-            "[pscustomobject]@{ thumbprint = $c.Thumbprint; selfSigned = ($c.Subject -eq $c.Issuer) } | ConvertTo-Json -Compress"
-        )
-        proc = run_cmd(
-            ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", script],
-            check=False,
-            capture=True,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            raise DevError(
-                "Exactly one usable CN=Span code-signing certificate is required for the shell identity package. "
-                "Run `python dev.py vendor cert --backup-dir <folder>` once, or set SPANTUI_MSIX_CERT_THUMBPRINT."
-            )
-        info = json.loads(proc.stdout.strip())
-        self._thumbprint = str(info["thumbprint"])
-        self._self_signed = bool(info["selfSigned"])
 
     def sign(self, target: Path, ctx: DevContext, **kwargs) -> Optional[Path]:
-        if not self._signtool or not self._thumbprint:
+        if not self._signtool or not self._cert:
             self.validate_prerequisites(ctx)
-        assert self._signtool is not None
-        run_cmd([str(self._signtool), "sign", "/sha1", self._thumbprint, "/fd", "SHA256", str(target)])
+        assert self._signtool is not None and self._cert is not None
+        run_cmd([str(self._signtool), "sign", "/sha1", self._cert.thumbprint, "/fd", "SHA256", str(target)])
         cert_out: Optional[Path] = kwargs.get("cert_out")
         if cert_out is not None:
-            script = (
-                f"$c = Get-Item -LiteralPath 'Cert:\\CurrentUser\\My\\{self._thumbprint}'; "
-                f"Export-Certificate -Cert $c -FilePath '{cert_out}' -Force | Out-Null"
-            )
-            run_cmd(["powershell.exe", "-NoLogo", "-NoProfile", "-Command", script])
+            cert_out.parent.mkdir(parents=True, exist_ok=True)
+            cert_out.write_bytes(self._cert.der_bytes)
         return cert_out
 
 
