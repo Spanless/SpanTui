@@ -12,11 +12,22 @@ import sys
 import urllib.request
 import uuid
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 from devtool.context import DevContext, DevError, git, remove_tree, run_cmd, sha256_file
 from devtool.platform.macos import build_macos_ghostty_vt
+from devtool.platform.win_crypto import (
+    SHELL_CERT_FRIENDLY_NAME,
+    SHELL_CERT_SUBJECT,
+    WindowsCertificate,
+    create_self_signed_shell_cert,
+    delete_cert_from_current_user_my,
+    export_pfx_bytes,
+    list_current_user_my_certs,
+    verify_authenticode_signature,
+)
 
 
 def _update_conpty(ctx: DevContext, version: str) -> int:
@@ -42,12 +53,7 @@ def _update_conpty(ctx: DevContext, version: str) -> int:
         for name, src in files.items():
             if not src.is_file():
                 raise DevError(f"{name} missing in NuGet package {version}")
-            ps_check = (
-                f"$s = Get-AuthenticodeSignature -LiteralPath '{src}'; "
-                "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') "
-                "{ Write-Error $s.Status; exit 1 }"
-            )
-            run_cmd(["powershell.exe", "-NoLogo", "-NoProfile", "-Command", ps_check])
+            verify_authenticode_signature(src, expected_subject_prefix="CN=Microsoft Corporation,")
 
         target.mkdir(parents=True, exist_ok=True)
         for name, src in files.items():
@@ -128,7 +134,7 @@ def _update_ghostty_windows(
 
 def _manage_shell_cert(ctx: DevContext, *, backup_dir: str, publish: bool, replace: bool) -> int:
     if sys.platform != "win32":
-        raise DevError("`vendor cert` requires Windows (Cert:\\CurrentUser\\My).")
+        raise DevError("`vendor cert` requires Windows (CurrentUser\\My certificate store).")
     backup = Path(backup_dir).resolve()
     root = ctx.root.resolve()
     try:
@@ -145,43 +151,48 @@ def _manage_shell_cert(ctx: DevContext, *, backup_dir: str, publish: bool, repla
     pw_file = backup / "SpanTui-shell-signing-password.txt"
     password = base64.b64encode(secrets.token_bytes(24)).decode("ascii")
 
-    ps_script = f"""
-$ErrorActionPreference = 'Stop'
-$friendly = 'SpanTui Shell Identity Signing'
-$sec = ConvertTo-SecureString -String '{password}' -AsPlainText -Force
-$existing = @(Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object {{
-    $_.FriendlyName -eq $friendly -and $_.Subject -eq 'CN=Span' -and
-    $_.NotAfter -gt [DateTime]::UtcNow.AddDays(30) -and $_.HasPrivateKey
-}})
-if ($existing.Count -gt 1) {{ throw "Multiple usable '$friendly' certificates exist; remove stale duplicate first." }}
-$cert = $null
-if ($existing.Count -eq 1) {{
-    $cert = $existing[0]
-    try {{
-        Export-PfxCertificate -Cert $cert -FilePath '{pfx}' -Password $sec -Force | Out-Null
-    }} catch {{
-        if (-not {'$true' if replace else '$false'}) {{
-            throw "Certificate $($cert.Thumbprint) key is not exportable; re-run with --replace."
-        }}
-        Remove-Item -LiteralPath "Cert:\\CurrentUser\\My\\$($cert.Thumbprint)" -DeleteKey
-        $cert = $null
-    }}
-}}
-if (-not $cert) {{
-    $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=Span' -FriendlyName $friendly `
-        -CertStoreLocation 'Cert:\\CurrentUser\\My' -KeyUsage DigitalSignature `
-        -TextExtension @('2.5.29.37={{text}}1.3.6.1.5.5.7.3.3', '2.5.29.19={{text}}') `
-        -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -KeyExportPolicy Exportable `
-        -NotAfter ([DateTime]::UtcNow.AddYears(5))
-    Export-PfxCertificate -Cert $cert -FilePath '{pfx}' -Password $sec -Force | Out-Null
-}}
-Export-Certificate -Cert $cert -FilePath '{cer}' -Force | Out-Null
-Write-Output $cert.Thumbprint
-"""
-    thumbprint = run_cmd(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", ps_script], capture=True
-    ).stdout.strip().splitlines()[-1]
+    cutoff = datetime.now(timezone.utc) + timedelta(days=30)
+    existing = [
+        c
+        for c in list_current_user_my_certs()
+        if c.friendly_name == SHELL_CERT_FRIENDLY_NAME
+        and c.subject == SHELL_CERT_SUBJECT
+        and c.code_signing
+        and c.has_private_key
+        and c.not_after_utc > cutoff
+    ]
+    if len(existing) > 1:
+        raise DevError(
+            f"Multiple usable '{SHELL_CERT_FRIENDLY_NAME}' certificates exist; remove stale duplicate first."
+        )
+
+    cert: Optional[WindowsCertificate] = None
+    pfx_bytes: Optional[bytes] = None
+    if len(existing) == 1:
+        cert = existing[0]
+        try:
+            pfx_bytes = export_pfx_bytes(cert.thumbprint, password)
+        except PermissionError as exc:
+            if not replace:
+                raise DevError(
+                    f"Certificate {cert.thumbprint} key is not exportable; re-run with --replace."
+                ) from exc
+            delete_cert_from_current_user_my(cert.thumbprint)
+            cert = None
+
+    if cert is None:
+        work = ctx.dev_dir("tmp", f"cert-{uuid.uuid4().hex}")
+        try:
+            cert = create_self_signed_shell_cert(work)
+        finally:
+            remove_tree(work)
+        pfx_bytes = export_pfx_bytes(cert.thumbprint, password)
+
+    assert pfx_bytes is not None
+    pfx.write_bytes(pfx_bytes)
+    cer.write_bytes(cert.der_bytes)
     pw_file.write_text(password + "\n", encoding="ascii")
+    thumbprint = cert.thumbprint
     print(f"Certificate {thumbprint} backed up to {backup}: {pfx.name}, {pw_file.name}, {cer.name}")
 
     if not publish:
