@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QUuid>
+#include <QtConcurrent>
 
 #include <algorithm>
 #include <utility>
@@ -32,7 +33,19 @@ ShellProfileRegistry::ShellProfileRegistry(TerminalSettings *settings, QObject *
     if (m_settings) {
         connect(m_settings, &TerminalSettings::shellProfilesChanged, this, &ShellProfileRegistry::rebuild);
     }
-    refresh();
+    rebuild();
+    startDetect(false);
+}
+
+ShellProfileRegistry::~ShellProfileRegistry()
+{
+    ++m_detectGeneration;
+    if (m_detectWatcher) {
+        m_detectWatcher->disconnect(this);
+    }
+    if (m_detectJob.isRunning()) {
+        m_detectJob.waitForFinished();
+    }
 }
 
 int ShellProfileRegistry::rowCount(const QModelIndex &parent) const
@@ -123,6 +136,10 @@ QVariantList ShellProfileRegistry::launchProfiles() const
 QString ShellProfileRegistry::commandLine(const QString &profileId) const
 {
     const Profile *profile = find(profileId);
+    if ((!profile || !profile->available) && !m_detectedOnce) {
+        ensureDetected();
+        profile = find(profileId);
+    }
     if (!profile || !profile->available) {
         profile = find(m_defaultProfileId);
     }
@@ -132,8 +149,91 @@ QString ShellProfileRegistry::commandLine(const QString &profileId) const
 
 void ShellProfileRegistry::refresh()
 {
-    m_detected = terminal::detectShells(core::toolExecutable(core::ExternalTool::Git));
+    startDetect(m_refreshedOnce);
+}
+
+void ShellProfileRegistry::refreshIfGitChanged()
+{
+    if (m_detectJob.isRunning()) {
+        return;
+    }
+    const QString currentGit = core::toolExecutablePublished(core::ExternalTool::Git)
+        ? core::toolExecutable(core::ExternalTool::Git)
+        : QString();
+    if (!m_detectedOnce || m_lastGitExecutable != currentGit) {
+        startDetect(false);
+    }
+}
+
+void ShellProfileRegistry::startDetect(bool invalidateSearchPath)
+{
+    if (invalidateSearchPath) {
+        core::invalidateExecutableSearchPathCache();
+    }
+    m_refreshedOnce = true;
+    const quint64 generation = ++m_detectGeneration;
+    if (m_detectWatcher) {
+        m_detectWatcher->disconnect(this);
+        m_detectWatcher->deleteLater();
+        m_detectWatcher = nullptr;
+    }
+    const bool gitPublished = core::toolExecutablePublished(core::ExternalTool::Git);
+    const QString gitPath = gitPublished ? core::toolExecutable(core::ExternalTool::Git) : QString();
+    auto *watcher = new QFutureWatcher<DetectResult>(this);
+    m_detectWatcher = watcher;
+    connect(watcher, &QFutureWatcher<DetectResult>::finished, this, [this, watcher, generation]() {
+        const DetectResult result = watcher->result();
+        if (m_detectWatcher == watcher) {
+            m_detectWatcher = nullptr;
+        }
+        watcher->deleteLater();
+        applyDetected(generation, result);
+    });
+    m_detectJob = QtConcurrent::run([gitPublished, gitPath]() {
+        DetectResult result;
+        result.gitExecutable = gitPublished ? gitPath : core::defaultToolExecutable(core::ExternalTool::Git);
+        result.shells = terminal::detectShells(result.gitExecutable);
+        return result;
+    });
+    watcher->setFuture(m_detectJob);
+}
+
+void ShellProfileRegistry::applyDetected(quint64 generation, const DetectResult &result)
+{
+    if (generation != m_detectGeneration) {
+        return;
+    }
+    m_detectedOnce = true;
+    m_lastGitExecutable = result.gitExecutable;
+    m_detected = result.shells;
     rebuild();
+    if (core::toolExecutablePublished(core::ExternalTool::Git)) {
+        const QString publishedGit = core::toolExecutable(core::ExternalTool::Git);
+        if (publishedGit != m_lastGitExecutable) {
+            startDetect(false);
+        }
+    }
+}
+
+void ShellProfileRegistry::ensureDetected() const
+{
+    if (m_detectedOnce) {
+        return;
+    }
+    auto *self = const_cast<ShellProfileRegistry *>(this);
+    if (!self->m_refreshedOnce) {
+        self->startDetect(false);
+    }
+    const quint64 generation = self->m_detectGeneration;
+    if (self->m_detectWatcher) {
+        self->m_detectWatcher->disconnect(self);
+        self->m_detectWatcher->deleteLater();
+        self->m_detectWatcher = nullptr;
+    }
+    self->m_detectJob.waitForFinished();
+    if (!self->m_detectJob.isCanceled() && self->m_detectJob.resultCount() > 0) {
+        self->applyDetected(generation, self->m_detectJob.result());
+    }
 }
 
 void ShellProfileRegistry::retranslate()

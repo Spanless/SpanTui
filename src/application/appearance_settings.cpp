@@ -1,6 +1,7 @@
 #include "application/appearance_settings.h"
 
 #include "application/settings_store.h"
+#include "graphics/font_fallback.h"
 #include "platform/accessibility_preferences.h"
 #include "platform/font_conventions.h"
 #include "terminal/render/terminal_font_set.h"
@@ -22,20 +23,6 @@ QString matchAvailableFamily(const QStringList &families, const QString &request
     return match == families.cend() ? QString() : *match;
 }
 
-QString matchInstalledFamily(const QStringList &installed, const QString &requested)
-{
-    if (requested.trimmed().isEmpty()) {
-        return {};
-    }
-    if (const QString exact = matchAvailableFamily(installed, requested); !exact.isEmpty()) {
-        return exact;
-    }
-    const auto prefix = std::find_if(installed.cbegin(), installed.cend(), [&requested](const QString &family) {
-        return family.startsWith(requested, Qt::CaseInsensitive);
-    });
-    return prefix == installed.cend() ? QString() : *prefix;
-}
-
 QString usableFamily(const QString &requested, const QStringList &families, const QString &preferred)
 {
     const QString requestedMatch = matchAvailableFamily(families, requested);
@@ -43,27 +30,6 @@ QString usableFamily(const QString &requested, const QStringList &families, cons
     const QString preferredMatch = matchAvailableFamily(families, preferred);
     if (!preferredMatch.isEmpty()) return preferredMatch;
     return families.isEmpty() ? preferred : families.first();
-}
-
-QStringList resolveInstalledFamilies(const QStringList &requested, const QStringList &platformFallbacks)
-{
-    const QStringList installed = QFontDatabase::families();
-    QStringList resolved;
-    const auto appendUnique = [&resolved](const QString &family) {
-        if (!family.isEmpty() && !resolved.contains(family, Qt::CaseInsensitive)) {
-            resolved.push_back(family);
-        }
-    };
-    for (const QString &family : requested) {
-        appendUnique(matchInstalledFamily(installed, family));
-    }
-    for (const QString &family : platformFallbacks) {
-        appendUnique(matchInstalledFamily(installed, family));
-    }
-    if (resolved.isEmpty()) {
-        appendUnique(QFont().defaultFamily());
-    }
-    return resolved;
 }
 
 struct NativeFontFace {
@@ -109,14 +75,16 @@ QFont fontFromNativeFace(const QStringList &families, int pixelSize, int request
     return font;
 }
 
-QFont resolvedTerminalFont(const QString &primary, const QString &fallback, int pixelSize, int weight)
+QFont resolvedTerminalFont(const QString &primary, const QString &fallback, int pixelSize, int weight,
+                           const QString &localeTag)
 {
     QFont font;
-    QStringList families{primary};
+    QStringList requested{primary};
     if (!fallback.isEmpty() && fallback.compare(primary, Qt::CaseInsensitive) != 0) {
-        families.push_back(fallback);
+        requested.push_back(fallback);
     }
-    font.setFamilies(families);
+    font.setFamilies(span::graphics::FontFallback::resolveFamilies(span::graphics::FontFallback::Role::Terminal,
+                                                                   requested, localeTag));
     font.setPixelSize(pixelSize);
     font.setWeight(static_cast<QFont::Weight>(weight));
     font.setStyleHint(QFont::Monospace);
@@ -186,6 +154,7 @@ void AppearanceSettings::load()
         m_fontPreset = lanesCustomized ? QString(kFontPresetCustom) : defaultFontPreset();
     }
     m_editorLineHeight = snappedLineHeight(m_store->value(kSettingEditorLineHeight, QStringLiteral("1")).toDouble());
+    invalidateResolvedFonts();
     emit appearanceChanged();
     emit terminalFontChanged();
     if (wasDark != effectiveDark()) {
@@ -260,9 +229,14 @@ void AppearanceSettings::ensureFontCaches() const
     if (m_fontCacheReady) {
         return;
     }
-    m_allFonts = span::terminal::TerminalFontSet::availableFamilies(false);
-    m_fixedPitchFonts = span::terminal::TerminalFontSet::availableFamilies(true);
+    m_allFonts = span::graphics::FontFallback::availableFamilies(false);
+    m_fixedPitchFonts = span::graphics::FontFallback::availableFamilies(true);
     m_fontCacheReady = true;
+}
+
+void AppearanceSettings::invalidateResolvedFonts() const
+{
+    m_resolvedLaneFonts.clear();
 }
 
 QStringList AppearanceSettings::availableFonts() const
@@ -312,28 +286,32 @@ AppearanceSettings::FontLane AppearanceSettings::effectiveLane(FontLaneId lane) 
 
 QFont AppearanceSettings::laneFont(FontLaneId lane, int pixelSize) const
 {
-    static const QStringList kUiTails{QStringLiteral("Segoe UI Variable Text"), QStringLiteral("Segoe UI"),
-                                      QStringLiteral("Microsoft YaHei UI"),     QStringLiteral("Microsoft YaHei"),
-                                      QStringLiteral("Noto Sans SC"),           QStringLiteral("Arial")};
-    static const QStringList kEditorTails{QStringLiteral("Cascadia Mono"),        QStringLiteral("Consolas"),
-                                          QStringLiteral("Microsoft YaHei Mono"), QStringLiteral("Microsoft YaHei"),
-                                          QStringLiteral("Noto Sans SC"),         QStringLiteral("Courier New")};
-    const FontLane spec = effectiveLane(lane);
     const int size = std::max(8, pixelSize);
+    const quint64 cacheKey = (quint64(quint32(lane)) << 32) | quint64(quint32(size));
+    if (const auto cached = m_resolvedLaneFonts.constFind(cacheKey); cached != m_resolvedLaneFonts.cend()) {
+        return *cached;
+    }
+
+    const FontLane spec = effectiveLane(lane);
+    QFont font;
     if (lane == TerminalLane) {
-        return resolvedTerminalFont(spec.primary, spec.fallback, size, spec.weight);
-    }
-    const QStringList families =
-        resolveInstalledFamilies({spec.primary, spec.fallback}, lane == EditorLane ? kEditorTails : kUiTails);
-    QFont font = fontFromNativeFace(families, size, spec.weight);
-    if (lane == EditorLane) {
-        font.setStyleHint(QFont::Monospace, QFont::PreferMatch);
-        font.setFixedPitch(true);
-        font.setKerning(false);
+        font = resolvedTerminalFont(spec.primary, spec.fallback, size, spec.weight, m_language);
     } else {
-        // Do not force SansSerif; user may choose a monospace UI font.
-        font.setKerning(true);
+        const auto role =
+            lane == EditorLane ? span::graphics::FontFallback::Role::Monospace : span::graphics::FontFallback::Role::Ui;
+        const QStringList families =
+            span::graphics::FontFallback::resolveFamilies(role, {spec.primary, spec.fallback}, m_language);
+        font = fontFromNativeFace(families, size, spec.weight);
+        if (lane == EditorLane) {
+            font.setStyleHint(QFont::Monospace, QFont::PreferMatch);
+            font.setFixedPitch(true);
+            font.setKerning(false);
+        } else {
+            // Do not force SansSerif; user may choose a monospace UI font.
+            font.setKerning(true);
+        }
     }
+    m_resolvedLaneFonts.insert(cacheKey, font);
     return font;
 }
 
@@ -392,6 +370,7 @@ void AppearanceSettings::writeLane(FontLaneId lane)
 void AppearanceSettings::storeLane(FontLaneId lane)
 {
     writeLane(lane);
+    invalidateResolvedFonts();
     if (lane == TerminalLane) {
         emit terminalFontChanged();
     } else {
@@ -456,7 +435,9 @@ void AppearanceSettings::setLanguage(const QString &value)
     if (m_language == value) return;
     m_language = value;
     store(kSettingLanguage, m_language);
+    invalidateResolvedFonts();
     emit appearanceChanged();
+    emit terminalFontChanged();
 }
 
 void AppearanceSettings::setThemeMode(const QString &value)
@@ -487,6 +468,7 @@ void AppearanceSettings::setFontPreset(const QString &value)
     }
     m_fontPreset = normalized;
     store(kSettingFontPreset, normalized);
+    invalidateResolvedFonts();
     emit appearanceChanged();
     emit terminalFontChanged();
 }

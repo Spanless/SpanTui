@@ -2,13 +2,16 @@
 
 #include <QBuffer>
 #include <QDateTime>
+#include <QFutureWatcher>
 #include <QHostInfo>
 #include <QImageReader>
 #include <QNetworkReply>
 #include <QSharedPointer>
+#include <QtConcurrent>
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace {
 constexpr qint64 kMaximumRemoteImageBytes = 10 * 1024 * 1024;
@@ -21,32 +24,51 @@ constexpr int kMaximumConcurrentImageRequests = 3;
 constexpr int kMaximumImageRedirects = 3;
 constexpr qint64 kFailureRetryCooldownMs = 30'000;
 
-bool decodeImage(const QByteArray &bytes, QImage *image) {
+bool isSvgFormat(const QByteArray &format)
+{
+    return format.compare("svg", Qt::CaseInsensitive) == 0 || format.compare("svgz", Qt::CaseInsensitive) == 0;
+}
+
+bool looksLikeSvgPayload(const QByteArray &bytes)
+{
     QBuffer buffer;
     buffer.setData(bytes);
-    if (!buffer.open(QIODevice::ReadOnly))
-        return false;
+    if (!buffer.open(QIODevice::ReadOnly)) return false;
     QImageReader reader(&buffer);
     reader.setDecideFormatFromContent(true);
+    return isSvgFormat(reader.format());
+}
+
+QImage decodeImage(const QByteArray &bytes, bool allowSvg)
+{
+    QBuffer buffer;
+    buffer.setData(bytes);
+    if (!buffer.open(QIODevice::ReadOnly)) return {};
+    QImageReader reader(&buffer);
+    reader.setDecideFormatFromContent(true);
+    if (!allowSvg && isSvgFormat(reader.format())) return {};
     const QSize size = reader.size();
-    if (!size.isValid() || size.width() <= 0 || size.height() <= 0
-        || size.width() > kMaximumImageDimension
-        || size.height() > kMaximumImageDimension
-        || qint64(size.width()) * size.height() > kMaximumImagePixels) {
-        return false;
+    if (!size.isValid() || size.width() <= 0 || size.height() <= 0 || size.width() > kMaximumImageDimension
+        || size.height() > kMaximumImageDimension || qint64(size.width()) * size.height() > kMaximumImagePixels) {
+        return {};
     }
     QImage decoded = reader.read();
-    if (decoded.isNull()
-        || qint64(decoded.sizeInBytes()) > kMaximumDecodedImageBytes) {
-        return false;
-    }
-    *image = std::move(decoded);
-    return true;
+    if (decoded.isNull() || qint64(decoded.sizeInBytes()) > kMaximumDecodedImageBytes) return {};
+    return decoded;
 }
 }
 
 MarkdownRemoteImageLoader::MarkdownRemoteImageLoader(QObject *parent)
-    : QObject(parent), m_network(this), m_maximumCachedImages(kMaximumCachedImages) {}
+    : QObject(parent),
+      m_network(this),
+      m_maximumCachedImages(kMaximumCachedImages),
+      m_liveGeneration(std::make_shared<std::atomic<quint64>>(0))
+{}
+
+MarkdownRemoteImageLoader::~MarkdownRemoteImageLoader()
+{
+    m_liveGeneration->store(m_generation + 1, std::memory_order_release);
+}
 
 void MarkdownRemoteImageLoader::setNetworkPolicyForTesting(NetworkPolicy policy) {
     m_policy = std::move(policy);
@@ -79,6 +101,10 @@ void MarkdownRemoteImageLoader::request(const QSet<QUrl> &urls) {
     for (const QUrl &url : urls) {
         if (m_pending.contains(url))
             continue;
+        if (m_inFlight.contains(url)) {
+            m_pending.insert(url);
+            continue;
+        }
         if (m_failed.contains(url)) {
             if (failedRetryBlocked(url))
                 continue;
@@ -103,11 +129,13 @@ void MarkdownRemoteImageLoader::request(const QSet<QUrl> &urls) {
 }
 
 void MarkdownRemoteImageLoader::cancel() {
-    const bool hadRequests = !m_current.isEmpty() || !m_pending.isEmpty();
+    const bool hadRequests = !m_current.isEmpty() || !m_pending.isEmpty() || !m_inFlight.isEmpty();
     ++m_generation;
+    m_liveGeneration->store(m_generation, std::memory_order_release);
     m_current.clear();
     m_queue.clear();
     m_pending.clear();
+    m_inFlight.clear();
     m_failed.clear();
     m_failedAt.clear();
     const auto replies = m_network.findChildren<QNetworkReply *>();
@@ -121,8 +149,8 @@ void MarkdownRemoteImageLoader::cancel() {
 void MarkdownRemoteImageLoader::pump() {
     while (m_activeRequests < kMaximumConcurrentImageRequests && !m_queue.isEmpty()) {
         const QUrl url = m_queue.dequeue();
-        if (!m_current.contains(url) || !m_pending.contains(url))
-            continue;
+        if (!m_current.contains(url) || !m_pending.contains(url) || m_inFlight.contains(url)) continue;
+        m_inFlight.insert(url);
         ++m_activeRequests;
         resolve(url, url, 0, m_generation);
     }
@@ -193,15 +221,13 @@ void MarkdownRemoteImageLoader::startRequest(const QUrl &originalUrl,
     request.setTransferTimeout(15000);
     request.setRawHeader("User-Agent", "SpanTui-MarkdownPreview/1");
     // Preserve original Host/SNI while connecting by pinned IP.
-    request.setRawHeader("Host", requestUrl.host().toUtf8());
-    if (requestUrl.scheme() == QStringLiteral("https"))
-        request.setPeerVerifyName(requestUrl.host());
+    request.setRawHeader("Host", requestUrl.adjusted(QUrl::RemoveUserInfo).authority(QUrl::FullyEncoded).toUtf8());
+    if (requestUrl.scheme() == QStringLiteral("https")) request.setPeerVerifyName(requestUrl.host(QUrl::FullyEncoded));
     QNetworkReply *reply = m_network.get(request);
     auto bytes = QSharedPointer<QByteArray>::create();
     auto rejected = QSharedPointer<bool>::create(false);
     const auto consumeAvailable = [reply, bytes, rejected]() {
-        if (*rejected)
-            return;
+        if (*rejected || !reply->isOpen()) return;
         const QByteArray chunk = reply->readAll();
         if (bytes->size() + chunk.size() > kMaximumRemoteImageBytes) {
             *rejected = true;
@@ -245,12 +271,29 @@ void MarkdownRemoteImageLoader::startRequest(const QUrl &originalUrl,
                     resolve(originalUrl, redirected, redirectCount + 1, generation);
                     return;
                 }
-                QImage image;
-                if (!*rejected && error == QNetworkReply::NoError
-                    && !redirect.isValid() && !bytes->isEmpty()) {
-                    decodeImage(*bytes, &image);
+                if (generation == m_generation && !*rejected && error == QNetworkReply::NoError && !redirect.isValid()
+                    && !bytes->isEmpty()) {
+                    QByteArray payload = std::move(*bytes);
+                    // QSvgIOHandler invokes QPainter/QFont, which must run on the GUI thread.
+                    if (looksLikeSvgPayload(payload)) {
+                        finish(originalUrl, decodeImage(payload, true), generation);
+                        return;
+                    }
+                    auto *watcher = new QFutureWatcher<QImage>(this);
+                    connect(watcher, &QFutureWatcher<QImage>::finished, this,
+                            [this, watcher, originalUrl, generation]() {
+                                const QImage image = watcher->result();
+                                watcher->deleteLater();
+                                finish(originalUrl, image, generation);
+                            });
+                    const std::shared_ptr<std::atomic<quint64>> liveGeneration = m_liveGeneration;
+                    watcher->setFuture(QtConcurrent::run([payload = std::move(payload), liveGeneration, generation]() {
+                        if (liveGeneration->load(std::memory_order_acquire) != generation) return QImage{};
+                        return decodeImage(payload, false);
+                    }));
+                    return;
                 }
-                finish(originalUrl, image, generation);
+                finish(originalUrl, {}, generation);
             });
 }
 
@@ -261,9 +304,10 @@ void MarkdownRemoteImageLoader::finish(const QUrl &url, const QImage &image,
         pump();
         return;
     }
+    m_inFlight.remove(url);
     m_pending.remove(url);
     if (image.isNull()) {
-        markFailed(url, false);
+        if (m_current.contains(url)) markFailed(url, false);
     } else {
         cache(url, image);
         if (m_current.contains(url))

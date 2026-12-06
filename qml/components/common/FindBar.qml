@@ -11,6 +11,7 @@ Item {
     property int currentIndex: 0
     property bool truncated: false
     property bool matchOptionsVisible: true
+    property int debounceMs: 100
     readonly property alias text: searchField.text
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
 
@@ -18,16 +19,35 @@ Item {
     signal nextRequested(bool backwards)
     signal closeRequested()
 
-    function focusSearch(seed) {
-        if (seed !== undefined && seed.length > 0)
+    function focusSearch(seed: string): void {
+        if (seed.length > 0)
             searchField.text = seed
         searchField.forceActiveFocus()
         searchField.selectAll()
     }
 
-    function emitQuery() {
+    function emitQuery(): void {
+        queryDebounce.stop()
         root.queryChanged(searchField.text, matchOptions.isChecked("case"),
                           matchOptions.isChecked("word"), matchOptions.isChecked("regex"))
+    }
+
+    function requestNext(backwards: bool): void {
+        if (queryDebounce.running)
+            root.emitQuery()
+        root.nextRequested(backwards)
+    }
+
+    function requestClose(): void {
+        queryDebounce.stop()
+        root.closeRequested()
+    }
+
+    Timer {
+        id: queryDebounce
+        interval: root.debounceMs
+        repeat: false
+        onTriggered: root.emitQuery()
     }
 
     implicitHeight: PixelGrid.snapSize(Theme.sizeMd + Theme.spaceSm * 2, renderDpr)
@@ -49,12 +69,17 @@ Item {
             invalid: !root.valid
             leadingIcon: "search"
             placeholderText: qsTr("Find")
-            onTextChanged: root.emitQuery()
-            Keys.onReturnPressed: event => root.nextRequested(
+            onTextChanged: {
+                if (searchField.text.length === 0)
+                    root.emitQuery()
+                else
+                    queryDebounce.restart()
+            }
+            Keys.onReturnPressed: event => root.requestNext(
                                       (event.modifiers & Qt.ShiftModifier) !== 0)
-            Keys.onEnterPressed: event => root.nextRequested(
+            Keys.onEnterPressed: event => root.requestNext(
                                      (event.modifiers & Qt.ShiftModifier) !== 0)
-            Keys.onEscapePressed: root.closeRequested()
+            Keys.onEscapePressed: root.requestClose()
         }
 
         SegmentedControl {
@@ -84,7 +109,7 @@ Item {
             kind: "ghost"
             enabled: root.matchCount > 0
             tip: qsTr("Previous match")
-            onClicked: root.nextRequested(true)
+            onClicked: root.requestNext(true)
         }
         ChromeButton {
             size: "sm"
@@ -92,14 +117,14 @@ Item {
             kind: "ghost"
             enabled: root.matchCount > 0
             tip: qsTr("Next match")
-            onClicked: root.nextRequested(false)
+            onClicked: root.requestNext(false)
         }
         ChromeButton {
             size: "sm"
             iconName: "x"
             kind: "ghost"
             tip: qsTr("Close")
-            onClicked: root.closeRequested()
+            onClicked: root.requestClose()
         }
     }
 }

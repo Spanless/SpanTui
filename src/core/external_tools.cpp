@@ -3,7 +3,10 @@
 #include "core/external_tool_locations.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSet>
 #include <QStandardPaths>
 
@@ -11,11 +14,20 @@ namespace span::core {
 namespace {
 
 constexpr int kToolCount = 4;
+constexpr qint64 kSearchPathCacheTtlMs = 5000;
 
 struct ToolSlot {
     bool published = false;
     QString path;
     QString defaultPath;
+};
+
+struct SearchPathCache {
+    QMutex mutex;
+    QString processPath;
+    QStringList directories;
+    QElapsedTimer age;
+    bool valid = false;
 };
 
 ToolSlot g_tools[kToolCount];
@@ -25,6 +37,11 @@ ToolSlot &slot(ExternalTool tool)
     return g_tools[int(tool)];
 }
 
+SearchPathCache &searchPathCache()
+{
+    static SearchPathCache cache;
+    return cache;
+}
 }
 
 QString toolId(ExternalTool tool)
@@ -43,11 +60,17 @@ QString toolId(ExternalTool tool)
 
 QStringList executableSearchPath()
 {
+    const QString processPath = qEnvironmentVariable("PATH");
+    SearchPathCache &cache = searchPathCache();
+    QMutexLocker lock(&cache.mutex);
+    if (cache.valid && cache.processPath == processPath && cache.age.isValid()
+        && cache.age.elapsed() < kSearchPathCacheTtlMs) {
+        return cache.directories;
+    }
+
     QStringList directories;
     QSet<QString> seen;
-    const QStringList entries =
-        qEnvironmentVariable("PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts)
-        + persistedSearchPath();
+    const QStringList entries = processPath.split(QDir::listSeparator(), Qt::SkipEmptyParts) + persistedSearchPath();
     for (QString entry : entries) {
         entry = entry.trimmed();
         if (entry.size() >= 2 && entry.startsWith(QLatin1Char('"'))
@@ -65,7 +88,18 @@ QStringList executableSearchPath()
             directories << clean;
         }
     }
+    cache.processPath = processPath;
+    cache.directories = directories;
+    cache.age.start();
+    cache.valid = true;
     return directories;
+}
+
+void invalidateExecutableSearchPathCache()
+{
+    SearchPathCache &cache = searchPathCache();
+    QMutexLocker lock(&cache.mutex);
+    cache.valid = false;
 }
 
 QString findExecutableIn(const QString &fileName, const QStringList &directories)
@@ -101,6 +135,11 @@ QString toolExecutable(ExternalTool tool)
         entry.defaultPath = defaultToolExecutable(tool);
     }
     return entry.defaultPath;
+}
+
+bool toolExecutablePublished(ExternalTool tool)
+{
+    return slot(tool).published;
 }
 
 void setToolExecutable(ExternalTool tool, const QString &path)

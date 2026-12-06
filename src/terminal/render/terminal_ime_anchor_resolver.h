@@ -26,6 +26,9 @@ struct TerminalCursorResolution {
 
 class TerminalCursorResolver final {
 public:
+    static std::optional<Cursor> resolveVisualCursor(const Frame &frame, quint64 frameTransportEpoch,
+                                                     bool liveViewport);
+    static TerminalImeAnchor resolveImeAnchor(const Frame &frame, quint64 frameTransportEpoch, bool liveViewport);
     static TerminalCursorResolution resolve(const Frame &frame, quint64 frameTransportEpoch, bool liveViewport);
 };
 

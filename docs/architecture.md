@@ -9,13 +9,13 @@ Qt 6（C++17 / QML）工作区与终端，支持 Windows（x64）与 macOS（App
 5 应用接线层   src/application/（runtime/、Preferences、WorkspaceController、MessageCenter、TaskProgress 等）
 4 领域服务     workspace、documents、git、update、monitoring、remote（只依赖 1–2 层）
 3 终端核心     src/terminal/（TerminalSession、CoreWorker、GhosttyEngine、平台终端、渲染）
-2 平台适配     src/platform/（WindowChrome、ProcessContainment、CrashHandler、DirectoryChangeWatcher、InstanceLock）
+2 平台与图形   src/platform/（WindowChrome、ProcessContainment 等）、src/graphics/（共享 GPU SDF 字形图集、多语言回退与 Unicode 工具）
 1 基础设施     src/core/（ProductPaths、ProductIdentity、OperationOutcome、WorkspaceDatabaseMigration）
 ```
 
 - 每个 `src/<域>/` 是独立静态库，只依赖更下层，同层互不依赖；第 1–4 层不得依赖 `src/application/` 或 QML 类型。
 - 跨模块命令经 `WorkspaceController` 路由；每个状态只有一个所有者；异步结果校验 generation/epoch 并丢弃陈旧响应。
-- QML 是纯展示层，不操作文件、进程、解析器或数据库；common/base 的 UI 偏好只读 `Appearance` 单例；窗口一律 `QQuickWindow::QtTextRendering`。
+- QML 是纯展示层，不操作文件、进程、解析器或数据库；common/base 的 UI 偏好只读 `Appearance` 单例；窗口一律 `QQuickWindow::QtTextRendering`；`SpanGraphics` 中的 `QRawFont` 缓存仅在创建线程使用与释放。
 
 ## 2. QML 声明式注册与编译器规则
 

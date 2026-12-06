@@ -1,11 +1,10 @@
 #pragma once
 
-#include "platform/instance_lock.h"
-
 #include <QObject>
 #include <QString>
 
 #include <atomic>
+#include <memory>
 
 class QThread;
 
@@ -35,6 +34,12 @@ signals:
     void activationRequested(const QString &projectPath);
 
 private:
+    enum class PrimaryOutcome {
+        Listening,
+        LockHeld,
+        ListenFailed,
+    };
+
     enum class ForwardOutcome {
         Accepted,
         Rejected,
@@ -44,12 +49,11 @@ private:
 
     ForwardOutcome forward(const QString &projectPath, const QString &requestId,
                            int retryWindowMs, QString *errorMessage);
-    bool becomePrimary(QString *errorMessage);
+    PrimaryOutcome becomePrimary(QString *errorMessage);
     void stopPrimary();
 
     SingleInstanceAcceptWorker *m_acceptWorker = nullptr;
-    QThread *m_acceptThread = nullptr;
-    span::platform::InstanceLock m_primaryLock;
+    std::unique_ptr<QThread> m_acceptThread;
     QString m_endpointName;
     std::atomic_bool m_primaryListening{false};
 };

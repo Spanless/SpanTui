@@ -5,10 +5,31 @@
 #include <QMetaObject>
 #include <QTimer>
 
+#include <algorithm>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <utility>
+
+namespace {
+
+constexpr int kMinIntervalSeconds = 1;
+constexpr int kMaxIntervalSeconds = 60;
+constexpr int kIdleIntervalMultiplier = 5;
+constexpr int kMillisecondsPerSecond = 1000;
+constexpr qint64 kMonotonicEpochOffsetMs = 3'600'000;
+
+} // namespace
+
+qint64 ResourceSampleProvider::monotonicNowMs()
+{
+    static const QElapsedTimer clock = [] {
+        QElapsedTimer timer;
+        timer.start();
+        return timer;
+    }();
+    return kMonotonicEpochOffsetMs + clock.elapsed();
+}
 
 struct ResourceMonitor::CallbackState {
     std::mutex ownerMutex;
@@ -24,6 +45,7 @@ struct ResourceMonitor::SampleLane {
     QVector<ResourceSampleProvider::SessionTarget> targets;
     QHash<QString, ResourceSampleProvider::SessionSample> previousSessions;
     qint64 elapsedMs = 0;
+    bool gpuSamplingEnabled = false;
     bool hasRequest = false;
     bool stop = false;
 };
@@ -59,13 +81,14 @@ ResourceMonitor::ResourceMonitor(SessionTargetSource targetSource, QObject *pare
             auto targets = std::move(lane->targets);
             auto previousSessions = std::move(lane->previousSessions);
             const qint64 elapsedMs = lane->elapsedMs;
+            const bool gpuSamplingEnabled = lane->gpuSamplingEnabled;
             lane->hasRequest = false;
             lock.unlock();
 
             ResourceSampleProvider::Result sampled;
             try {
-                sampled = provider->sample(
-                    targets, previousSessions, elapsedMs);
+                provider->setGpuSamplingEnabled(gpuSamplingEnabled);
+                sampled = provider->sample(targets, previousSessions, elapsedMs);
             } catch (...) {
                 sampled.gpuCounterStatus = ResourceSampleProvider::GpuCounterStatus::ProviderFailed;
             }
@@ -108,17 +131,40 @@ ResourceMonitor::~ResourceMonitor() {
 double ResourceMonitor::cpuPercent() const { return m_cpuPercent; }
 double ResourceMonitor::gpuPercent() const { return m_gpuPercent; }
 
-int ResourceMonitor::effectiveIntervalMs() const {
-    return m_intervalSeconds * 1000 * (m_idle ? 5 : 1);
+int ResourceMonitor::effectiveIntervalMs() const
+{
+    return m_intervalSeconds * kMillisecondsPerSecond * (m_idle ? kIdleIntervalMultiplier : 1);
 }
 
-void ResourceMonitor::applyEffectiveInterval() {
+QSet<QString> ResourceMonitor::consumedSessionIds() const
+{
+    QSet<QString> ids;
+    if (m_visibleConsumers.isEmpty()) {
+        return ids;
+    }
+    ids.reserve(m_visibleConsumers.size());
+    for (const VisibleConsumer &consumer : m_visibleConsumers) {
+        if (consumer.sessionId.isEmpty()) {
+            return {};
+        }
+        ids.insert(consumer.sessionId);
+    }
+    return ids;
+}
+
+void ResourceMonitor::applyEffectiveInterval()
+{
     m_timer->setInterval(effectiveIntervalMs());
-    if (m_active) m_timer->start();
+    if (m_active && !m_paused) {
+        m_timer->start();
+    } else {
+        m_timer->stop();
+    }
 }
 
-void ResourceMonitor::setIntervalSeconds(int seconds) {
-    seconds = qBound(1, seconds, 60);
+void ResourceMonitor::setIntervalSeconds(int seconds)
+{
+    seconds = qBound(kMinIntervalSeconds, seconds, kMaxIntervalSeconds);
     if (m_intervalSeconds == seconds) {
         return;
     }
@@ -132,38 +178,103 @@ void ResourceMonitor::setActive(bool active)
         return;
     }
     m_active = active;
-    if (!m_active) {
+    if (!m_active || m_paused) {
         m_timer->stop();
+        m_pendingRefresh = false;
         return;
     }
-    refresh();
+    requestRefresh();
     applyEffectiveInterval();
 }
 
-void ResourceMonitor::setConsumerVisible(QObject *consumer, bool visible)
+void ResourceMonitor::setPaused(bool paused)
+{
+    if (m_paused == paused) {
+        return;
+    }
+    m_paused = paused;
+    if (m_paused) {
+        m_timer->stop();
+        m_pendingRefresh = false;
+    } else if (m_active) {
+        requestRefresh();
+        applyEffectiveInterval();
+    }
+    emit pausedChanged();
+}
+
+void ResourceMonitor::setGpuSamplingEnabled(bool enabled)
+{
+    if (m_gpuSamplingEnabled == enabled) {
+        return;
+    }
+    m_gpuSamplingEnabled = enabled;
+    if (!m_gpuSamplingEnabled) {
+        m_gpuPercent = 0;
+        m_gpuCounterStatus = ResourceSampleProvider::GpuCounterStatus::NotInitialized;
+        for (auto &entry : m_sessionSamples) {
+            entry.gpuPercent = 0;
+        }
+    }
+    if (m_active && !m_paused) {
+        requestRefresh();
+    }
+}
+
+void ResourceMonitor::setConsumerVisible(QObject *consumer, bool visible, const QString &sessionId)
 {
     if (!consumer) {
         return;
     }
-    if (visible && !m_visibleConsumers.contains(consumer)) {
-        m_visibleConsumers.insert(consumer, connect(consumer, &QObject::destroyed, this, [this](QObject *gone) {
-                                      m_visibleConsumers.remove(gone);
-                                      setActive(!m_visibleConsumers.isEmpty());
-                                  }));
-    } else if (!visible) {
-        disconnect(m_visibleConsumers.take(consumer));
+    const auto sessionNeedsRefresh = [this](const QString &id) {
+        if (id.isEmpty()) {
+            return true;
+        }
+        const auto found = m_sessionSamples.constFind(id);
+        if (found == m_sessionSamples.constEnd() || !found->valid || found->sampledAtMs <= 0) {
+            return true;
+        }
+        return ResourceSampleProvider::monotonicNowMs() - found->sampledAtMs >= effectiveIntervalMs();
+    };
+    bool needsRefresh = false;
+    if (visible) {
+        auto it = m_visibleConsumers.find(consumer);
+        if (it == m_visibleConsumers.end()) {
+            VisibleConsumer entry;
+            entry.sessionId = sessionId;
+            entry.destroyed = connect(consumer, &QObject::destroyed, this, [this](QObject *gone) {
+                m_visibleConsumers.remove(gone);
+                setActive(!m_visibleConsumers.isEmpty());
+            });
+            m_visibleConsumers.insert(consumer, std::move(entry));
+            needsRefresh = sessionNeedsRefresh(sessionId);
+        } else if (it->sessionId != sessionId) {
+            it->sessionId = sessionId;
+            needsRefresh = sessionNeedsRefresh(sessionId);
+        }
+    } else {
+        const auto it = m_visibleConsumers.find(consumer);
+        if (it != m_visibleConsumers.end()) {
+            disconnect(it->destroyed);
+            m_visibleConsumers.erase(it);
+        }
     }
+    const bool wasActive = m_active;
     setActive(!m_visibleConsumers.isEmpty());
+    if (wasActive && m_active && !m_paused && needsRefresh) {
+        requestRefresh();
+    }
 }
 
-void ResourceMonitor::setIdle(bool idle) {
+void ResourceMonitor::setIdle(bool idle)
+{
     if (m_idle == idle) {
         return;
     }
     m_idle = idle;
     emit idleChanged();
-    if (!m_idle && m_active) {
-        refresh();
+    if (!m_idle && m_active && !m_paused) {
+        requestRefresh();
     }
     applyEffectiveInterval();
 }
@@ -184,14 +295,42 @@ QVariantMap ResourceMonitor::sessionMetrics(const QString &sessionId) const {
     return metrics;
 }
 
-void ResourceMonitor::refresh() {
-    if (m_samplingInProgress || !m_targetSource || !m_sampleProvider) {
+void ResourceMonitor::requestRefresh()
+{
+    if (m_paused) {
+        return;
+    }
+    if (m_samplingInProgress) {
+        m_pendingRefresh = true;
+        return;
+    }
+    refresh();
+}
+
+void ResourceMonitor::refresh()
+{
+    if (m_paused || m_samplingInProgress || !m_targetSource || !m_sampleProvider) {
         return;
     }
     const qint64 elapsedMs = m_elapsed.restart();
     m_samplingInProgress = true;
+    const QSet<QString> filter = consumedSessionIds();
     QVector<ResourceSampleProvider::SessionTarget> targets = m_targetSource();
+    QSet<QString> liveIds;
+    liveIds.reserve(targets.size());
+    for (const ResourceSampleProvider::SessionTarget &target : std::as_const(targets)) {
+        liveIds.insert(target.id);
+    }
+    m_liveSessionIds = std::move(liveIds);
+    if (!filter.isEmpty()) {
+        targets.erase(std::remove_if(targets.begin(), targets.end(),
+                                     [&filter](const ResourceSampleProvider::SessionTarget &target) {
+                                         return !filter.contains(target.id);
+                                     }),
+                      targets.end());
+    }
     const auto previousSamples = m_sessionSamples;
+    const bool gpuSamplingEnabled = m_gpuSamplingEnabled;
     {
         std::lock_guard<std::mutex> lock(m_sampleLane->mutex);
         if (m_sampleLane->stop) {
@@ -201,6 +340,7 @@ void ResourceMonitor::refresh() {
         m_sampleLane->targets = std::move(targets);
         m_sampleLane->previousSessions = previousSamples;
         m_sampleLane->elapsedMs = elapsedMs;
+        m_sampleLane->gpuSamplingEnabled = gpuSamplingEnabled;
         m_sampleLane->hasRequest = true;
     }
     m_sampleLane->changed.notify_one();
@@ -220,10 +360,46 @@ void ResourceMonitor::handleSampleCompletion()
 
 void ResourceMonitor::applySample(const ResourceSampleProvider::Result &sample)
 {
-    m_sessionSamples = sample.sessions;
-    m_gpuCounterStatus = sample.gpuCounterStatus;
+    const qint64 nowMs = ResourceSampleProvider::monotonicNowMs();
+    for (auto it = m_sessionSamples.begin(); it != m_sessionSamples.end();) {
+        if (!m_liveSessionIds.contains(it.key())) {
+            it = m_sessionSamples.erase(it);
+        } else {
+            if (!m_gpuSamplingEnabled) {
+                it->gpuPercent = 0;
+            }
+            ++it;
+        }
+    }
+    for (auto it = sample.sessions.cbegin(); it != sample.sessions.cend(); ++it) {
+        if (!m_liveSessionIds.contains(it.key())) {
+            continue;
+        }
+        ResourceSampleProvider::SessionSample entry = it.value();
+        if (!m_gpuSamplingEnabled) {
+            entry.gpuPercent = 0;
+        }
+        if (entry.valid && entry.sampledAtMs == 0) {
+            entry.sampledAtMs = nowMs;
+        }
+        m_sessionSamples.insert(it.key(), std::move(entry));
+    }
     m_cpuPercent = sample.cpuPercent;
-    m_gpuPercent = sample.gpuPercent;
+    if (m_gpuSamplingEnabled) {
+        m_gpuCounterStatus = sample.gpuCounterStatus;
+        m_gpuPercent = sample.gpuPercent;
+    } else {
+        m_gpuCounterStatus = sample.gpuCounterStatus == ResourceSampleProvider::GpuCounterStatus::ProviderFailed
+            ? ResourceSampleProvider::GpuCounterStatus::ProviderFailed
+            : ResourceSampleProvider::GpuCounterStatus::NotInitialized;
+        m_gpuPercent = 0;
+    }
     m_samplingInProgress = false;
     emit metricsChanged();
+    if (m_pendingRefresh) {
+        m_pendingRefresh = false;
+        if (m_active && !m_paused) {
+            refresh();
+        }
+    }
 }

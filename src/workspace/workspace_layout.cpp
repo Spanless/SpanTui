@@ -135,14 +135,16 @@ bool WorkspaceLayout::applyCenterDrop(const QString &id, const QString &targetTi
 QVariantMap WorkspaceLayout::resolveCenterDrop(const QString &id, qreal x, qreal y, const QString &prevTargetTileId,
                                                int prevSlot, qreal originX, qreal originY, bool guardOriginBand) const
 {
+    const layout_tree::MinSizes mins = centerMinSizes();
     const qreal left = leftWidth();
-    const auto areaFor = [this, left](const LayoutNode &tree) { return centerAreaFor(tree).translated(-left, 0.0); };
+    const auto areaFor = [this, left, &mins](const LayoutNode &tree) {
+        return centerAreaFor(tree, mins).translated(-left, 0.0);
+    };
     const std::optional<QPointF> origin = std::isfinite(originX) && std::isfinite(originY)
         ? std::optional<QPointF>(QPointF(originX, originY))
         : std::nullopt;
-    const layout_tree::DropZone zone =
-        layout_tree::resolveDrop(m_center, centerMinSizes(), id, QPointF(x, y), centerArea(), areaFor, prevTargetTileId,
-                                 prevSlot, origin, guardOriginBand);
+    const layout_tree::DropZone zone = layout_tree::resolveDrop(
+        m_center, mins, id, QPointF(x, y), centerArea(), areaFor, prevTargetTileId, prevSlot, origin, guardOriginBand);
     return {
         {QStringLiteral("ok"), zone.ok},
         {QStringLiteral("overSource"), zone.overSource},
@@ -294,7 +296,7 @@ bool WorkspaceLayout::setRightPage(const QString &page)
         return true;
     }
     m_rightPage = page;
-    emit geometryChanged();
+    emit rightPageChanged();
     commitOrDeferGeometry();
     return true;
 }
@@ -409,6 +411,7 @@ bool WorkspaceLayout::restoreFromJson(const QString &json)
     ++m_tilesRevision;
     emit tilesChanged();
     emit geometryChanged();
+    emit rightPageChanged();
     emit focusedTileIdChanged();
     return true;
 }
@@ -585,9 +588,12 @@ QString WorkspaceLayout::insertNewTile(const Tile &tile)
 
 WorkspaceLayout::CenterDelta WorkspaceLayout::relayoutCenter()
 {
-    updateFloating();
-    const QRectF area = centerArea();
-    const layout_tree::Frame frame = layout_tree::layoutFrame(m_center, area, centerMinSizes());
+    const layout_tree::MinSizes mins = m_center.isEmpty() ? layout_tree::MinSizes{} : centerMinSizes();
+    m_centerMinWidth = centerMinWidthFor(m_center, mins);
+    updateFloating(m_centerMinWidth);
+    const SidePlan sides = sideWidths(m_centerMinWidth, m_leftFloating, m_rightFloating);
+    const QRectF area(0.0, 0.0, std::max(0, m_windowInnerWidth - sides.left - sides.right), m_centerHeight);
+    const layout_tree::Frame frame = layout_tree::layoutFrame(m_center, area, mins);
     CenterDelta delta;
     const bool areaChanged = area != m_cellArea;
     for (auto it = frame.cells.cbegin(); it != frame.cells.cend(); ++it) {
@@ -640,6 +646,7 @@ bool WorkspaceLayout::refreshCenter()
 layout_tree::MinSizes WorkspaceLayout::centerMinSizes() const
 {
     layout_tree::MinSizes mins;
+    mins.reserve(m_tiles.size());
     for (const Tile &tile : m_tiles) {
         if (tile.inCenter()) {
             mins.insert(tile.id, layout_tree::minSizeForKind(tile.kind));
@@ -648,14 +655,14 @@ layout_tree::MinSizes WorkspaceLayout::centerMinSizes() const
     return mins;
 }
 
-int WorkspaceLayout::centerMinWidthFor(const LayoutNode &tree) const
+int WorkspaceLayout::centerMinWidthFor(const LayoutNode &tree, const layout_tree::MinSizes &mins) const
 {
-    return std::max(kMinCenterWidth, int(std::ceil(layout_tree::minSize(tree, centerMinSizes()).width())));
+    return std::max(kMinCenterWidth, int(std::ceil(layout_tree::minSize(tree, mins).width())));
 }
 
-QRectF WorkspaceLayout::centerAreaFor(const LayoutNode &tree) const
+QRectF WorkspaceLayout::centerAreaFor(const LayoutNode &tree, const layout_tree::MinSizes &mins) const
 {
-    const SidePlan plan = planSides(centerMinWidthFor(tree));
+    const SidePlan plan = planSides(centerMinWidthFor(tree, mins));
     return QRectF(plan.left, 0.0, std::max(0, m_windowInnerWidth - plan.left - plan.right), m_centerHeight);
 }
 
@@ -672,7 +679,8 @@ void WorkspaceLayout::notifyTilesChanged()
 
 int WorkspaceLayout::centerPixelWidth() const
 {
-    return std::max(0, m_windowInnerWidth - leftWidth() - rightWidth());
+    const SidePlan sides = sideWidths(centerMinWidth(), m_leftFloating, m_rightFloating);
+    return std::max(0, m_windowInnerWidth - sides.left - sides.right);
 }
 
 namespace {
@@ -686,7 +694,7 @@ bool hasLeftZoneTile(const QVector<Tile> &tiles)
 
 int WorkspaceLayout::centerMinWidth() const
 {
-    return centerMinWidthFor(m_center);
+    return m_centerMinWidth;
 }
 
 WorkspaceLayout::SidePlan WorkspaceLayout::planSides(int centerMin) const
@@ -734,9 +742,9 @@ WorkspaceLayout::SidePlan WorkspaceLayout::sideWidths(int centerMin, bool leftFl
     return plan;
 }
 
-bool WorkspaceLayout::updateFloating()
+bool WorkspaceLayout::updateFloating(int centerMin)
 {
-    const SidePlan sides = planSides(centerMinWidth());
+    const SidePlan sides = planSides(centerMin);
     const bool changed = sides.leftFloats != m_leftFloating || sides.rightFloats != m_rightFloating;
     m_leftFloating = sides.leftFloats;
     m_rightFloating = sides.rightFloats;
@@ -781,7 +789,8 @@ void WorkspaceLayout::resetToDefault()
     m_rightPage = QStringLiteral("files");
     m_viewportTransactionActive = false;
     m_viewportCommitPending = false;
-    updateFloating();
+    m_centerMinWidth = kMinCenterWidth;
+    updateFloating(m_centerMinWidth);
     captureCommittedGeometry();
     m_focusedTileId = projects.id;
     endResetModel();
@@ -790,6 +799,7 @@ void WorkspaceLayout::resetToDefault()
     }
     emit tilesChanged();
     emit geometryChanged();
+    emit rightPageChanged();
     emit focusedTileIdChanged();
 }
 

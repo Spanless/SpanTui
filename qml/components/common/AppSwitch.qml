@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import SpanTui
 
@@ -95,8 +97,8 @@ Item {
         onClicked: root.toggled(!root.checked)
     }
 
-    Tip {
+    HoverTip {
+        shown: hoverArea.containsMouse
         text: root.tip
-        visible: root.tip.length > 0 && hoverArea.containsMouse
     }
 }

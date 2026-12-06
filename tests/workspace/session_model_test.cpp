@@ -33,6 +33,8 @@ private slots:
     void serializeLoadRoundTrip();
     void commandLineIsTransient();
     void remoteScopesStayOpaque();
+    void projectLookupsMatchPathVariants();
+    void doesNotNegativeCacheMissingProjectPath();
 
 private:
     QTemporaryDir m_projectA;
@@ -193,6 +195,62 @@ void SessionModelTest::remoteScopesStayOpaque()
     restored.load({remoteOnly});
     QCOMPARE(restored.projectPathForSession(restored.sessionIdAt(0)), QStringLiteral("remote:h1"));
     QCOMPARE(role(restored, 0, SessionModel::CwdRole).toString(), QDir::homePath());
+}
+
+void SessionModelTest::projectLookupsMatchPathVariants()
+{
+    SessionModel model;
+    const QString a1 = model.addSession(QStringLiteral("alpha"), m_projectA.path());
+    model.addSession(QStringLiteral("beta"), m_projectB.path());
+
+    const QString canonicalA = canonical(m_projectA.path());
+    const QString nativeA = QDir::toNativeSeparators(m_projectA.path());
+    const QString dottedA = m_projectA.path() + QStringLiteral("/.");
+
+    QCOMPARE(model.countForProject(canonicalA), 1);
+    QCOMPARE(model.countForProject(nativeA), 1);
+    QCOMPARE(model.countForProject(dottedA), 1);
+    QCOMPARE(model.activeIndexForProject(nativeA), 0);
+    QCOMPARE(model.activeIndexForProject(dottedA), 0);
+
+    const QVariantList fromDotted = model.sessionsForProject(dottedA);
+    QCOMPARE(fromDotted.size(), 1);
+    QCOMPARE(fromDotted.at(0).toMap().value(QStringLiteral("sessionId")).toString(), a1);
+
+    const QString latePath = m_projectA.path() + QStringLiteral("/late-project");
+    QCOMPARE(model.countForProject(latePath), 0);
+    QVERIFY(model.sessionsForProject(latePath).isEmpty());
+
+    QVERIFY(QDir().mkpath(latePath));
+    const QString lateSession = model.addSession(QStringLiteral("late"), latePath);
+    QCOMPARE(model.countForProject(latePath), 1);
+    QCOMPARE(model.countForProject(canonical(latePath)), 1);
+    const QVariantList lateSessions = model.sessionsForProject(latePath);
+    QCOMPARE(lateSessions.size(), 1);
+    QCOMPARE(lateSessions.at(0).toMap().value(QStringLiteral("sessionId")).toString(), lateSession);
+}
+
+void SessionModelTest::doesNotNegativeCacheMissingProjectPath()
+{
+    SessionModel model;
+    model.addSession(QStringLiteral("base"), m_projectA.path());
+
+    const QString realLate = m_projectA.path() + QStringLiteral("/MixedCase-Late");
+    const QString variantLate = m_projectA.path() + QStringLiteral("/mixedcase-late");
+    QCOMPARE(model.countForProject(variantLate), 0);
+    QCOMPARE(model.activeIndexForProject(variantLate), -1);
+    QVERIFY(model.sessionsForProject(variantLate).isEmpty());
+
+    QVERIFY(QDir().mkpath(realLate));
+    const QString lateSession = model.addSession(QStringLiteral("late"), realLate);
+    QCOMPARE(model.countForProject(realLate), 1);
+    if (canonical(variantLate) == canonical(realLate)) {
+        QCOMPARE(model.countForProject(variantLate), 1);
+        QCOMPARE(model.activeIndexForProject(variantLate), model.indexForSessionId(lateSession));
+        const QVariantList found = model.sessionsForProject(variantLate);
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found.at(0).toMap().value(QStringLiteral("sessionId")).toString(), lateSession);
+    }
 }
 
 namespace spantui::test {

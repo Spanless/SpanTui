@@ -15,6 +15,8 @@ from devtool.platform.base import PlatformStrategy
 FULL_SUITE_PATTERNS: Tuple[str, ...] = (
     "src/core/*",
     "src/platform/*",
+    "src/graphics/*",
+    "shaders/*",
     "CMakeLists.txt",
     "*/CMakeLists.txt",
     "dev.py",
@@ -51,7 +53,7 @@ TEST_ROUTES: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
     (("src/git/*", "tests/git/*"), (r"^git_unit_test$", r"^git_smoke_test$")),
     (("src/remote/*", "tests/remote/*"), (r"^remote_unit_test$", r"^remote_security_win_test$")),
     (
-        ("src/terminal/*", "tests/terminal/*", "shaders/*"),
+        ("src/terminal/*", "tests/terminal/*"),
         (r"^terminal_unit_test$", r"^terminal_session_test$", r"^win_conpty_process_test$", r"^mac_pty_process_test$"),
     ),
     (("tests/core/*",), (r"^core_unit_tests$",)),

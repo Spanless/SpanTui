@@ -40,6 +40,7 @@ private:
     QString m_databasePath;
     FileTreeModel *m_fileTree = nullptr;
     GitRepositoryService *m_gitRepository = nullptr;
+    bool m_foreground = true;
     bool m_gitEnabled = false;
     QHash<QString, QPointer<DocumentManager>> m_editors;
 };

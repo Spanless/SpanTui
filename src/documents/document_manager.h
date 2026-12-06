@@ -3,14 +3,20 @@
 #include "core/operation_outcome.h"
 
 #include <QAbstractListModel>
+#include <QElapsedTimer>
 #include <QFileSystemWatcher>
+#include <QFuture>
 #include <QHash>
+#include <QMetaObject>
+#include <QPointer>
 #include <QSet>
 #include <QTimer>
 #include <QUrl>
 
 #include <functional>
 #include <optional>
+
+class EditorController;
 
 // Not final: qml_types.h derives from this for QML registration.
 class DocumentManager : public QAbstractListModel {
@@ -101,6 +107,9 @@ public:
     Q_INVOKABLE void activate(int index);
     Q_INVOKABLE void setDocumentCursor(int index, int position);
     Q_INVOKABLE void setDocumentText(int index, const QString &text, int cursorPosition = -1);
+    Q_INVOKABLE void bindEditor(int index, EditorController *editor);
+    Q_INVOKABLE void unbindEditor(EditorController *editor);
+    Q_INVOKABLE void syncBoundEditor(EditorController *editor);
     Q_INVOKABLE bool saveDocument(int index);
     Q_INVOKABLE bool saveActiveDocument();
     Q_INVOKABLE void keepLocalChanges(int index);
@@ -132,8 +141,15 @@ signals:
     void progressFinished(span::core::OperationOutcome outcome,
                           const QString &detail);
     void documentActivated();
+    void saveFinished(int index, bool ok);
+    void reloadFinished(int index, bool ok);
 
 private:
+    enum class LoadState : quint8 {
+        Ready,
+        LoadingInitial,
+    };
+
     struct Document {
         qulonglong id = 0;
         QString path;
@@ -143,6 +159,7 @@ private:
         QString pendingExternalText;
         int cursor = 0;
         qint64 diskMtime = 0;
+        qint64 diskSize = -1;
         qint64 pendingExternalMtime = 0;
         int contentRevision = 0;
         bool markdown = false;
@@ -154,6 +171,17 @@ private:
         bool pendingExternalBom = false;
         bool pendingExternalCrlf = false;
         bool isDiff = false;
+        LoadState loadState = LoadState::Ready;
+        bool editorTextDirty = false;
+        bool persistDirty = false;
+        bool saveInFlight = false;
+        bool pendingSave = false;
+        bool pendingReload = false;
+        bool suppressedExternalChange = false;
+        quint64 saveGeneration = 0;
+        quint64 inFlightSaveGeneration = 0;
+        quint64 reloadGeneration = 0;
+        QElapsedTimer lastSelfSaveTimer;
         QString diffScope;
         QString diffCommit;
         QString diffFilePath;
@@ -166,8 +194,16 @@ private:
         QString text;
         QString error;
         qint64 mtime = 0;
+        qint64 size = -1;
         bool bom = false;
         bool crlf = false;
+    };
+
+    struct WriteResult {
+        bool ok = false;
+        QString error;
+        qint64 mtime = 0;
+        qint64 size = -1;
     };
 
     static void normalizeLineEndings(QString &text);
@@ -179,17 +215,27 @@ private:
     static bool isSafeCommitId(const QString &hash);
     QString resolvedGitStatus(const Document &document) const;
     static ReadResult readTextFile(const QString &path);
+    static WriteResult writeTextFile(const QString &path, const QString &text, bool utf8Bom, bool crlf);
     int indexForPath(const QString &path) const;
+    int rowForDocumentId(qulonglong id) const;
     Document *activeDocument();
     const Document *activeDocument() const;
+    void materializeBoundEditorText(int index = -1);
+    void flushPendingSavesSync();
+    void syncBoundEditorAfterDiskRead(int row);
+    void handleBoundEditorMutated(int cursorOffset);
+    void handleBoundEditorCursorChanged();
     void notifyDocument(int index, const QVector<int> &roles = {});
-    void schedulePersist();
+    void schedulePersist(bool cursorOnly = false);
     void watchPath(const QString &path);
+    void unwatchPath(const QString &path);
     void rewatchPath(const QString &path);
-    void handleExternalChange(const QString &path);
+    void applyPendingOpenLocation(Document &document);
+    void handleExternalChange(const QString &path, bool fromWatcher = false);
     void applyExternalRead(const QString &path, const ReadResult &read);
     void readDocumentAsync(qulonglong documentId, const QString &path, const QString &title,
-                           std::function<void(int row, const ReadResult &read)> apply);
+                           std::function<void(int row, const ReadResult &read)> apply,
+                           bool cancelOnExternalChange = true);
     void restore();
 
     QVector<Document> m_documents;
@@ -197,12 +243,23 @@ private:
     int m_activeIndex = -1;
     QString m_connectionName;
     QFileSystemWatcher m_watcher;
+    QSet<QString> m_watchedPaths;
     QTimer m_persistTimer;
+    bool m_persistStructuralPending = false;
+    bool m_tabsPruneNeeded = false;
     QHash<QString, quint64> m_externalChangeGenerations;
     QHash<QString, QPair<int, int>> m_pendingOpenLocations;
     QString m_ownerProjectPath = QStringLiteral("");
     QString m_ownerTileId = QStringLiteral("");
     QSet<qulonglong> m_loadingDocumentIds;
+    QPointer<EditorController> m_boundEditor;
+    qulonglong m_boundDocumentId = 0;
+    quint64 m_bindingEpoch = 0;
+    bool m_syncingBoundEditor = false;
+    QMetaObject::Connection m_boundMutatedConn;
+    QMetaObject::Connection m_boundCursorConn;
+    QHash<quint64, QFuture<WriteResult>> m_pendingWrites;
+    quint64 m_nextWriteToken = 1;
     GitStatusResolver m_gitStatusResolver;
     DiffGitStatusResolver m_diffGitStatusResolver;
     int m_progressDepth = 0;

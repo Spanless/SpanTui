@@ -1,15 +1,49 @@
 #include "terminal/core/terminal_color.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <initializer_list>
 
 namespace span::terminal {
 namespace {
 
-qreal linearChannel(qreal channel) {
-    return channel <= 0.04045 ? channel / 12.92
-                              : std::pow((channel + 0.055) / 1.055, 2.4);
+constexpr int kChannelLutSize = 256;
+constexpr quint32 kChannel16Factor = 257u;
+constexpr qreal kLinearThreshold = 0.04045;
+constexpr qreal kLinearLowDivisor = 12.92;
+constexpr qreal kLinearOffset = 0.055;
+constexpr qreal kLinearDivisor = 1.055;
+constexpr qreal kLinearExponent = 2.4;
+constexpr qreal kLuminanceRed = 0.2126;
+constexpr qreal kLuminanceGreen = 0.7152;
+constexpr qreal kLuminanceBlue = 0.0722;
+constexpr qreal kContrastOffset = 0.05;
+constexpr int kContrastSearchSteps = 14;
+
+qreal linearChannel(qreal channel)
+{
+    return channel <= kLinearThreshold ? channel / kLinearLowDivisor
+                                       : std::pow((channel + kLinearOffset) / kLinearDivisor, kLinearExponent);
+}
+
+const std::array<qreal, kChannelLutSize> &linearChannelLut()
+{
+    static const std::array<qreal, kChannelLutSize> lut = [] {
+        std::array<qreal, kChannelLutSize> table{};
+        for (int channel = 0; channel < kChannelLutSize; ++channel) {
+            table[size_t(channel)] = linearChannel(QColor::fromRgb(channel, 0, 0).redF());
+        }
+        return table;
+    }();
+    return lut;
+}
+
+qreal contrastFromLuminance(qreal first, qreal second)
+{
+    const qreal lighter = std::max(first, second);
+    const qreal darker = std::min(first, second);
+    return (lighter + kContrastOffset) / (darker + kContrastOffset);
 }
 
 QColor mixRgb(const QColor &from, const QColor &to, qreal amount) {
@@ -31,19 +65,27 @@ QVector<QColor> paletteFromHex(std::initializer_list<const char *> hexes) {
 
 } // namespace
 
-qreal relativeLuminance(const QColor &color) {
+qreal relativeLuminance(const QColor &color)
+{
     if (!color.isValid()) {
         return 0.0;
     }
-    const QColor rgb = color.toRgb();
-    return 0.2126 * linearChannel(rgb.redF()) + 0.7152 * linearChannel(rgb.greenF())
-           + 0.0722 * linearChannel(rgb.blueF());
+    const QColor rgb = color.spec() == QColor::Rgb ? color : color.toRgb();
+    const QRgba64 c = rgb.rgba64();
+    const quint32 r8 = c.red() >> 8;
+    const quint32 g8 = c.green() >> 8;
+    const quint32 b8 = c.blue() >> 8;
+    if (c.red() == r8 * kChannel16Factor && c.green() == g8 * kChannel16Factor && c.blue() == b8 * kChannel16Factor) {
+        const auto &lut = linearChannelLut();
+        return kLuminanceRed * lut[r8] + kLuminanceGreen * lut[g8] + kLuminanceBlue * lut[b8];
+    }
+    return kLuminanceRed * linearChannel(rgb.redF()) + kLuminanceGreen * linearChannel(rgb.greenF())
+        + kLuminanceBlue * linearChannel(rgb.blueF());
 }
 
-qreal contrastRatio(const QColor &first, const QColor &second) {
-    const qreal lighter = std::max(relativeLuminance(first), relativeLuminance(second));
-    const qreal darker = std::min(relativeLuminance(first), relativeLuminance(second));
-    return (lighter + 0.05) / (darker + 0.05);
+qreal contrastRatio(const QColor &first, const QColor &second)
+{
+    return contrastFromLuminance(relativeLuminance(first), relativeLuminance(second));
 }
 
 bool isLightSurface(const QColor &background) {
@@ -57,32 +99,34 @@ QString colorFgBg(const QColor &foreground, const QColor &background) {
                                       : QStringLiteral("15;0");
 }
 
-QColor ensureMinimumContrast(const QColor &foreground,
-                             const QColor &background,
-                             qreal minimumRatio) {
-    if (!foreground.isValid() || foreground.alpha() <= 0 || !background.isValid()
-        || background.alpha() <= 0 || minimumRatio <= 1.0) {
+QColor ensureMinimumContrast(const QColor &foreground, const QColor &background, qreal minimumRatio)
+{
+    if (!foreground.isValid() || foreground.alpha() <= 0 || !background.isValid() || background.alpha() <= 0
+        || minimumRatio <= 1.0) {
         return foreground;
     }
-    if (contrastRatio(foreground, background) >= minimumRatio) {
+    const qreal backgroundLuminance = relativeLuminance(background);
+    if (contrastFromLuminance(relativeLuminance(foreground), backgroundLuminance) >= minimumRatio) {
         return foreground;
     }
 
     const QColor black = QColor::fromRgb(0, 0, 0, foreground.alpha());
     const QColor white = QColor::fromRgb(255, 255, 255, foreground.alpha());
-    const bool towardBlack = contrastRatio(black, background) >= contrastRatio(white, background);
+    const bool towardBlack =
+        contrastFromLuminance(0.0, backgroundLuminance) >= contrastFromLuminance(1.0, backgroundLuminance);
     const QColor target = towardBlack ? black : white;
-    if (contrastRatio(target, background) < minimumRatio) {
+    const qreal targetLuminance = towardBlack ? 0.0 : 1.0;
+    if (contrastFromLuminance(targetLuminance, backgroundLuminance) < minimumRatio) {
         return target;
     }
 
     qreal low = 0.0;
     qreal high = 1.0;
     QColor best = target;
-    for (int step = 0; step < 14; ++step) {
+    for (int step = 0; step < kContrastSearchSteps; ++step) {
         const qreal mid = (low + high) * 0.5;
         const QColor candidate = mixRgb(foreground, target, mid);
-        if (contrastRatio(candidate, background) >= minimumRatio) {
+        if (contrastFromLuminance(relativeLuminance(candidate), backgroundLuminance) >= minimumRatio) {
             best = candidate;
             high = mid;
         } else {

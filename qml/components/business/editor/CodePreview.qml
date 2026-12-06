@@ -16,10 +16,12 @@ Item {
     property bool searchVisible: false
     property bool gotoVisible: false
     property bool baseRequestPending: true
+    property bool baseLoaded: false
+    property string loadedBaseHeadKey: ""
+    property bool loadedBaseIgnored: false
     property int loadedDocumentIndex: -1
     property string loadedFilePath: ""
     property int loadedRevision: -1
-    property bool syncingFromManager: false
 
     readonly property string filePath: manager ? manager.pathAt(documentIndex) : ""
     readonly property string displayPath: manager && documentIndex >= 0
@@ -69,42 +71,80 @@ Item {
         searchBar.focusGoto()
     }
 
+    function currentHeadKey(): string {
+        if (!repository || !repository.available)
+            return ""
+        const headHash = repository.history && repository.history.count > 0
+            ? String(repository.history.itemAt(0).hash || "")
+            : ""
+        return repository.repositoryRoot + "|" + repository.currentBranch + "|" + headHash
+    }
+
     function requestBase(): void {
         if (baseRequestPending && repository && repository.available
                 && filePath.length > 0) {
             baseRequestPending = false
-            if (manager && manager.gitStatusAt(documentIndex) === "ignored")
+            if (manager && manager.gitStatusAt(documentIndex) === "ignored") {
+                loadedBaseIgnored = true
+                baseLoaded = false
                 editorController.clearBaseContent()
-            else
+            } else {
+                loadedBaseIgnored = false
+                loadedBaseHeadKey = currentHeadKey()
                 repository.requestBaseContent(filePath)
+            }
         }
+    }
+
+    function maybeRefreshBase(): void {
+        if (!manager || documentIndex < 0 || filePath.length === 0)
+            return
+        const ignored = manager.gitStatusAt(documentIndex) === "ignored"
+        if (ignored) {
+            if (!loadedBaseIgnored || baseLoaded) {
+                loadedBaseIgnored = true
+                baseLoaded = false
+                baseRequestPending = false
+                editorController.clearBaseContent()
+            }
+            return
+        }
+        const headKey = currentHeadKey()
+        if (baseLoaded && !loadedBaseIgnored && headKey === loadedBaseHeadKey)
+            return
+        loadedBaseIgnored = false
+        baseRequestPending = true
+        Qt.callLater(root.requestBase)
     }
 
     function syncFromDocument(forceReload: bool): void {
         if (!manager || documentIndex < 0) {
+            if (manager)
+                manager.unbindEditor(editorController)
             loadedDocumentIndex = -1
             loadedFilePath = ""
             loadedRevision = -1
+            baseLoaded = false
+            loadedBaseHeadKey = ""
+            loadedBaseIgnored = false
             editorController.clearDocument()
             return
         }
         const rev = manager.contentRevisionAt(documentIndex)
         const path = manager.pathAt(documentIndex)
-        if (!forceReload && loadedDocumentIndex === documentIndex
-                && loadedFilePath === path && loadedRevision === rev) {
+        if (!forceReload && loadedFilePath === path && loadedRevision === rev) {
+            loadedDocumentIndex = documentIndex
             return
         }
-        syncingFromManager = true
         loadedDocumentIndex = documentIndex
         loadedFilePath = path
         loadedRevision = rev
+        baseLoaded = false
+        loadedBaseHeadKey = ""
+        loadedBaseIgnored = false
         editorController.clearBaseContent()
-        const value = manager.textAt(documentIndex)
-        editorController.setText(value)
-        const initialCursor = manager.cursorAt(documentIndex)
-        editorController.setCursorOffset(initialCursor, false)
+        manager.bindEditor(documentIndex, editorController)
         codeViewport.viewportItem.contentX = 0
-        syncingFromManager = false
 
         baseRequestPending = true
         requestBase()
@@ -116,7 +156,15 @@ Item {
     onFilePathChanged: Qt.callLater(function() { syncFromDocument(false) })
     onDocumentIndexChanged: Qt.callLater(function() { syncFromDocument(false) })
     onContentRevisionChanged: Qt.callLater(function() { syncFromDocument(false) })
+    onDocumentActiveChanged: {
+        if (!documentActive && manager)
+            manager.syncBoundEditor(editorController)
+    }
     Component.onCompleted: Qt.callLater(function() { syncFromDocument(true) })
+    Component.onDestruction: {
+        if (root.manager)
+            root.manager.unbindEditor(editorController)
+    }
 
     Connections {
         target: root.manager
@@ -129,33 +177,34 @@ Item {
     }
     Connections {
         target: repository
-        function onBaseContentReady(path, text, existsInHead): void {
+        function onBaseContentReady(path: string, text: string, existsInHead: bool): void {
             if (path === root.filePath && !(root.manager
-                    && root.manager.gitStatusAt(root.documentIndex) === "ignored"))
+                    && root.manager.gitStatusAt(root.documentIndex) === "ignored")) {
+                root.baseLoaded = true
                 editorController.setBaseContent(text, existsInHead)
+            }
+        }
+        function onRepositoryChanged(): void {
+            root.maybeRefreshBase()
         }
         function onStatusMapChanged(): void {
-            root.baseRequestPending = true
-            Qt.callLater(root.requestBase)
+            root.maybeRefreshBase()
         }
         function onBusyChanged(): void {
             if (root.baseRequestPending)
                 Qt.callLater(root.requestBase)
         }
     }
+    Connections {
+        target: repository ? repository.history : null
+        function onModelReset(): void { root.maybeRefreshBase() }
+        function onRowsInserted(): void { root.maybeRefreshBase() }
+        function onRowsRemoved(): void { root.maybeRefreshBase() }
+        function onDataChanged(): void { root.maybeRefreshBase() }
+    }
 
     EditorController {
         id: editorController
-        onContentEdited: (text, cursorOffset) => {
-            if (root.syncingFromManager || !root.manager || root.documentIndex < 0)
-                return
-            root.manager.setDocumentText(root.documentIndex, text, cursorOffset)
-        }
-        onCursorInfoChanged: {
-            if (root.syncingFromManager || !root.manager || root.documentIndex < 0)
-                return
-            root.manager.setDocumentCursor(root.documentIndex, editorController.cursorOffset)
-        }
     }
 
     CodeViewport {

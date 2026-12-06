@@ -79,9 +79,11 @@ private:
     };
 
     static QString displayName(const QString &storedName);
-    static QString normalizePath(const QString &path);
+    static QString resolvePath(const QString &path);
+    QString normalizedPath(const QString &path) const;
+    void rememberNormalizedPath(const QString &raw, const QString &resolved) const;
     int indexForId(const QString &id) const;
-    int firstIndexForProject(const QString &projectPath) const;
+    int firstIndexForProject(const QString &normalizedProjectPath) const;
     QString insertSession(const QString &name, const QString &cwd, const QString &projectPath,
                           const QString &initialCommandLine, const QString &shellProfile = QString());
     void rememberActiveForProject(int row);
@@ -89,5 +91,6 @@ private:
 
     QVector<Session> m_sessions;
     QHash<QString, QString> m_lastActiveIdByProject;
+    mutable QHash<QString, QString> m_normalizedPathCache;
     int m_activeIndex = -1;
 };

@@ -1,5 +1,8 @@
 #include "terminal/api/terminal_process.h"
 #include "terminal/api/terminal_session.h"
+#include "terminal/render/terminal_font_set.h"
+#include "terminal/render/terminal_glyph_atlas.h"
+#include "terminal/render/terminal_scene_graph.h"
 #include "terminal/render/terminal_view.h"
 
 #include <QClipboard>
@@ -13,6 +16,8 @@
 #include <QList>
 #include <QMouseEvent>
 #include <QQuickWindow>
+#include <QSGGeometryNode>
+#include <QSGVertexColorMaterial>
 #include <QSemaphore>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -30,9 +35,10 @@ namespace {
 class FakeTerminalProcess final : public TerminalProcess {
 public:
     explicit FakeTerminalProcess(std::shared_ptr<QSemaphore> startGate = {},
-                                 std::shared_ptr<QSemaphore> finishedGate = {})
+                                 std::shared_ptr<QSemaphore> finishedGate = {}, bool nonBlockingOutput = false)
         : m_startGate(std::move(startGate)),
-          m_finishedGate(std::move(finishedGate))
+          m_finishedGate(std::move(finishedGate)),
+          m_nonBlockingOutput(nonBlockingOutput)
     {}
 
     bool start(const StartOptions &options,
@@ -114,6 +120,17 @@ public:
         if (output) output(bytes, true);
     }
 
+    bool prefersNonBlockingOutput() const override { return m_nonBlockingOutput; }
+    void setReadPaused(bool paused) override
+    {
+        const bool previous = m_readPaused.exchange(paused, std::memory_order_acq_rel);
+        if (paused && !previous) m_pauseCount.fetch_add(1, std::memory_order_acq_rel);
+        if (!paused && previous) m_resumeCount.fetch_add(1, std::memory_order_acq_rel);
+    }
+    bool readPaused() const { return m_readPaused.load(std::memory_order_acquire); }
+    int pauseCount() const { return m_pauseCount.load(std::memory_order_acquire); }
+    int resumeCount() const { return m_resumeCount.load(std::memory_order_acquire); }
+
     void stop() override { m_running.store(false, std::memory_order_release); }
     bool isRunning() const override { return m_running.load(std::memory_order_acquire); }
     qsizetype pendingWriteBytes() const override { return 0; }
@@ -126,7 +143,11 @@ private:
     ExitCallback m_exit;
     std::shared_ptr<QSemaphore> m_startGate;
     std::shared_ptr<QSemaphore> m_finishedGate;
+    bool m_nonBlockingOutput = false;
     std::atomic_bool m_running{false};
+    std::atomic_bool m_readPaused{false};
+    std::atomic_int m_pauseCount{0};
+    std::atomic_int m_resumeCount{0};
     int m_startColumns = 0;
     int m_startRows = 0;
     QList<QSize> m_resizes;
@@ -233,6 +254,11 @@ private slots:
     void plainCtrlCInterruptsOrCopiesSelection();
     void switchesViewWithoutReusingPreviousSessionFrame();
     void keepsPreeditLocalAcrossPartialCommit();
+    void linkAtCellDetectsPlainUrlsWithDelimitersAndPunctuation();
+    void nonBlockingProcessPausesAndResumesReadsAcrossBackpressure();
+    void glyphCacheFastPathsRasterizeAsciiCodepointsAndGraphemes();
+    void sceneGraphDetachesEmptyHighlightNodesAndReattachesOnSelection();
+    void mouseUngrabCancelsActiveSelectionGesture();
 };
 
 #ifdef Q_OS_WIN
@@ -514,6 +540,246 @@ void TerminalSessionTest::keepsPreeditLocalAcrossPartialCommit()
     QTRY_COMPARE_WITH_TIMEOUT(process->allWritten(), QStringLiteral("中文").toUtf8(), 2000);
     view.setParentItem(nullptr);
     session.stop();
+}
+
+void TerminalSessionTest::linkAtCellDetectsPlainUrlsWithDelimitersAndPunctuation()
+{
+    std::atomic<FakeTerminalProcess *> fake{nullptr};
+    TerminalSession session(QStringLiteral("plain-urls"), QDir::tempPath(),
+                            {{QStringLiteral("columns"), 80}, {QStringLiteral("rows"), 12}}, nullptr,
+                            [&fake]() -> std::unique_ptr<TerminalProcess> {
+                                auto process = std::make_unique<FakeTerminalProcess>();
+                                fake.store(process.get(), std::memory_order_release);
+                                return process;
+                            });
+    FrameConsumer consumer(session);
+    QVERIFY(session.start());
+    QTRY_VERIFY_WITH_TIMEOUT(session.running(), 2000);
+
+    fake.load(std::memory_order_acquire)
+        ->emitOutput("see (https://span.test/doc). <http://span.test/a> foohttps://span.test/no\r\n");
+    QVERIFY(waitForChildOutput(session, QStringLiteral("foohttps://span.test/no"), 2000));
+
+    TerminalView view;
+    view.setSize(QSizeF(800, 400));
+    view.setSession(&session);
+    QCOMPARE(view.linkAtCell(0, 0), QString());
+    QCOMPARE(view.linkAtCell(0, 3), QString());
+    QCOMPARE(view.linkAtCell(0, 4), QString());
+    QCOMPARE(view.linkAtCell(0, 5), QStringLiteral("https://span.test/doc"));
+    QCOMPARE(view.linkAtCell(0, 25), QStringLiteral("https://span.test/doc"));
+    QCOMPARE(view.linkAtCell(0, 26), QString());
+    QCOMPARE(view.linkAtCell(0, 27), QString());
+    QCOMPARE(view.linkAtCell(0, 29), QString());
+    QCOMPARE(view.linkAtCell(0, 30), QStringLiteral("http://span.test/a"));
+    QCOMPARE(view.linkAtCell(0, 47), QStringLiteral("http://span.test/a"));
+    QCOMPARE(view.linkAtCell(0, 48), QString());
+    QCOMPARE(view.linkAtCell(0, 55), QString());
+    session.stop();
+}
+
+void TerminalSessionTest::nonBlockingProcessPausesAndResumesReadsAcrossBackpressure()
+{
+    std::atomic<FakeTerminalProcess *> fake{nullptr};
+    TerminalSession session(QStringLiteral("nonblocking-backpressure"), QDir::tempPath(),
+                            {{QStringLiteral("columns"), 80}, {QStringLiteral("rows"), 12}}, nullptr,
+                            [&fake]() -> std::unique_ptr<TerminalProcess> {
+                                auto process = std::make_unique<FakeTerminalProcess>(nullptr, nullptr, true);
+                                fake.store(process.get(), std::memory_order_release);
+                                return process;
+                            });
+    FrameConsumer consumer(session);
+    QVERIFY(session.start());
+    QTRY_VERIFY_WITH_TIMEOUT(session.running(), 2000);
+
+    FakeTerminalProcess *process = fake.load(std::memory_order_acquire);
+    QVERIFY(process != nullptr);
+    QByteArray burst(kOutputQueueMaximumBytes + 4096, 'x');
+    burst.append("\r\nBACKPRESSURE_TAIL\r\n");
+    process->emitOutput(burst);
+
+    QVERIFY(process->pauseCount() >= 1);
+    QTRY_VERIFY_WITH_TIMEOUT(!process->readPaused() && process->resumeCount() >= 1, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(session.pendingOutputBytes(), qsizetype(0), 5000);
+    QVERIFY(waitForChildOutput(session, QStringLiteral("BACKPRESSURE_TAIL"), 3000));
+    session.stop();
+}
+
+void TerminalSessionTest::glyphCacheFastPathsRasterizeAsciiCodepointsAndGraphemes()
+{
+    TerminalFontSet fonts;
+    fonts.setFont(TerminalFontSet::safeFixedFont(14));
+    TerminalGlyphCache cache;
+    cache.setFonts(fonts);
+
+    Line line;
+    line.cells.resize(6);
+    line.cells[0].setCodepoint('A');
+    line.cells[1].setCodepoint('B');
+    line.cells[1].style.setBold(true);
+    line.cells[2].setCodepoint('C');
+    line.cells[2].style.setItalic(true);
+    line.cells[3].setCodepoint(0x00E9);
+    line.cells[4].setCodepoint(0x4E2D);
+    line.cells[4].setWidth(2);
+    line.cells[5].setGraphemeIndex(line.internGrapheme(QStringLiteral("e\u0301")));
+
+    // Exceed 32 unique misses across two rows so preload exercises parallel outline SDF helpers.
+    Line burst;
+    burst.cells.resize(36);
+    for (int i = 0; i < 26; ++i) burst.cells[i].setCodepoint(char32_t('a' + i));
+    for (int i = 0; i < 10; ++i) burst.cells[26 + i].setCodepoint(char32_t('0' + i));
+
+    const QVector<Line> lines{line, burst};
+    cache.preload(lines, {0, 1});
+
+    const span::graphics::GlyphMetrics &aFirst = cache.asciiGlyph('A', 0);
+    const span::graphics::GlyphMetrics &aSecond = cache.asciiGlyph('A', 0);
+    QCOMPARE(&aFirst, &aSecond);
+    QVERIFY(!aFirst.quad.isEmpty());
+    QVERIFY(!aFirst.texels.isEmpty());
+    QVERIFY(!cache.asciiGlyph('z', 0).quad.isEmpty());
+    QVERIFY(!cache.asciiGlyph('9', 0).quad.isEmpty());
+    QVERIFY(!cache.asciiGlyph('B', TerminalFontSet::styleVariantIndex(true, false)).quad.isEmpty());
+    QVERIFY(!cache.asciiGlyph('C', TerminalFontSet::styleVariantIndex(false, true)).quad.isEmpty());
+
+    const QRectF singleCell(0.0, 0.0, fonts.cellWidth(), fonts.cellHeight());
+    const QRectF wideCell(0.0, 0.0, fonts.cellWidth() * 2.0, fonts.cellHeight());
+    QVERIFY(!cache.codepointGlyph(0x00E9, 0, singleCell, 1).quad.isEmpty());
+    QVERIFY(!cache.codepointGlyph(0x4E2D, 0, wideCell, 2).quad.isEmpty());
+
+    const TerminalGlyphCell graphemeCell{line.cellText(5), fonts.styleFont(0), singleCell, 1, 0};
+    QVERIFY(!cache.glyph(graphemeCell).quad.isEmpty());
+}
+
+void TerminalSessionTest::sceneGraphDetachesEmptyHighlightNodesAndReattachesOnSelection()
+{
+    Frame frame;
+    frame.columns = 40;
+    frame.rows = 10;
+    TerminalImeCompositionState ime;
+
+    TerminalSceneGraph::PaintState state;
+    state.sceneGeneration = 1;
+    state.visibleRowCount = frame.rows;
+    state.frame = &frame;
+    state.cellWidth = 8.0;
+    state.cellHeight = 16.0;
+    state.baseline = 12.0;
+    state.itemWidth = 320.0;
+    state.selectionColor = QColor(64, 128, 255, 96);
+    state.searchMatchColor = QColor(255, 196, 0, 90);
+    state.searchCurrentColor = QColor(255, 140, 0, 170);
+    state.imeComposition = &ime;
+
+    const auto inspectHighlights = [](QSGNode *root) {
+        struct Summary {
+            QVector<QSGGeometryNode *> highlightNodes;
+            int zeroVertexNodes = 0;
+        };
+        Summary summary;
+        QVector<QSGNode *> stack;
+        if (root) stack.push_back(root);
+        while (!stack.isEmpty()) {
+            QSGNode *node = stack.takeLast();
+            if (node->type() == QSGNode::GeometryNodeType) {
+                auto *gn = static_cast<QSGGeometryNode *>(node);
+                if (!gn->geometry() || gn->geometry()->vertexCount() == 0) ++summary.zeroVertexNodes;
+                if (dynamic_cast<QSGVertexColorMaterial *>(gn->material())) summary.highlightNodes.push_back(gn);
+            }
+            for (QSGNode *child = node->firstChild(); child; child = child->nextSibling()) {
+                stack.push_back(child);
+            }
+        }
+        return summary;
+    };
+
+    TerminalSceneGraph::PaintResult result;
+    std::unique_ptr<QSGNode> root(TerminalSceneGraph::sync(nullptr, state, result));
+    QVERIFY(root != nullptr);
+    auto initial = inspectHighlights(root.get());
+    QCOMPARE(initial.zeroVertexNodes, 0);
+    QCOMPARE(initial.highlightNodes.size(), 0);
+
+    state.selectionHighlights = {{1, 2, 10, false}, {2, 0, 8, false}};
+    root.reset(TerminalSceneGraph::sync(root.release(), state, result));
+    auto firstDrag = inspectHighlights(root.get());
+    QCOMPARE(firstDrag.zeroVertexNodes, 0);
+    QCOMPARE(firstDrag.highlightNodes.size(), 1);
+    QSGGeometryNode *activeSelectionNode = firstDrag.highlightNodes.first();
+    QCOMPARE(activeSelectionNode->geometry()->vertexCount(), 8);
+    QCOMPARE(activeSelectionNode->geometry()->indexCount(), 12);
+
+    state.selectionHighlights = {{1, 2, 10, false}, {2, 0, 40, false}, {3, 0, 6, false}};
+    root.reset(TerminalSceneGraph::sync(root.release(), state, result));
+    auto extendedDrag = inspectHighlights(root.get());
+    QCOMPARE(extendedDrag.zeroVertexNodes, 0);
+    QCOMPARE(extendedDrag.highlightNodes.size(), 1);
+    QCOMPARE(extendedDrag.highlightNodes.first(), activeSelectionNode);
+    QCOMPARE(activeSelectionNode->geometry()->vertexCount(), 12);
+    QCOMPARE(activeSelectionNode->geometry()->indexCount(), 18);
+
+    state.selectionHighlights.clear();
+    root.reset(TerminalSceneGraph::sync(root.release(), state, result));
+    auto cleared = inspectHighlights(root.get());
+    QCOMPARE(cleared.zeroVertexNodes, 0);
+    QCOMPARE(cleared.highlightNodes.size(), 0);
+
+    state.selectionHighlights = {{4, 1, 9, false}};
+    state.searchHighlights = {{0, 0, 5, true}};
+    root.reset(TerminalSceneGraph::sync(root.release(), state, result));
+    auto reattached = inspectHighlights(root.get());
+    QCOMPARE(reattached.zeroVertexNodes, 0);
+    QCOMPARE(reattached.highlightNodes.size(), 2);
+
+    state.selectionHighlights.clear();
+    state.searchHighlights.clear();
+    root.reset(TerminalSceneGraph::sync(root.release(), state, result));
+    auto finalEmpty = inspectHighlights(root.get());
+    QCOMPARE(finalEmpty.zeroVertexNodes, 0);
+    QCOMPARE(finalEmpty.highlightNodes.size(), 0);
+}
+
+void TerminalSessionTest::mouseUngrabCancelsActiveSelectionGesture()
+{
+    QQuickWindow window;
+    window.resize(400, 240);
+    TerminalView view;
+    view.setParentItem(window.contentItem());
+    view.setSize(QSizeF(400, 240));
+    const qreal cw = view.cellWidth();
+    const qreal ch = view.cellHeight();
+    QVERIFY(cw > 0.0 && ch > 0.0);
+
+    const auto sendMove = [](QObject *target, const QPointF &pos, quint64 ts) {
+        QMouseEvent move(QEvent::MouseMove, pos, pos, pos, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        move.setTimestamp(ts);
+        QCoreApplication::sendEvent(target, &move);
+        return move.isAccepted();
+    };
+
+    QMouseEvent press1(QEvent::MouseButtonPress, QPointF(cw * 0.25, ch * 0.5), QPointF(cw * 0.25, ch * 0.5),
+                       QPointF(cw * 0.25, ch * 0.5), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    press1.setTimestamp(100);
+    QCoreApplication::sendEvent(&window, &press1);
+    QVERIFY(press1.isAccepted());
+
+    QVERIFY(sendMove(&window, QPointF(cw * 5.25, ch * 0.5), 110));
+
+    view.ungrabMouse();
+
+    QVERIFY(!sendMove(&view, QPointF(cw * 8.25, ch * 0.5), 120));
+
+    QMouseEvent press2(QEvent::MouseButtonPress, QPointF(cw * 0.25, ch * 1.5), QPointF(cw * 0.25, ch * 1.5),
+                       QPointF(cw * 0.25, ch * 1.5), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    press2.setTimestamp(200);
+    QCoreApplication::sendEvent(&view, &press2);
+    QVERIFY(press2.isAccepted());
+
+    QFocusEvent focusOut(QEvent::FocusOut, Qt::OtherFocusReason);
+    QCoreApplication::sendEvent(&view, &focusOut);
+
+    QVERIFY(!sendMove(&view, QPointF(cw * 8.25, ch * 1.5), 220));
 }
 
 int main(int argc, char **argv)

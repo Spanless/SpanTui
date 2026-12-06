@@ -33,7 +33,7 @@ class WorkspaceLayout final : public QAbstractListModel {
     Q_PROPERTY(bool rightOverlayOpen READ rightOverlayOpen NOTIFY sidesChanged FINAL)
     Q_PROPERTY(bool leftShown READ leftShown NOTIFY sidesChanged FINAL)
     Q_PROPERTY(bool rightShown READ rightShown NOTIFY sidesChanged FINAL)
-    Q_PROPERTY(QString rightPage READ rightPage NOTIFY geometryChanged FINAL)
+    Q_PROPERTY(QString rightPage READ rightPage NOTIFY rightPageChanged FINAL)
     Q_PROPERTY(QVariantList centerSeams READ centerSeams NOTIFY centerSeamsChanged FINAL)
     Q_PROPERTY(QString focusedTileId READ focusedTileId NOTIFY focusedTileIdChanged FINAL)
     Q_PROPERTY(int tilesRevision READ tilesRevision NOTIFY tilesChanged FINAL)
@@ -120,6 +120,7 @@ public:
 signals:
     void tilesChanged();
     void geometryChanged();
+    void rightPageChanged();
     void layoutCommitted();
     void focusedTileIdChanged();
     void sidesChanged();
@@ -144,9 +145,9 @@ private:
     void announceCenter(const CenterDelta &delta, const QString &skipId = {});
     bool refreshCenter();
     layout_tree::MinSizes centerMinSizes() const;
-    int centerMinWidthFor(const LayoutNode &tree) const;
-    QRectF centerAreaFor(const LayoutNode &tree) const;
-    bool updateFloating();
+    int centerMinWidthFor(const LayoutNode &tree, const layout_tree::MinSizes &mins) const;
+    QRectF centerAreaFor(const LayoutNode &tree, const layout_tree::MinSizes &mins) const;
+    bool updateFloating(int centerMin);
     struct SidePlan {
         bool leftFloats = false;
         bool rightFloats = false;
@@ -184,6 +185,7 @@ private:
     int m_announcedSides = 0;
     int m_windowInnerWidth = kDefaultWindowWidth;
     int m_centerHeight = kDefaultCenterHeight;
+    int m_centerMinWidth = kMinCenterWidth;
     bool m_viewportCommitPending = false;
     bool m_viewportTransactionActive = false;
     LayoutGeometry m_committed;

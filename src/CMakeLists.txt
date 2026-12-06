@@ -1,5 +1,6 @@
 add_subdirectory(core)
 add_subdirectory(platform)
+add_subdirectory(graphics)
 add_subdirectory(terminal)
 add_subdirectory(monitoring)
 add_subdirectory(git)

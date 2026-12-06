@@ -1,6 +1,8 @@
 add_library(SpanDocuments STATIC
     code_viewport_item.cpp
     code_viewport_item.h
+    code_viewport_scene_graph.cpp
+    code_viewport_scene_graph.h
     document_manager.cpp
     document_manager.h
     document_monitoring.cpp
@@ -19,6 +21,6 @@ add_library(SpanDocuments STATIC
     text_buffer.h
 )
 target_link_libraries(SpanDocuments
-    PUBLIC SpanCore Qt6::Concurrent Qt6::Gui Qt6::Network Qt6::Quick Qt6::Sql
+    PUBLIC SpanCore SpanGraphics Qt6::Concurrent Qt6::Gui Qt6::Network Qt6::Quick Qt6::Sql
 )
 qt_extract_metatypes(SpanDocuments)

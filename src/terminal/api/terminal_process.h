@@ -37,6 +37,8 @@ public:
     virtual bool cancelPendingWritesAndInterrupt() = 0;
     virtual void requestResize(int columns, int rows) = 0;
     virtual void clearScreen() {}
+    virtual bool prefersNonBlockingOutput() const { return false; }
+    virtual void setReadPaused(bool) {}
     virtual void stop() = 0;
     virtual bool isRunning() const = 0;
     virtual qsizetype pendingWriteBytes() const = 0;

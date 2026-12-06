@@ -26,6 +26,9 @@
 #include "workspace/session_model.h"
 #include "workspace/workspace_layout.h"
 
+#include <QFuture>
+#include <QTimer>
+
 #include <memory>
 
 class QGuiApplication;
@@ -74,6 +77,8 @@ private:
     void startResourceReport();
     void wireProjectContext(ProjectContext *context);
     void wireRemoteContext(span::remote::RemoteHostContext *context);
+    void scheduleLayoutPersist();
+    void flushLayoutPersist();
 
     QGuiApplication &m_app;
     const LaunchOptions &m_launchOptions;
@@ -102,6 +107,10 @@ private:
     span::remote::TailscaleDeviceModel m_tailscaleDevices;
     IdleGovernor m_idleGovernor;
     span::workspace::WorkspaceLayout m_workspaceLayout;
+    QTimer m_layoutPersistTimer;
+    bool m_layoutPersistDirty = false;
+    QTimer m_trashPurgeTimer;
+    QFuture<void> m_trashPurgeJob;
     std::unique_ptr<WorkspaceController> m_workspaceController;
     WindowChrome m_windowChrome;
     WindowTransitionCoordinator m_windowTransition;

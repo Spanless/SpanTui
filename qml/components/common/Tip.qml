@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import SpanTui
@@ -21,25 +23,45 @@ ToolTip {
     margins: Theme.spaceMd
     padding: 0
 
-    contentItem: UiText {
-        text: control.text
-        size: "sm"
-        wrapMode: control.wrap ? Text.WordWrap : Text.NoWrap
-        width: control.wrap
-               ? Math.min(control.maxTextWidth > 0 ? control.maxTextWidth
-                                                  : implicitWidth,
-                          Math.max(control.minTextWidth, implicitWidth))
-               : implicitWidth
-        lineHeight: control.textLineHeight
-        leftPadding: Theme.spaceMd
-        rightPadding: Theme.spaceMd
-        topPadding: control.textVPad
-        bottomPadding: control.textVPad
+    contentItem: Loader {
+        active: control.visible
+        sourceComponent: Component {
+            Item {
+                implicitWidth: tipText.width
+                implicitHeight: tipText.height
+
+                UiText {
+                    id: tipText
+                    text: control.text
+                    size: "sm"
+                    wrapMode: control.wrap ? Text.WordWrap : Text.NoWrap
+                    width: {
+                        if (!control.wrap)
+                            return implicitWidth
+                        const cap = control.maxTextWidth > 0 ? control.maxTextWidth : implicitWidth
+                        const desired = Math.min(cap, Math.max(control.minTextWidth, implicitWidth))
+                        const overlay = control.Overlay.overlay
+                        const maxAllowed = overlay ? Math.max(0, overlay.width - control.margins * 2) : 0
+                        return maxAllowed > 0 ? Math.min(desired, maxAllowed) : desired
+                    }
+                    lineHeight: control.textLineHeight
+                    leftPadding: Theme.spaceMd
+                    rightPadding: Theme.spaceMd
+                    topPadding: control.textVPad
+                    bottomPadding: control.textVPad
+                }
+            }
+        }
     }
 
-    background: PopupSurface {
-        devicePixelRatio: control.renderDpr
-        radius: Theme.radiusSm
+    background: Loader {
+        active: control.visible
+        sourceComponent: Component {
+            PopupSurface {
+                devicePixelRatio: control.renderDpr
+                radius: Theme.radiusSm
+            }
+        }
     }
 
     enter: PopupEnter {}

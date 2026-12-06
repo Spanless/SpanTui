@@ -36,6 +36,7 @@ Item {
     property var body: null
     property bool settledEmpty: false
     property string lastTargetKey: ""
+    property string lastBodyKey: ""
 
     readonly property bool repoUnavailable: !repository || !repository.available
     readonly property bool loading: diffActive && isDiff && filePath.length > 0
@@ -73,58 +74,79 @@ Item {
         diffViewport.selectAll()
     }
 
+    function bodyIdentity(candidate: var): string {
+        if (!candidate)
+            return ""
+        return String(candidate.digest || "")
+            + "|" + (candidate.tooLarge ? "1" : "0")
+            + "|" + (candidate.binary ? "1" : "0")
+            + "|" + String(candidate.totalLines || 0)
+            + "|" + (candidate.truncated ? "1" : "0")
+            + "|" + String(candidate.error || "")
+    }
+
+    function clearBody(settled: bool): void {
+        if (body !== null)
+            body = null
+        lastBodyKey = ""
+        settledEmpty = settled
+    }
+
+    function applyBody(fresh: var): void {
+        const nextKey = bodyIdentity(fresh)
+        if (body !== null && nextKey === lastBodyKey) {
+            settledEmpty = false
+            return
+        }
+        lastBodyKey = nextKey
+        body = fresh
+        settledEmpty = false
+    }
+
     function syncBody(): void {
         if (!diffActive || !isDiff || filePath.length === 0) {
-            body = null
-            settledEmpty = false
+            clearBody(false)
             return
         }
         const key = scope + "\n" + commitHash + "\n" + filePath
         if (key !== lastTargetKey) {
             lastTargetKey = key
+            lastBodyKey = ""
             diffViewport.viewportItem.contentX = 0
             diffViewport.viewportItem.contentY = 0
         }
         if (!repository || !repository.available) {
-            body = null
-            settledEmpty = true
+            clearBody(true)
             return
         }
         if (scope === "commit") {
             if (commitHash.length === 0) {
-                body = null
-                settledEmpty = true
+                clearBody(true)
                 return
             }
             const fresh = repository.commitFileDiff(commitHash, filePath)
             if (fresh) {
-                body = fresh
-                settledEmpty = false
+                applyBody(fresh)
                 return
             }
-            body = null
-            settledEmpty = false
+            clearBody(false)
             repository.requestCommitFileDiff(commitHash, filePath, oldPath)
             return
         }
         const fresh = repository.diffLines("changes", filePath)
         if (fresh) {
-            body = fresh
-            settledEmpty = false
+            applyBody(fresh)
             return
         }
         if (repository.changesViewLoading) {
-            body = null
-            settledEmpty = false
+            clearBody(false)
             return
         }
         if (!repository.hasWorkingChange(filePath)) {
-            body = null
-            settledEmpty = true
+            clearBody(true)
             return
         }
-        body = null
-        settledEmpty = false
+        clearBody(false)
         repository.requestDiffLines("changes", [filePath])
     }
 
@@ -169,7 +191,7 @@ Item {
                 Qt.callLater(root.syncBody)
         }
         function onRowsInserted(): void {
-            if (root.scope === "changes")
+            if (root.scope === "changes" && root.body === null)
                 Qt.callLater(root.syncBody)
         }
         function onRowsRemoved(): void {
@@ -177,7 +199,7 @@ Item {
                 Qt.callLater(root.syncBody)
         }
         function onDataChanged(): void {
-            if (root.scope === "changes")
+            if (root.scope === "changes" && root.body === null)
                 Qt.callLater(root.syncBody)
         }
     }
@@ -330,8 +352,8 @@ Item {
                         px: Theme.uiSm
                         color: hashHover.hovered ? Theme.text : Theme.muted
                     }
-                    Tip {
-                        visible: hashHover.hovered
+                    HoverTip {
+                        shown: hashHover.hovered
                         text: qsTr("Copy commit hash")
                     }
                 }

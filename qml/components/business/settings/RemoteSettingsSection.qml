@@ -43,6 +43,13 @@ SettingsSection {
         return ""
     }
 
+    function openHostDialog(prefill: var): void {
+        hostDialogLoader.active = true
+        if (hostDialogLoader.item)
+            hostDialogLoader.item.popup.openFor("", prefill)
+    }
+
+    Component.onCompleted: if (visible) TailscaleDevices.refresh()
     onVisibleChanged: if (visible) TailscaleDevices.refresh()
 
     SectionLabel {
@@ -183,8 +190,8 @@ SettingsSection {
                             WorkspaceController.createRemoteSession(deviceRow.savedId)
                             root.closeRequested()
                         } else {
-                            hostDialog.openFor("", { name: deviceRow.name,
-                                                     host: deviceRow.address })
+                            root.openHostDialog({ name: deviceRow.name,
+                                                  host: deviceRow.address })
                         }
                     }
                 }
@@ -192,8 +199,17 @@ SettingsSection {
         }
     }
 
-    RemoteHostDialog {
-        id: hostDialog
-        onSessionStarted: root.closeRequested()
+    Loader {
+        id: hostDialogLoader
+        active: false
+        sourceComponent: Component {
+            Item {
+                property alias popup: hostDialog
+                RemoteHostDialog {
+                    id: hostDialog
+                    onSessionStarted: root.closeRequested()
+                }
+            }
+        }
     }
 }

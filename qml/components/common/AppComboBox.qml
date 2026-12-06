@@ -17,7 +17,7 @@ Item {
     property string suffixText: ""
     property string displayText: editable && currentValue !== undefined
                                  ? valueText(currentValue)
-                                 : (currentIndex >= 0 && currentIndex < count
+                                 : (model && currentIndex >= 0 && currentIndex < model.length
                                     ? itemTextForIndex(currentIndex,
                                                        model[currentIndex])
                                     : "")
@@ -33,7 +33,7 @@ Item {
     property var itemProgramIconForIndex: null
     property Component delegate: defaultRow
 
-    readonly property int count: model.length
+    readonly property int count: model ? model.length : 0
     readonly property alias popup: comboPopup
     readonly property real listWidth: Math.max(
         0, comboPopup.availableWidth - Theme.spaceSm)
@@ -51,15 +51,20 @@ Item {
     Accessible.name: root.displayText
 
     property string filterText: ""
+    property bool _popupLoaded: false
+    readonly property int _popupRowCount: popupListLoader.item ? popupListLoader.item.rowCount : 0
     readonly property var _filtered: {
+        if (!root._popupLoaded)
+            return { "items": [], "source": [] }
+        const items = root.model || []
         var out = []
         var src = []
         var needle = root.filterText.toLowerCase()
-        for (var i = 0; i < root.count; ++i) {
+        for (var i = 0; i < items.length; ++i) {
             if (needle.length === 0
-                || root.itemTextForIndex(i, root.model[i])
+                || root.itemTextForIndex(i, items[i])
                           .toLowerCase().indexOf(needle) >= 0) {
-                out.push(root.model[i])
+                out.push(items[i])
                 src.push(i)
             }
         }
@@ -87,7 +92,7 @@ Item {
 
     function pickIndex(viewIndex) {
         var src = sourceIndexFor(viewIndex)
-        if (src < 0)
+        if (src < 0 || !root.model || src >= root.model.length)
             return
         root._suppressCloseCommit = true
         root.activated(src)
@@ -164,6 +169,7 @@ Item {
                       : (!comboPopup.opened || !root.filterable)
             clip: true
             selectByMouse: root.filterable || root.editable
+            renderType: Text.QtRendering
             verticalAlignment: TextInput.AlignVCenter
             // Read-only face uses Text: TextInput centers CJK fallback ~2px higher than Text.
             color: readOnly ? "transparent" : Theme.text
@@ -203,12 +209,12 @@ Item {
 
             function commit() {
                 if (highlightPicked && root.highlightedIndex >= 0
-                        && popupList.rowCount > 0) {
+                        && root._popupRowCount > 0) {
                     root.pickIndex(root.highlightedIndex)
                     return
                 }
                 if (!root.editable) {
-                    if (popupList.rowCount > 0 && root.highlightedIndex >= 0)
+                    if (root._popupRowCount > 0 && root.highlightedIndex >= 0)
                         root.pickIndex(root.highlightedIndex)
                     return
                 }
@@ -221,7 +227,7 @@ Item {
             onTextChanged: {
                 if (comboPopup.opened && (root.filterable || root.editable)) {
                     root.filterText = text
-                    root.highlightedIndex = popupList.rowCount > 0 ? 0 : -1
+                    root.highlightedIndex = root._popupRowCount > 0 ? 0 : -1
                     highlightPicked = false
                 } else {
                     const self = edit
@@ -236,7 +242,7 @@ Item {
                 highlightPicked = true
             }
             Keys.onDownPressed: {
-                root.highlightedIndex = Math.min(popupList.rowCount - 1,
+                root.highlightedIndex = Math.min(root._popupRowCount - 1,
                                                  root.highlightedIndex + 1)
                 highlightPicked = true
             }
@@ -325,10 +331,13 @@ Item {
         padding: Theme.spaceSm
         rightPadding: 0
         edgeMargin: Theme.spaceSm
-        height: popupList.implicitHeight + topPadding + bottomPadding
+        height: (popupListLoader.item ? popupListLoader.item.implicitHeight : 0)
+                + topPadding + bottomPadding
 
+        // Load synchronously on opening before AppPopup positions below the anchor.
         onOpening: {
             root.filterText = ""
+            root._popupLoaded = true
             root.highlightedIndex = root.filteredSourceIndex.indexOf(
                                         root.currentIndex)
             if (root.editable)
@@ -336,6 +345,8 @@ Item {
             else if (root.filterable)
                 edit.text = ""
         }
+
+        onAboutToShow: root._popupLoaded = true
 
         // Defer focus: AppPopup takes focus on open, which would hide the caret.
         onOpened: {
@@ -353,11 +364,20 @@ Item {
             root._suppressCloseCommit = false
         }
 
-        onPopupClosed: edit.focus = false
+        onPopupClosed: {
+            edit.focus = false
+            if (!comboPopup.visible)
+                root._popupLoaded = false
+        }
 
-        contentItem: ComboPopupList {
-            id: popupList
-            combo: root
+        contentItem: Loader {
+            id: popupListLoader
+            active: root._popupLoaded
+            sourceComponent: Component {
+                ComboPopupList {
+                    combo: root
+                }
+            }
         }
     }
 

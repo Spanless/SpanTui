@@ -54,9 +54,9 @@ void WindowTransitionCoordinator::attachWindow(QQuickWindow *window)
             [this](QWindow::Visibility visibility) {
         if (visibility == QWindow::Minimized) {
             m_settleTimer.stop();
+            m_stallWatchdog.stop();
             m_nativeResizeActive = false;
             m_localResizeDepth = 0;
-            m_stallWatchdog.start();
             beginTransition(Minimized);
             return;
         }
@@ -248,8 +248,6 @@ void WindowTransitionCoordinator::recoverFromStalledTransition()
             m_localResizeDepth = 0;
             beginTransition(Recovering);
             noteGeometry();
-        } else {
-            m_stallWatchdog.start();
         }
         return;
     }

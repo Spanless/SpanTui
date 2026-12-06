@@ -3,8 +3,7 @@
 layout(location = 0) in vec2 atlasCoord;
 layout(location = 1) in vec4 ink;
 layout(location = 2) in vec2 glyphKind;
-// Dual-source blending: the colour, and the weight that keeps each channel
-// of what is behind (one minus it).
+// Dual-source blending: premultiplied colour and per-channel destination weights.
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 fragWeights;
 
@@ -20,7 +19,6 @@ layout(std140, binding = 0) uniform buf {
 layout(binding = 1) uniform sampler2D mask;
 layout(binding = 2) uniform sampler2D colors;
 
-// The same as in terminal_cell.frag.
 vec2 alphaRange(float scale)
 {
     float threshold = 0.5 - 0.065 * (1.0 - (clamp(scale, 0.15, 0.3) - 0.15) / 0.15);
@@ -28,12 +26,7 @@ vec2 alphaRange(float scale)
     return vec2(max(0.0, threshold - spread), min(threshold + spread, 1.0));
 }
 
-// A text glyph's field is sampled at the pixel's centre and a third and two
-// thirds of a pixel to either side, and its red, green and blue stripes each
-// get their own coverage, as in Qt Quick's hiqsubpixeldistancefieldtext.frag.
-// Qt blends with the ink as a constant colour; here each channel keeps what
-// is behind by its own weight, so a row's glyphs of any colour draw at once.
-// Everything else blends as premultiplied colour.
+// Per-channel subpixel distance-field coverage matching Qt Quick's hiqsubpixeldistancefieldtext.frag.
 void main()
 {
     vec2 step = dFdx(atlasCoord);

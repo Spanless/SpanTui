@@ -9,6 +9,7 @@
 #include "application/runtime/workspace_application.h"
 #include "platform/diagnostics/launch_logging.h"
 #include "platform/crash_handler.h"
+#include "platform/graphics_adapter.h"
 #include "platform/native_dialog.h"
 #include "platform/process_containment.h"
 #include "remote/ssh_askpass.h"
@@ -29,6 +30,7 @@ int main(int argc, char *argv[])
         return span::remote::runAskpassClient(argc, argv);
     }
 
+    span::platform::configureGraphicsEnvironment();
     span::application::GuiApplication app(argc, argv);
     QGuiApplication::setOrganizationName(QStringLiteral("Span"));
     QGuiApplication::setApplicationName(span::core::kProductName);

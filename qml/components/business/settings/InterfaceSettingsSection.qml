@@ -6,6 +6,8 @@ SettingsSection {
     id: root
 
     readonly property bool customFonts: Appearance.fontPreset === "custom"
+    readonly property var allFonts: customFonts ? Appearance.availableFonts : []
+    readonly property var fixedPitchFonts: customFonts ? Appearance.availableFixedPitchFonts : []
 
     SectionLabel {
         text: qsTr("Fonts")
@@ -40,13 +42,13 @@ SettingsSection {
         sizeDescription: qsTr("Base pixel size for interface text and controls.")
         weightTitle: qsTr("UI font weight")
         weightDescription: qsTr("Selects the font weight style provided by the active UI font family.")
-        fontModel: Appearance.availableFonts
+        fontModel: root.allFonts
         primaryFamily: Appearance.uiPrimaryFontFamily
         fallbackFamily: Appearance.uiFallbackFontFamily
         fontSize: Appearance.uiFontSize
         minimumSize: 10
         maximumSize: 18
-        weightModel: Appearance.availableUiFontWeights
+        weightModel: root.customFonts ? Appearance.availableUiFontWeights : []
         fontWeight: Appearance.uiFontWeight
         onPrimaryFamilyPicked: family => Appearance.uiPrimaryFontFamily = family
         onFallbackFamilyPicked: family => Appearance.uiFallbackFontFamily = family
@@ -66,13 +68,13 @@ SettingsSection {
         sizeDescription: qsTr("Pixel size for small auxiliary text. Drives the sm text tier everywhere.")
         weightTitle: qsTr("Auxiliary font weight")
         weightDescription: qsTr("Selects the font weight style provided by the auxiliary font family.")
-        fontModel: Appearance.availableFonts
+        fontModel: root.allFonts
         primaryFamily: Appearance.uiAuxPrimaryFontFamily
         fallbackFamily: Appearance.uiAuxFallbackFontFamily
         fontSize: Appearance.uiAuxFontSize
         minimumSize: 8
         maximumSize: 16
-        weightModel: Appearance.availableUiAuxFontWeights
+        weightModel: root.customFonts ? Appearance.availableUiAuxFontWeights : []
         fontWeight: Appearance.uiAuxFontWeight
         onPrimaryFamilyPicked: family => Appearance.uiAuxPrimaryFontFamily = family
         onFallbackFamilyPicked: family => Appearance.uiAuxFallbackFontFamily = family
@@ -92,13 +94,13 @@ SettingsSection {
         sizeDescription: qsTr("Pixel size for form hint text under input controls. Drives the hint text tier everywhere.")
         weightTitle: qsTr("Hint font weight")
         weightDescription: qsTr("Selects the font weight style provided by the hint font family.")
-        fontModel: Appearance.availableFonts
+        fontModel: root.allFonts
         primaryFamily: Appearance.formHintPrimaryFontFamily
         fallbackFamily: Appearance.formHintFallbackFontFamily
         fontSize: Appearance.formHintFontSize
         minimumSize: 8
         maximumSize: 16
-        weightModel: Appearance.availableFormHintFontWeights
+        weightModel: root.customFonts ? Appearance.availableFormHintFontWeights : []
         fontWeight: Appearance.formHintFontWeight
         onPrimaryFamilyPicked: family => Appearance.formHintPrimaryFontFamily = family
         onFallbackFamilyPicked: family => Appearance.formHintFallbackFontFamily = family
@@ -118,14 +120,14 @@ SettingsSection {
         sizeDescription: qsTr("Pixel size for file preview, diffs, and line numbers.")
         weightTitle: qsTr("Viewer font weight")
         weightDescription: qsTr("Selects the font weight style provided by the active viewer font family.")
-        fontModel: Appearance.availableFonts
-        primaryFontModel: Appearance.availableFixedPitchFonts
+        fontModel: root.allFonts
+        primaryFontModel: root.fixedPitchFonts
         primaryFamily: Appearance.editorPrimaryFontFamily
         fallbackFamily: Appearance.editorFallbackFontFamily
         fontSize: Appearance.editorFontSize
         minimumSize: 10
         maximumSize: 22
-        weightModel: Appearance.availableEditorFontWeights
+        weightModel: root.customFonts ? Appearance.availableEditorFontWeights : []
         fontWeight: Appearance.editorFontWeight
         onPrimaryFamilyPicked: family => Appearance.editorPrimaryFontFamily = family
         onFallbackFamilyPicked: family => Appearance.editorFallbackFontFamily = family
@@ -163,15 +165,15 @@ SettingsSection {
         sizeDescription: qsTr("Pixel size for terminal cells, command input, and shell text.")
         weightTitle: qsTr("Terminal font weight")
         weightDescription: qsTr("Selects the font weight style provided by the active terminal font family.")
-        fontModel: Appearance.availableFonts
+        fontModel: root.allFonts
         primaryFamily: Appearance.terminalPrimaryFontFamily
         fallbackFamily: Appearance.terminalFallbackFontFamily
         fontSize: Appearance.terminalFontSize
         minimumSize: 10
         maximumSize: 22
-        weightModel: Appearance.availableTerminalFontWeights
+        weightModel: root.customFonts ? Appearance.availableTerminalFontWeights : []
         fontWeight: Appearance.terminalFontWeight
-        fixedPitchCheck: family => Appearance.isFixedPitch(family)
+        fixedPitchCheck: root.customFonts ? (family => Appearance.isFixedPitch(family)) : null
         onPrimaryFamilyPicked: family => Appearance.terminalPrimaryFontFamily = family
         onFallbackFamilyPicked: family => Appearance.terminalFallbackFontFamily = family
         onFontSizeEdited: size => Appearance.terminalFontSize = size

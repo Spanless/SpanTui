@@ -32,12 +32,28 @@ DesktopScrollView {
 
     onDocumentFontChanged: markdownRenderer.setDocumentFont(documentFont)
 
+    readonly property real targetImageWidth: Math.max(1, root.availableWidth - Theme.spaceLg * 2)
+    property real appliedImageWidth: targetImageWidth
+    onTargetImageWidthChanged: {
+        if (appliedImageWidth <= 1 || !root.previewActive) {
+            imageWidthDebounce.stop()
+            appliedImageWidth = targetImageWidth
+            return
+        }
+        imageWidthDebounce.restart()
+    }
+    Timer {
+        id: imageWidthDebounce
+        interval: Theme.durHover
+        onTriggered: root.appliedImageWidth = root.targetImageWidth
+    }
+
     MarkdownDocumentRenderer {
         id: markdownRenderer
         source: root.markdown
         active: root.previewActive
         dark: Theme.dark
-        maximumImageWidth: Math.max(1, root.availableWidth - Theme.spaceLg * 2)
+        maximumImageWidth: root.appliedImageWidth
         property bool remoteImagesRunning: false
 
         onRenderingStarted: {

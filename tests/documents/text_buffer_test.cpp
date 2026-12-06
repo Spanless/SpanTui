@@ -88,6 +88,9 @@ class TextBufferTest final : public QObject {
 private slots:
     void splitsNormalizesAndMapsPositions();
     void handlesUndoRedoAndLargeDocumentSingleLineEdit();
+    void maintainsIncrementalMaxColumnsAndOffsetsOnMultiLineEdits();
+    void tracksCleanStateAndEnforcesUndoByteBudget();
+    void breaksUndoCoalescingAcrossCleanCheckpointAndClampsOutdent();
     void randomEditsAndUndoRedoRoundTripProperty();
 };
 
@@ -127,6 +130,124 @@ void TextBufferTest::handlesUndoRedoAndLargeDocumentSingleLineEdit()
     QCOMPARE(buffer.lineText(4210), QStringLiteral("line_4210"));
     QVERIFY(buffer.redo(&cursor, &anchor));
     QCOMPARE(buffer.lineText(4210), QStringLiteral("ROW_4210"));
+}
+
+void TextBufferTest::maintainsIncrementalMaxColumnsAndOffsetsOnMultiLineEdits()
+{
+    TextBuffer buffer;
+    buffer.setText(generateLines(200));
+    const int line50Start = buffer.offsetForLine(50);
+    const int line50End = line50Start + buffer.lineLength(50);
+    const QString wide40(40, QLatin1Char('w'));
+    QVERIFY(buffer.replaceRange(line50Start, line50End, wide40, line50Start, line50Start, false));
+    QCOMPARE(buffer.maxColumns(4), 40);
+
+    const int line10Start = buffer.offsetForLine(10);
+    QVERIFY(buffer.replaceRange(line10Start, line10Start, QStringLiteral("short\nnext\n"), line10Start, line10Start,
+                                false));
+    QCOMPARE(buffer.lineCount(), 202);
+    QCOMPARE(buffer.maxColumns(4), 40);
+    QCOMPARE(buffer.positionForOffset(buffer.offsetForLine(52)), (TextPosition{52, 1}));
+    QCOMPARE(buffer.lineText(52), wide40);
+
+    const int line15Start = buffer.offsetForLine(15);
+    const QString wide60(60, QLatin1Char('x'));
+    QVERIFY(buffer.replaceRange(line15Start, line15Start, wide60 + QStringLiteral("\nabc\n"), line15Start, line15Start,
+                                false));
+    QCOMPARE(buffer.maxColumns(4), 60);
+
+    const int wide60Start = buffer.offsetForLine(15);
+    const int wide60End = buffer.offsetForLine(17);
+    QVERIFY(buffer.replaceRange(wide60Start, wide60End, QStringLiteral("tiny\n"), wide60Start, wide60Start, false));
+    QCOMPARE(buffer.maxColumns(4), 40);
+
+    int cursor = 0;
+    int anchor = 0;
+    QVERIFY(buffer.undo(&cursor, &anchor));
+    QCOMPARE(buffer.maxColumns(4), 60);
+    QVERIFY(buffer.undo(&cursor, &anchor));
+    QCOMPARE(buffer.maxColumns(4), 40);
+}
+
+void TextBufferTest::tracksCleanStateAndEnforcesUndoByteBudget()
+{
+    TextBuffer buffer;
+    buffer.setText(QStringLiteral("hello\nworld"));
+    QVERIFY(buffer.isAtCleanState());
+    QVERIFY(buffer.equalsText(QStringLiteral("hello\nworld")));
+    QVERIFY(!buffer.equalsText(QStringLiteral("hello\nworl")));
+
+    QVERIFY(buffer.replaceRange(5, 5, QStringLiteral("!"), 5, 5, false));
+    QVERIFY(!buffer.isAtCleanState());
+
+    int cursor = 0;
+    int anchor = 0;
+    QVERIFY(buffer.undo(&cursor, &anchor));
+    QVERIFY(buffer.isAtCleanState());
+    QVERIFY(buffer.redo(&cursor, &anchor));
+    QVERIFY(!buffer.isAtCleanState());
+
+    buffer.markClean();
+    QVERIFY(buffer.isAtCleanState());
+    QVERIFY(buffer.undo(&cursor, &anchor));
+    QVERIFY(!buffer.isAtCleanState());
+    QVERIFY(buffer.redo(&cursor, &anchor));
+    QVERIFY(buffer.isAtCleanState());
+
+    TextBuffer budgeted;
+    budgeted.setText(QString());
+    const int chunkChars = 9 * 1024 * 1024;
+    QVERIFY(budgeted.replaceRange(0, 0, QString(chunkChars, QLatin1Char('a')), 0, 0, false));
+    QVERIFY(budgeted.replaceRange(0, 0, QString(chunkChars, QLatin1Char('b')), 0, 0, false));
+    QVERIFY(budgeted.replaceRange(0, 0, QString(chunkChars, QLatin1Char('c')), 0, 0, false));
+    QCOMPARE(budgeted.undoDepth(), 2);
+    QVERIFY(budgeted.undoBytes() <= 48 * 1024 * 1024);
+
+    QVERIFY(budgeted.undo(&cursor, &anchor));
+    QCOMPARE(budgeted.lineLength(1), chunkChars * 2);
+    QVERIFY(budgeted.undo(&cursor, &anchor));
+    QCOMPARE(budgeted.lineLength(1), chunkChars);
+    QVERIFY(!budgeted.canUndo());
+}
+
+void TextBufferTest::breaksUndoCoalescingAcrossCleanCheckpointAndClampsOutdent()
+{
+    TextBuffer buffer;
+    buffer.setText(QStringLiteral("x"));
+    QVERIFY(buffer.replaceRange(1, 1, QStringLiteral("a"), 1, 1, true));
+    buffer.markClean();
+    QVERIFY(buffer.isAtCleanState());
+
+    QVERIFY(buffer.replaceRange(2, 2, QStringLiteral("b"), 2, 2, true));
+    QCOMPARE(buffer.toText(), QStringLiteral("xab"));
+    QVERIFY(!buffer.isAtCleanState());
+
+    int cursor = 0;
+    int anchor = 0;
+    QVERIFY(buffer.undo(&cursor, &anchor));
+    QCOMPARE(buffer.toText(), QStringLiteral("xa"));
+    QVERIFY(buffer.isAtCleanState());
+
+    // Simulate async save starting before setCleanStateId() runs.
+    QVERIFY(buffer.replaceRange(2, 2, QStringLiteral("c"), 2, 2, true));
+    const quint64 savedId = buffer.stateId();
+    buffer.breakUndoCoalescing();
+    QVERIFY(buffer.replaceRange(3, 3, QStringLiteral("d"), 3, 3, true));
+    buffer.setCleanStateId(savedId);
+    QVERIFY(!buffer.isAtCleanState());
+    QVERIFY(buffer.undo(&cursor, &anchor));
+    QCOMPARE(buffer.toText(), QStringLiteral("xac"));
+    QVERIFY(buffer.isAtCleanState());
+
+    // Multi-line outdent with selection ending inside line 2's leading spaces clamps to line 2 start.
+    TextBuffer outdentBuf;
+    outdentBuf.setText(QStringLiteral("    abc\n    def"));
+    int nextCursor = 0;
+    int nextAnchor = 0;
+    QVERIFY(outdentBuf.indentSelection(10, 2, true, 4, &nextCursor, &nextAnchor));
+    QCOMPARE(outdentBuf.toText(), QStringLiteral("abc\ndef"));
+    QCOMPARE(nextAnchor, 0);
+    QCOMPARE(nextCursor, outdentBuf.offsetForLine(2));
 }
 
 void TextBufferTest::randomEditsAndUndoRedoRoundTripProperty()

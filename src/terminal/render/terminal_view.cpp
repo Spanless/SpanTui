@@ -26,6 +26,7 @@ constexpr int kTextBlinkMs = 530;
 constexpr int kBusyContentFps = 15;
 constexpr int kAnsiPaletteSize = 16;
 constexpr int kViewportTraceBudget = 8;
+constexpr qreal kCursorOpacityEpsilon = 0.0001;
 
 enum class SnapshotDisposition { Ignore, AwaitMatching, Apply };
 
@@ -89,22 +90,32 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
     });
     m_cursorAnimationTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_cursorAnimationTimer, &QTimer::timeout, this, [this]() {
+        const qreal previousOpacity = m_cursorOpacity;
         if (m_cursorAnimationEnabled) {
             if (!m_cursorAnimationClock.isValid()) {
                 m_cursorAnimationClock.start();
             }
-            m_cursorOpacity = TerminalCursorAnimation::opacityAt(
-                m_cursorAnimationClock.elapsed());
+            m_cursorOpacity = TerminalCursorAnimation::opacityAt(m_cursorAnimationClock.elapsed());
         } else {
             m_cursorDiscreteLit = !m_cursorDiscreteLit;
             m_cursorOpacity = m_cursorDiscreteLit ? 1.0 : 0.0;
         }
-        update();
+        if (std::abs(previousOpacity - m_cursorOpacity) > kCursorOpacityEpsilon) {
+            update();
+        }
     });
     m_cursorHoldTimer.setSingleShot(true);
     m_cursorHoldTimer.setTimerType(Qt::CoarseTimer);
     m_cursorHoldTimer.setInterval(kCursorBlinkHoldMs);
     connect(&m_cursorHoldTimer, &QTimer::timeout, this, [this]() {
+        // CoarseTimer may fire early; reschedule for remaining hold instead of leaving fade timer running.
+        if (m_cursorHoldClock.isValid()) {
+            const qint64 remaining = kCursorBlinkHoldMs - m_cursorHoldClock.elapsed();
+            if (remaining > 0) {
+                m_cursorHoldTimer.start(int(remaining));
+                return;
+            }
+        }
         updateCursorAnimation();
     });
     connect(this, &QQuickItem::activeFocusChanged, this, [this]() {
@@ -122,7 +133,10 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
         updateCursorAnimation();
         syncRenderConsumer();
         syncFrameRateSampling();
-        update();
+        if (isVisible()) {
+            scheduleFrameUpdate();
+            update();
+        }
     });
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
         m_windowBinding.reset();
@@ -144,13 +158,15 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
             m_windowBinding.connections.push_back(connect(
                 window, &QQuickWindow::activeChanged, this, [this, isCurrentWindow]() {
                     if (!isCurrentWindow()) return;
-                    resetCursorAnimation();
+                    const bool opacityChanged = resetCursorAnimation();
                     if (this->window()->isActive() && hasActiveFocus()) {
                         noteCursorHoldRestart();
                     } else {
                         updateCursorAnimation();
                     }
-                    update();
+                    if (opacityChanged) {
+                        update();
+                    }
                 }));
             m_windowBinding.connections.push_back(
                 connect(window, &QQuickWindow::visibilityChanged, this, [this, isCurrentWindow]() {
@@ -218,6 +234,7 @@ void TerminalView::setSession(TerminalSession *session) {
     m_altGrActive = false;
     m_forwardedKeys.clear();
     m_pressedLink.clear();
+    m_hoverLinkCache.valid = false;
     m_session = session;
     m_viewportTraceSession = session ? session->id() : QString();
     m_viewportTraceFrames = kViewportTraceBudget;
@@ -261,6 +278,7 @@ void TerminalView::setSession(TerminalSession *session) {
             updateInputMethodQueries(Qt::ImEnabled);
             updateCursorAnimation();
             scheduleFrameUpdate();
+            update();
         });
         connect(m_session, &TerminalSession::renderConsumerChanged, this,
                 [this, isCurrentBinding]() {
@@ -295,6 +313,7 @@ void TerminalView::setSession(TerminalSession *session) {
             m_lastSnapshotSequence = 0;
             m_renderTransportEpoch = 0;
             m_imeComposition.clear();
+            m_hoverLinkCache.valid = false;
             m_presented.reset();
             m_submittedSnapshot.reset();
             m_preparer->reset();
@@ -463,7 +482,8 @@ void TerminalView::setPresentationState(int state)
     if (m_viewportLifecycle.state() == TerminalViewportLifecycle::State::Normal) {
         commitViewport();
         const auto snapshot = m_session ? m_session->latestSnapshotShared() : nullptr;
-        if (snapshot && snapshot->sequence > m_lastSnapshotSequence) {
+        if ((snapshot && snapshot->sequence > m_lastSnapshotSequence)
+            || (m_preparer && m_preparer->latest() != m_presented)) {
             scheduleFrameUpdate();
         }
     }
@@ -543,13 +563,17 @@ bool TerminalView::cursorAnimationEnabled() const {
     return m_cursorAnimationEnabled;
 }
 
-void TerminalView::setCursorAnimationEnabled(bool enabled) {
+void TerminalView::setCursorAnimationEnabled(bool enabled)
+{
     if (m_cursorAnimationEnabled == enabled) {
         return;
     }
     m_cursorAnimationEnabled = enabled;
-    resetCursorAnimation();
+    const bool opacityChanged = resetCursorAnimation();
     updateCursorAnimation();
+    if (opacityChanged) {
+        update();
+    }
     emit cursorAnimationEnabledChanged();
 }
 
@@ -702,9 +726,9 @@ bool TerminalView::adoptFrameViewport()
     return moved;
 }
 
-QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
-    const TerminalCursorResolution cursorResolution = resolveCursor();
-    const std::optional<Cursor> visualCursor = cursorResolution.visualCursor;
+QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+{
+    const std::optional<Cursor> visualCursor = resolveVisualCursor();
     const TerminalImeAnchor &imeAnchor = m_imeComposition.anchor();
     TerminalSceneGraph::PaintState state;
     state.sceneGeneration = m_sceneGeneration;
@@ -713,7 +737,9 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) 
     state.lastSnapshotSequence = m_lastSnapshotSequence;
     state.viewportEpoch = m_viewportEpoch;
     const DrawnRows drawn = drawnRows();
-    state.rows = &drawn.rows;
+    state.allRows = m_presented ? &m_presented->rows : nullptr;
+    state.visibleFirstIndex = drawn.firstIndex;
+    state.visibleRowCount = drawn.count;
     state.liveRow = drawn.liveRow;
     state.blinkVisible = m_textBlinkLit;
     state.frame = &frame();
@@ -748,7 +774,7 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) 
     state.imeComposition = &m_imeComposition;
     state.foreground = m_foreground;
     state.background = m_background;
-    state.preeditFont = m_fontSet.baseFont();
+    state.preeditFont = m_isolatedPreeditFont;
     state.window = window();
 
     TerminalSceneGraph::PaintResult result;
@@ -858,6 +884,7 @@ void TerminalView::updatePolish() {
             m_graphicsRevision = snapshot.graphicsRevision;
             if (contentChanged) {
                 m_contentPresentationSequence = snapshot.sequence;
+                startFrameRateSampling();
             }
             const TerminalFrameSnapshot *previousSnapshot = previous ? previous->snapshot.get() : nullptr;
             syncScroll(previousSnapshot);
@@ -900,7 +927,7 @@ void TerminalView::updatePolish() {
     }
     updateCursorAnimation();
     // Guard update() so idle views don't keep the render loop spinning.
-    if (appliedSnapshot || awaitingMatchingFrame || cursorAnimationResetNeeded) {
+    if (appliedSnapshot || cursorAnimationResetNeeded) {
         update();
     }
 }
@@ -918,10 +945,12 @@ void TerminalView::geometryChange(const QRectF &newGeometry, const QRectF &oldGe
     }
 }
 
-void TerminalView::invalidateAll() {
+void TerminalView::invalidateAll()
+{
     publishRenderStyle();
     requestPreparation();
     scheduleFrameUpdate();
+    update();
 }
 
 const Frame &TerminalView::frame() const {
@@ -961,11 +990,11 @@ TerminalView::DrawnRows TerminalView::rowsFrom(double top) const
     drawn.fraction = top - double(drawn.firstLine);
     drawn.firstIndex = drawn.firstLine - (presented.scrollbar.offset - presented.viewportRow);
     drawn.liveRow = int(presented.scrollbar.offset - drawn.firstLine);
-    const int count = presented.rows + (drawn.fraction > 0 ? 1 : 0);
-    drawn.rows.reserve(count);
+    const qsizetype count = presented.rows + (drawn.fraction > 0 ? 1 : 0);
+    drawn.count = count;
+    const qsizetype available = m_presented ? m_presented->rows.size() : 0;
     for (qint64 index = drawn.firstIndex; index < drawn.firstIndex + count; ++index) {
-        drawn.rows.push_back(index >= 0 && index < m_presented->rows.size() ? m_presented->rows.at(index) : nullptr);
-        drawn.missing += drawn.rows.constLast() ? 0 : 1;
+        if (index < 0 || index >= available || !m_presented->rows.at(index)) ++drawn.missing;
     }
     return drawn;
 }
@@ -976,7 +1005,7 @@ QVector<TerminalHighlight> TerminalView::drawnHighlights(const QVector<TerminalH
     QVector<TerminalHighlight> result;
     for (TerminalHighlight highlight : highlights) {
         const qint64 row = highlight.line - drawn.firstIndex;
-        if (row < 0 || row >= drawn.rows.size()) continue;
+        if (row < 0 || row >= drawn.count) continue;
         highlight.line = int(row);
         result.push_back(highlight);
     }
@@ -1002,6 +1031,7 @@ void TerminalView::publishRenderStyle() {
     m_renderStyle.foreground = m_foreground;
     m_renderStyle.background = m_background;
     m_renderStyle.ansiPalette = m_ansiPalette;
+    m_isolatedPreeditFont = TerminalFontSet::isolatedCopy(m_fontSet.baseFont());
     m_preparer->setStyle(m_renderStyle);
 }
 
@@ -1022,17 +1052,27 @@ void TerminalView::requestPreparation() {
     m_preparer->submit(std::move(snapshot));
 }
 
-void TerminalView::scheduleFrameUpdate() {
+void TerminalView::scheduleFrameUpdate()
+{
     polish();
-    update();
 }
 
-TerminalCursorResolution TerminalView::resolveCursor() const {
+std::optional<Cursor> TerminalView::resolveVisualCursor() const
+{
+    if (!ownsRenderConsumer() || !m_session->running()) {
+        return std::nullopt;
+    }
+    return TerminalCursorResolver::resolveVisualCursor(frame(), m_renderTransportEpoch,
+                                                       m_scroll.atBottom() && frame().scrollbar.atBottom());
+}
+
+TerminalImeAnchor TerminalView::resolveImeAnchor() const
+{
     if (!ownsRenderConsumer() || !m_session->running()) {
         return {};
     }
-    return TerminalCursorResolver::resolve(frame(), m_renderTransportEpoch,
-                                           m_scroll.atBottom() && frame().scrollbar.atBottom());
+    return TerminalCursorResolver::resolveImeAnchor(frame(), m_renderTransportEpoch,
+                                                    m_scroll.atBottom() && frame().scrollbar.atBottom());
 }
 
 void TerminalView::handleFrameReady(quint64 sequence) {
@@ -1081,6 +1121,7 @@ void TerminalView::resetViewportForLiveSession() {
     m_submittedSnapshot.reset();
     m_preparer->reset();
     m_imeComposition.clear();
+    m_hoverLinkCache.valid = false;
     emit selectionChanged();
     if (m_unreadOutput) {
         m_unreadOutput = false;
@@ -1140,8 +1181,10 @@ bool TerminalView::ownsRenderConsumer() const {
 void TerminalView::updateCursorAnimation() {
     const bool interactionActive = isVisible() && window() && window()->isActive()
         && hasActiveFocus() && m_session && m_session->running();
+    const bool withinHold =
+        m_cursorHoldClock.isValid() && TerminalCursorAnimation::withinHold(m_cursorHoldClock.elapsed());
 
-    const bool textBlinkActive = interactionActive && hasBlinkingText();
+    const bool textBlinkActive = interactionActive && hasBlinkingText() && withinHold;
     if (textBlinkActive) {
         if (!m_textBlinkTimer.isActive()) {
             m_textBlinkTimer.start();
@@ -1154,13 +1197,11 @@ void TerminalView::updateCursorAnimation() {
         }
     }
 
-    const TerminalCursorResolution resolved = resolveCursor();
+    const std::optional<Cursor> visualCursor = resolveVisualCursor();
     const bool cursorBlinkActive = TerminalCursorAnimation::shouldAnimate(
-        resolved.visualCursor, m_scroll.atBottom(), m_session && m_session->running(), isVisible(),
+        visualCursor, m_scroll.atBottom(), m_session && m_session->running(), isVisible(),
         window() && window()->isActive(), hasActiveFocus(), m_imeComposition.active());
     const bool contentBusy = m_terminalContentFps >= kBusyContentFps;
-    const bool withinHold = m_cursorHoldClock.isValid()
-        && TerminalCursorAnimation::withinHold(m_cursorHoldClock.elapsed());
     if (TerminalCursorAnimation::shouldRunFadeTimer(
             cursorBlinkActive, contentBusy, withinHold)) {
         const int interval = m_cursorAnimationEnabled ? kCursorSmoothTickMs : kCursorDiscreteTickMs;
@@ -1179,17 +1220,24 @@ void TerminalView::updateCursorAnimation() {
         }
     } else {
         m_cursorAnimationTimer.stop();
+        const bool opacityChanged = std::abs(m_cursorOpacity - 1.0) > kCursorOpacityEpsilon;
         m_cursorOpacity = 1.0;
         m_cursorDiscreteLit = true;
         m_cursorAnimationClock.invalidate();
+        if (opacityChanged) {
+            update();
+        }
     }
 }
 
-void TerminalView::resetCursorAnimation() {
+bool TerminalView::resetCursorAnimation()
+{
     m_cursorAnimationTimer.stop();
     m_cursorAnimationClock.invalidate();
+    const bool opacityChanged = std::abs(m_cursorOpacity - 1.0) > kCursorOpacityEpsilon;
     m_cursorOpacity = 1.0;
     m_cursorDiscreteLit = true;
+    return opacityChanged;
 }
 
 void TerminalView::noteCursorHoldRestart() {
@@ -1206,6 +1254,9 @@ void TerminalView::sampleContentFrameRate() {
     const quint64 frames = m_contentFrames->frames.load(std::memory_order_relaxed);
     const int fps = qRound(double(frames - m_sampledContentFrames) * 1000.0 / double(elapsed));
     m_sampledContentFrames = frames;
+    if (fps == 0 && !m_contentFrames->pending.load(std::memory_order_acquire)) {
+        m_frameRateTimer.stop();
+    }
     if (m_terminalContentFps == fps) {
         return;
     }
@@ -1213,20 +1264,27 @@ void TerminalView::sampleContentFrameRate() {
     updateCursorAnimation();
 }
 
+void TerminalView::startFrameRateSampling()
+{
+    const QWindow::Visibility visibility = window() ? window()->visibility() : QWindow::Hidden;
+    const bool visible = isVisible() && visibility != QWindow::Hidden && visibility != QWindow::Minimized;
+    if (!visible || m_frameRateTimer.isActive()) {
+        return;
+    }
+    m_sampledContentFrames = m_contentFrames->frames.load(std::memory_order_relaxed);
+    m_frameRateClock.restart();
+    m_frameRateTimer.start();
+}
+
 void TerminalView::syncFrameRateSampling()
 {
     const QWindow::Visibility visibility = window() ? window()->visibility() : QWindow::Hidden;
-    const bool sampling = isVisible() && visibility != QWindow::Hidden && visibility != QWindow::Minimized;
-    if (sampling == m_frameRateTimer.isActive()) {
-        return;
-    }
-    resetContentFrameRate();
-    if (sampling) {
-        m_frameRateTimer.start();
-    } else {
+    const bool visible = isVisible() && visibility != QWindow::Hidden && visibility != QWindow::Minimized;
+    if (!visible) {
         m_frameRateTimer.stop();
+        resetContentFrameRate();
+        updateCursorAnimation();
     }
-    updateCursorAnimation();
 }
 
 void TerminalView::resetContentFrameRate() {

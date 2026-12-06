@@ -25,6 +25,8 @@ QString kindName(GitDiffLine::Kind kind)
 
 void GitDiffBody::append(GitDiffLine::Kind kind, int oldLine, int newLine, QString text)
 {
+    m_cachedVariantValid = false;
+    m_cachedVariant.clear();
     ++totalLines;
     if (lines.size() >= kGitDiffMaxLines) {
         truncated = true;
@@ -40,24 +42,45 @@ void GitDiffBody::append(GitDiffLine::Kind kind, int oldLine, int newLine, QStri
 
 QVariantMap GitDiffBody::toVariant() const
 {
+    if (m_cachedVariantValid && m_cachedLineCount == lines.size() && m_cachedAdditions == additions
+        && m_cachedDeletions == deletions && m_cachedTotalLines == totalLines && m_cachedDigest == digest
+        && m_cachedTruncated == truncated && m_cachedTooLarge == tooLarge && m_cachedBinary == binary
+        && m_cachedError == error) {
+        return m_cachedVariant;
+    }
+    const QString kindKey = QStringLiteral("kind");
+    const QString oldLineKey = QStringLiteral("oldLine");
+    const QString newLineKey = QStringLiteral("newLine");
     const QString oldKey = QStringLiteral("oldText");
     const QString newKey = QStringLiteral("newText");
     QVariantList rows;
     rows.reserve(lines.size());
     for (const GitDiffLine &line : lines) {
-        QVariantMap row{{QStringLiteral("kind"), kindName(line.kind)},
-                        {QStringLiteral("oldLine"), line.oldLine},
-                        {QStringLiteral("newLine"), line.newLine}};
-        if (line.kind != GitDiffLine::Add)
-            row.insert(oldKey, line.text);
-        if (line.kind != GitDiffLine::Delete)
-            row.insert(newKey, line.text);
+        QVariantMap row{{kindKey, kindName(line.kind)}, {oldLineKey, line.oldLine}, {newLineKey, line.newLine}};
+        if (line.kind != GitDiffLine::Add) row.insert(oldKey, line.text);
+        if (line.kind != GitDiffLine::Delete) row.insert(newKey, line.text);
         rows.push_back(std::move(row));
     }
-    return {{QStringLiteral("lines"), rows},          {QStringLiteral("additions"), additions},
-            {QStringLiteral("deletions"), deletions}, {QStringLiteral("totalLines"), totalLines},
-            {QStringLiteral("truncated"), truncated}, {QStringLiteral("tooLarge"), tooLarge},
-            {QStringLiteral("error"), error},         {QStringLiteral("binary"), binary}};
+    m_cachedVariant = {{QStringLiteral("lines"), std::move(rows)},
+                       {QStringLiteral("additions"), additions},
+                       {QStringLiteral("deletions"), deletions},
+                       {QStringLiteral("totalLines"), totalLines},
+                       {QStringLiteral("truncated"), truncated},
+                       {QStringLiteral("tooLarge"), tooLarge},
+                       {QStringLiteral("error"), error},
+                       {QStringLiteral("binary"), binary},
+                       {QStringLiteral("digest"), QString::number(static_cast<qulonglong>(digest), 16)}};
+    m_cachedLineCount = lines.size();
+    m_cachedAdditions = additions;
+    m_cachedDeletions = deletions;
+    m_cachedTotalLines = totalLines;
+    m_cachedDigest = digest;
+    m_cachedTruncated = truncated;
+    m_cachedTooLarge = tooLarge;
+    m_cachedBinary = binary;
+    m_cachedError = error;
+    m_cachedVariantValid = true;
+    return m_cachedVariant;
 }
 
 GitDiffStore::GitDiffStore(qsizetype budgetBytes) : m_budget(budgetBytes) {}

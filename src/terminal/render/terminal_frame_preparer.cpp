@@ -1,7 +1,8 @@
 #include "terminal/render/terminal_frame_preparer.h"
 
-#include "terminal/render/terminal_drawn_glyphs.h"
+#include "graphics/font_fallback.h"
 
+#include <QCoreApplication>
 #include <QHash>
 #include <QMetaObject>
 #include <QMutexLocker>
@@ -15,48 +16,9 @@ namespace span::terminal {
 
 namespace {
 
-bool nearlyEqual(qreal left, qreal right) {
-    return std::abs(left - right) <= 0.0001;
-}
-
-QVector<TerminalGlyphCell> collectGlyphCells(const QVector<Line> &lines, const QVector<qsizetype> &batchRows,
-                                             const TerminalFontSet &fonts)
+bool nearlyEqual(qreal left, qreal right)
 {
-    QVector<TerminalGlyphCell> cells;
-    const qreal cellWidth = fonts.cellWidth();
-    const qreal cellHeight = fonts.cellHeight();
-    const qreal ratio = fonts.devicePixelRatio();
-
-    QFont styleFonts[8];
-    bool styleFontReady[8] = {};
-    const auto fontFor = [&](const CellStyle &style) -> const QFont & {
-        const int key = (style.bold() ? 1 : 0) | (style.italic() ? 2 : 0) | (style.strike() ? 4 : 0);
-        if (!styleFontReady[key]) {
-            styleFonts[key] = fonts.fontForStyle(style);
-            styleFontReady[key] = true;
-        }
-        return styleFonts[key];
-    };
-
-    for (const qsizetype rowIndex : batchRows) {
-        const Line &line = lines.at(rowIndex);
-        for (int column = 0; column < line.cells.size(); ++column) {
-            const Cell &cell = line.cells.at(column);
-            if (cell.continuation() || cell.isEmptyText() || cell.style.conceal()) {
-                continue;
-            }
-            const QString cellText = line.cellText(column);
-            if (TerminalBoxDrawing::supports(cellText) || TerminalBlockElements::supports(cellText)
-                || TerminalBraille::supports(cellText)) {
-                continue;
-            }
-            const int span = std::max(1, cell.width());
-            const qreal spanWidth = TerminalGlyphGeometry::snap(span * cellWidth, ratio);
-            cells.push_back({TerminalFontSet::drawableText(cellText), fontFor(cell.style),
-                             QRectF(0, 0, spanWidth, cellHeight), span});
-        }
-    }
-    return cells;
+    return std::abs(left - right) <= 0.0001;
 }
 
 struct RowKey {
@@ -72,24 +34,48 @@ size_t qHash(const RowKey &key, size_t seed = 0) noexcept
 }
 
 struct PreparationThread {
+    std::mutex mutex;
     QThread thread;
+    bool postRoutineRegistered = false;
 
-    PreparationThread()
+    PreparationThread() { thread.setObjectName(QStringLiteral("TerminalPrepare")); }
+    ~PreparationThread() { stop(); }
+
+    QThread *ensureStarted()
     {
-        thread.setObjectName(QStringLiteral("TerminalPrepare"));
-        thread.start();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!thread.isRunning()) {
+            thread.start();
+        }
+        if (!postRoutineRegistered && QCoreApplication::instance() && !QCoreApplication::closingDown()) {
+            postRoutineRegistered = true;
+            qAddPostRoutine(&stopShared);
+        }
+        return &thread;
     }
-    ~PreparationThread()
+
+    void stop()
     {
-        thread.quit();
-        thread.wait();
+        std::lock_guard<std::mutex> lock(mutex);
+        postRoutineRegistered = false;
+        if (thread.isRunning()) {
+            thread.quit();
+            thread.wait();
+        }
     }
+
+    static PreparationThread &instance()
+    {
+        static PreparationThread shared;
+        return shared;
+    }
+
+    static void stopShared() { instance().stop(); }
 };
 
 QThread *preparationThread()
 {
-    static PreparationThread shared;
-    return &shared.thread;
+    return PreparationThread::instance().ensureStarted();
 }
 
 } // namespace
@@ -97,7 +83,11 @@ QThread *preparationThread()
 // Lives and dies on preparation thread (QRawFont affinity); outlives preparer so checks owner.
 class TerminalFramePreparer::Worker final : public QObject {
 public:
-    ~Worker() override { glyphs.reset(); }
+    ~Worker() override
+    {
+        glyphs.reset();
+        span::graphics::FontFallback::releaseThreadResources();
+    }
 
     std::shared_ptr<TerminalGlyphCache> glyphs;
     std::mutex ownerMutex;
@@ -167,7 +157,7 @@ TerminalFramePreparer::prepare(const TerminalPreparedFrame *previous,
     }
 
     if (batchRows.size() >= 2) {
-        glyphs->load(collectGlyphCells(lines, batchRows, style.fonts));
+        glyphs->preload(lines, batchRows);
     }
 
     for (const qsizetype rowIndex : std::as_const(batchRows)) {
@@ -186,16 +176,27 @@ TerminalFramePreparer::prepare(const TerminalPreparedFrame *previous,
 }
 
 void TerminalFramePreparer::setStyle(const TerminalRenderStyle &style) {
+    {
+        QMutexLocker lock(&m_mutex);
+        if (m_style.generation == style.generation) return;
+    }
+    // Detach GUI-thread QFont engine caches before handing style to the preparation thread.
+    TerminalRenderStyle isolated = style;
+    isolated.fonts.isolate();
     QMutexLocker lock(&m_mutex);
-    if (m_style.generation == style.generation) return;
-    m_style = style;
+    if (m_style.generation == isolated.generation) return;
+    m_style = std::move(isolated);
     m_reprepare = true;
     if (m_pending || m_previous) scheduleLocked();
 }
 
-void TerminalFramePreparer::submit(std::shared_ptr<const TerminalFrameSnapshot> snapshot) {
+void TerminalFramePreparer::submit(std::shared_ptr<const TerminalFrameSnapshot> snapshot)
+{
     if (!snapshot) return;
     QMutexLocker lock(&m_mutex);
+    if (snapshot == m_pending) return;
+    if (m_pending && snapshot->transportEpoch == m_pending->transportEpoch && snapshot->sequence <= m_pending->sequence)
+        return;
     m_pending = std::move(snapshot);
     scheduleLocked();
 }
@@ -227,7 +228,8 @@ void TerminalFramePreparer::scheduleLocked() {
         Qt::QueuedConnection);
 }
 
-void TerminalFramePreparer::run() {
+void TerminalFramePreparer::run()
+{
     for (;;) {
         std::shared_ptr<const TerminalFrameSnapshot> snapshot;
         std::shared_ptr<const TerminalPreparedFrame> previous;
@@ -237,7 +239,8 @@ void TerminalFramePreparer::run() {
             QMutexLocker lock(&m_mutex);
             snapshot = std::move(m_pending);
             m_pending.reset();
-            if (!snapshot && m_reprepare && m_previous) snapshot = m_previous->snapshot;
+            const bool reprepare = m_reprepare;
+            if (!snapshot && reprepare && m_previous) snapshot = m_previous->snapshot;
             m_reprepare = false;
             if (!snapshot) {
                 m_scheduled = false;
@@ -245,6 +248,9 @@ void TerminalFramePreparer::run() {
             }
             previous = m_previous;
             if (m_workerStyle.generation != m_style.generation) style = m_style;
+            if (previous && snapshot == previous->snapshot && style.generation == 0 && !reprepare) {
+                continue;
+            }
             epoch = m_resetEpoch;
         }
         if (style.generation != 0) {

@@ -24,20 +24,39 @@ Item {
         return "transparent"
     }
 
+    function openNameDialog(heading: string, placeholder: string, confirmLabel: string,
+                            callback: var, initialText: string): void {
+        nameDialogLoader.active = true
+        if (nameDialogLoader.item)
+            nameDialogLoader.item.popup.openFor(heading, placeholder, confirmLabel, callback, initialText)
+    }
+
+    function openContextMenu(source: Item, x: real, y: real, items: var): void {
+        contextMenuLoader.active = true
+        if (contextMenuLoader.item)
+            contextMenuLoader.item.popup.openAt(source, x, y, items)
+    }
+
+    function openDeleteConfirm(titleText: string, bodyText: string, actionText: string, action: var): void {
+        deleteConfirmLoader.active = true
+        if (deleteConfirmLoader.item)
+            deleteConfirmLoader.item.popup.openFor(titleText, bodyText, actionText, action)
+    }
+
     function newFile(parentPath: string): void {
-        nameDialog.openFor(qsTr("New file"), qsTr("name.txt"), qsTr("Create"), function(name) {
+        openNameDialog(qsTr("New file"), qsTr("name.txt"), qsTr("Create"), function(name) {
             fileTreeModel.createFile(parentPath, name)
-        })
+        }, "")
     }
 
     function newFolder(parentPath: string): void {
-        nameDialog.openFor(qsTr("New folder"), qsTr("folder"), qsTr("Create"), function(name) {
+        openNameDialog(qsTr("New folder"), qsTr("folder"), qsTr("Create"), function(name) {
             fileTreeModel.createFolder(parentPath, name)
-        })
+        }, "")
     }
 
     function promptRename(rowPath: string, currentName: string): void {
-        nameDialog.openFor(qsTr("Rename"), qsTr("new name"), qsTr("Rename"), function(name) {
+        openNameDialog(qsTr("Rename"), qsTr("new name"), qsTr("Rename"), function(name) {
             fileTreeModel.renamePath(rowPath, name)
         }, currentName)
     }
@@ -58,7 +77,7 @@ Item {
     }
 
     function openRootMenu(source: Item, x: real, y: real): void {
-        contextMenu.openAt(source, x, y, [
+        openContextMenu(source, x, y, [
             { text: qsTr("New file"), icon: "file-plus", action: function() { root.newFile(root.projectPath) } },
             { text: qsTr("New folder"), icon: "folder-plus", action: function() { root.newFolder(root.projectPath) } },
             { separator: true },
@@ -82,7 +101,7 @@ Item {
             return
         }
         if (directory) {
-            contextMenu.openAt(source, x, y, [
+            openContextMenu(source, x, y, [
                 { text: qsTr("New file"), icon: "file-plus", action: function() { root.newFile(rowPath) } },
                 { text: qsTr("New folder"), icon: "folder-plus", action: function() { root.newFolder(rowPath) } },
                 { separator: true },
@@ -125,12 +144,12 @@ Item {
                 action: function() { root.confirmDelete(rowPath, rowName, false) }
             }
         )
-        contextMenu.openAt(source, x, y, items)
+        openContextMenu(source, x, y, items)
     }
 
     function confirmDelete(rowPath: string, rowName: string, isDirectory: bool): void {
         if (isDirectory) {
-            deleteConfirm.openFor(
+            openDeleteConfirm(
                 qsTr("Delete folder"),
                 qsTr("Move “%1” and its contents to trash?").arg(rowName),
                 qsTr("Delete"),
@@ -296,7 +315,36 @@ Item {
         }
     }
 
-    NameDialog { id: nameDialog }
-    AppContextMenu { id: contextMenu }
-    ConfirmDialog { id: deleteConfirm }
+    Loader {
+        id: nameDialogLoader
+        active: false
+        sourceComponent: Component {
+            Item {
+                property alias popup: nameDialog
+                NameDialog { id: nameDialog }
+            }
+        }
+    }
+
+    Loader {
+        id: contextMenuLoader
+        active: false
+        sourceComponent: Component {
+            Item {
+                property alias popup: contextMenu
+                AppContextMenu { id: contextMenu }
+            }
+        }
+    }
+
+    Loader {
+        id: deleteConfirmLoader
+        active: false
+        sourceComponent: Component {
+            Item {
+                property alias popup: deleteConfirm
+                ConfirmDialog { id: deleteConfirm }
+            }
+        }
+    }
 }

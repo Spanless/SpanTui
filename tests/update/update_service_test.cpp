@@ -119,6 +119,7 @@ private slots:
     void init();
     void rejectsUnstableOrIncompleteReleases();
     void classifiesTheRunningImage();
+    void localApplyRefusesDigestMismatch();
     void remoteApplyRefusesDigestMismatch();
     void remoteApplyStartsTheDownloadedInstaller();
 
@@ -232,6 +233,45 @@ void UpdateServiceTest::classifiesTheRunningImage()
     service.setImageDirectory(devBundle);
     QCOMPARE(service.cannotInstallReason(), developmentReason);
     QCOMPARE(status.count(), 5);
+}
+
+void UpdateServiceTest::localApplyRefusesDigestMismatch()
+{
+    QTemporaryDir image;
+    QTemporaryDir packages;
+    QVERIFY(image.isValid() && packages.isValid());
+    QVERIFY(writeInstalledImage(image.path(), QStringLiteral("1.0.0"), QStringLiteral("2026-01-01T00:00:00Z")));
+    const QString version = QStringLiteral("999.0.0");
+    const QString fileName = installerName(version);
+    const QString slot = packages.filePath(version + QStringLiteral("/") + InstallerSource::platformSlot());
+    QVERIFY(writeFile(QDir(slot).filePath(fileName), QByteArrayLiteral("local installer bytes")));
+    const QJsonObject manifest{
+        {QStringLiteral("version"), version},
+        {QStringLiteral("builtAtUtc"), QStringLiteral("2026-01-02T00:00:00Z")},
+        {QStringLiteral("artifacts"),
+         QJsonArray{QJsonObject{{QStringLiteral("file"), fileName},
+                                {QStringLiteral("sha256"), QString(64, QLatin1Char('0'))}}}},
+    };
+    QVERIFY(writeFile(QDir(slot).filePath(InstallerSource::manifestFileName()), QJsonDocument(manifest).toJson()));
+
+    UpdateService service;
+    service.setImageDirectory(image.path());
+    service.setLocalSourcePath(packages.path());
+    service.setLocalSourceEnabled(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!service.busy(), 5000);
+    QVERIFY(service.updateAvailable());
+
+    QSignalSpy finished(&service, &UpdateService::progressFinished);
+    QSignalSpy failed(&service, &UpdateService::updateFailed);
+    QVERIFY(service.applyAndRestart());
+    QTRY_VERIFY_WITH_TIMEOUT(!service.busy(), 10000);
+    QCOMPARE(failed.count(), 1);
+    QCOMPARE(outcomeOf(finished), OperationOutcome::Failed);
+    QVERIFY(!service.applying());
+    QCOMPARE(service.applySteps().size(), 3);
+    QCOMPARE(service.applyStep(), 1);
+    QCOMPARE(service.applyError(), failed.at(0).at(0).toString());
+    QVERIFY(!QFileInfo::exists(QDir(updatesDirectory()).filePath(fileName)));
 }
 
 void UpdateServiceTest::remoteApplyRefusesDigestMismatch()

@@ -13,6 +13,7 @@
 #include <shellapi.h>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -115,13 +116,12 @@ struct AutoHideTaskbarCache {
     std::atomic_bool refreshRequested{false};
 };
 
-QRect physicalItemRect(const QQuickWindow *window, const QQuickItem *item)
+QRect physicalItemRect(const QQuickWindow *window, const QQuickItem *item, qreal dpr)
 {
     if (!item || !item->isVisible() || !window) {
         return QRect();
     }
     const QRectF scene = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
-    const qreal dpr = window->devicePixelRatio();
     return QRectF(scene.x() * dpr, scene.y() * dpr, scene.width() * dpr, scene.height() * dpr).toRect();
 }
 
@@ -299,10 +299,25 @@ void WindowChrome::setTitleBarHeight(int logicalHeight) {
     m_titleBarHeight = logicalHeight;
 }
 
-void WindowChrome::addInteractiveItem(QQuickItem *item) {
-    if (item && !m_interactiveItems.contains(item)) {
-        m_interactiveItems.push_back(item);
+void WindowChrome::addInteractiveItem(QQuickItem *item)
+{
+    if (!item) {
+        return;
     }
+    m_interactiveItems.erase(std::remove_if(m_interactiveItems.begin(), m_interactiveItems.end(),
+                                            [](const QPointer<QQuickItem> &entry) { return entry.isNull(); }),
+                             m_interactiveItems.end());
+    if (m_interactiveItems.contains(item)) {
+        return;
+    }
+    m_interactiveItems.push_back(item);
+    connect(item, &QObject::destroyed, this, [this](QObject *destroyed) {
+        m_interactiveItems.erase(std::remove_if(m_interactiveItems.begin(), m_interactiveItems.end(),
+                                                [destroyed](const QPointer<QQuickItem> &entry) {
+                                                    return entry.isNull() || entry.data() == destroyed;
+                                                }),
+                                 m_interactiveItems.end());
+    });
 }
 
 bool WindowChrome::nativeMoveOrResizeHeld(const QWindow *window)
@@ -420,31 +435,48 @@ bool WindowChrome::nativeEventFilter(const QByteArray &eventType, void *message,
         ScreenToClient(hwnd, &pt);
         RECT rc{};
         GetClientRect(hwnd, &rc);
+        const QPoint pos(pt.x, pt.y);
+        const QSize clientSize(rc.right - rc.left, rc.bottom - rc.top);
+        const bool maximized = IsZoomed(hwnd) != FALSE;
         const qreal dpr = m_window->devicePixelRatio();
+        const int resizeBand = maximized ? 0 : resizeBandWidth(hwnd);
+        const int titleBarHeightPx = qRound(m_titleBarHeight * dpr);
 
-        QVector<QRect> interactive;
-        interactive.reserve(m_interactiveItems.size());
-        for (const auto &item : m_interactiveItems) {
-            const QRect rect = physicalItemRect(m_window, item);
-            if (rect.isValid()) {
-                interactive.push_back(rect);
-            }
-        }
-
-        const HitRegion region = window_chrome_geometry::hitTest(
-            QPoint(pt.x, pt.y),
-            QSize(rc.right - rc.left, rc.bottom - rc.top),
-            resizeBandWidth(hwnd),
-            qRound(m_titleBarHeight * dpr),
-            QRect(),
-            interactive,
-            IsZoomed(hwnd) != FALSE);
-
-        if (region == HitRegion::Client) {
+        const HitRegion coarse =
+            window_chrome_geometry::hitTest(pos, clientSize, resizeBand, titleBarHeightPx, QRect(), {}, maximized);
+        if (coarse == HitRegion::Client) {
             return false;
         }
-        // HTNOWHERE avoids eating taskbar/desktop clicks in maximized overhang.
-        *result = hitRegionToNative(region);
+        if (coarse != HitRegion::Caption) {
+            // HTNOWHERE avoids eating taskbar/desktop clicks in maximized overhang.
+            *result = hitRegionToNative(coarse);
+            return true;
+        }
+
+        qsizetype write = 0;
+        bool onInteractive = false;
+        for (qsizetype i = 0; i < m_interactiveItems.size(); ++i) {
+            const QPointer<QQuickItem> item = m_interactiveItems.at(i);
+            if (!item) {
+                continue;
+            }
+            if (write != i) {
+                m_interactiveItems[write] = item;
+            }
+            ++write;
+            if (!onInteractive) {
+                const QRect rect = physicalItemRect(m_window, item, dpr);
+                if (rect.isValid() && rect.contains(pos)) {
+                    onInteractive = true;
+                }
+            }
+        }
+        m_interactiveItems.resize(write);
+
+        if (onInteractive) {
+            return false;
+        }
+        *result = HTCAPTION;
         return true;
     }
 

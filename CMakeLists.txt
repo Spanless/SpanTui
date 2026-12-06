@@ -335,6 +335,7 @@ qt_add_qml_module(SpanTui
         qml/components/common/GridCol.qml
         qml/components/common/GridRow.qml
         qml/components/common/HelpTooltip.qml
+        qml/components/common/HoverTip.qml
         qml/components/common/Icon.qml
         qml/components/common/InlineBanner.qml
         qml/components/common/ListItem.qml
@@ -624,8 +625,9 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         COMMAND SpanTui
                 --data-dir "${_smoke_temp}/data"
                 "--workspace-shot=${_smoke_temp}/workspace-smoke.png"
-                "--workspace-shot-project=${_smoke_temp}"
+                "--workspace-shot-project=${_smoke_temp}/project"
                 --workspace-shot-terminal
+                --workspace-shot-ui-audit
                 --workspace-shot-delay-ms=500
                 "--resource-report=${_smoke_temp}/workspace-smoke-resources.jsonl"
                 --trace-viewport)
@@ -644,11 +646,13 @@ spantui_add_library_test(core_unit_tests
 
 spantui_add_library_test(documents_unit_tests
     tests/documents/documents_unit_tests_main.cpp
+    OFFSCREEN
     LIBS SpanDocuments
     SOURCES
         tests/documents/text_buffer_test.cpp
         tests/documents/editor_controller_test.cpp
         tests/documents/document_manager_test.cpp
+        tests/documents/code_viewport_test.cpp
         tests/markdown/markdown_network_policy_test.cpp)
 
 spantui_add_library_test(workspace_unit_tests

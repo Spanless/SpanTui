@@ -3,6 +3,8 @@
 #include <QEvent>
 #include <QGuiApplication>
 
+#include <algorithm>
+
 namespace span::application {
 
 IdleGovernor::IdleGovernor(QObject *parent)
@@ -11,10 +13,8 @@ IdleGovernor::IdleGovernor(QObject *parent)
     m_inputTimer.setSingleShot(true);
     m_inputTimer.setTimerType(Qt::CoarseTimer);
     m_inputTimer.setInterval(m_inputTimeoutMs);
-    connect(&m_inputTimer, &QTimer::timeout, this, [this]() {
-        m_inputTimedOut = true;
-        recomputeIdle();
-    });
+    connect(&m_inputTimer, &QTimer::timeout, this, &IdleGovernor::onInputTimeout);
+    m_lastActivity.start();
     m_inputTimer.start();
 }
 
@@ -28,7 +28,8 @@ void IdleGovernor::setInputTimeoutMs(int ms)
     m_inputTimeoutMs = ms;
     m_inputTimer.setInterval(ms);
     if (m_inputTimer.isActive()) {
-        m_inputTimer.start();
+        m_lastActivity.restart();
+        m_inputTimer.start(ms);
     }
 }
 
@@ -47,8 +48,23 @@ void IdleGovernor::attach(QGuiApplication *app)
 
 void IdleGovernor::noteActivity()
 {
-    m_inputTimedOut = false;
-    m_inputTimer.start();
+    m_lastActivity.restart();
+    if (m_inputTimedOut || !m_inputTimer.isActive()) {
+        m_inputTimedOut = false;
+        m_inputTimer.start(m_inputTimeoutMs);
+    }
+    recomputeIdle();
+}
+
+void IdleGovernor::onInputTimeout()
+{
+    const qint64 elapsed = m_lastActivity.isValid() ? std::max<qint64>(0, m_lastActivity.elapsed()) : m_inputTimeoutMs;
+    const qint64 remaining = static_cast<qint64>(m_inputTimeoutMs) - elapsed;
+    if (remaining > 0) {
+        m_inputTimer.start(static_cast<int>(remaining));
+        return;
+    }
+    m_inputTimedOut = true;
     recomputeIdle();
 }
 

@@ -13,116 +13,37 @@ Item {
     readonly property GitItemModel historyModel: gitRepository ? gitRepository.history : null
 
     property string query: ""
-    readonly property bool filtering: query.trim().length > 0
+    readonly property bool filtering: historyProxy.filtering
+    property bool activated: false
 
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
-    readonly property real hairline: PixelGrid.hairline(renderDpr)
-
-    readonly property real lanePitchMax: 14
-    readonly property real lanePitchMin: 7
+    readonly property int rowHeight: PixelGrid.snapSize(Theme.sizeMd, renderDpr)
     readonly property real graphPad: 12
-    readonly property real graphMaxWidth: Math.max(graphPad * 2,
-                                                   Math.min(200, width * 0.32))
-    readonly property real nodeRadius: 3.5
-    readonly property real nodeGap: 1.5
-    readonly property real headRingGap: 2.5
-    readonly property real lineWidth: Math.max(1.5, hairline * 2)
-    readonly property real pathLineWidth: lineWidth * 1.35
-    readonly property int graphLanes: filtering ? 1 : Math.max(1, laneMax)
-    readonly property real lanePitch: graphLanes <= 1 ? lanePitchMax
-        : Math.max(lanePitchMin, Math.min(lanePitchMax,
-              (graphMaxWidth - graphPad * 2) / (graphLanes - 1)))
-    readonly property real graphWidth: PixelGrid.snapSize(
-        Math.min(graphMaxWidth, graphPad * 2 + (graphLanes - 1) * lanePitch), renderDpr)
+    readonly property real graphMaxWidth: Math.max(graphPad * 2, Math.min(200, width * 0.32))
+    readonly property int refLimit: root.width >= 600 ? 2 : root.width >= 400 ? 1 : 0
+    readonly property bool showAuthor: root.width >= 660
+    readonly property bool showDate: root.width >= 480
+    readonly property bool showLongDate: root.width >= 760
 
-    function laneX(lane: var): real {
-        return PixelGrid.snap(graphPad + Number(lane) * lanePitch, renderDpr)
-    }
-    function graphColor(slot: var): var {
-        const palette = Theme.gitGraph
-        return palette[Math.abs(Number(slot || 0)) % palette.length]
-    }
-
-    // Plain JS maps mutated in place; bindings depend on indexRevision.
-    property var rowOfHash: ({})
-    property var firstParentOf: ({})
-    property int laneMax: 1
-    property int indexRevision: 0
-
-    function indexRows(first: int, last: int): void {
-        const model = historyModel
-        if (!model)
-            return
-        let lanes = laneMax
-        for (let i = first; i <= last; ++i) {
-            const item = model.itemAt(i)
-            if (!item || !item.hash)
-                continue
-            rowOfHash[item.hash] = i
-            const parents = item.parents || []
-            if (parents.length > 0)
-                firstParentOf[item.hash] = parents[0]
-            lanes = Math.max(lanes, Number(item.laneCount || 1))
-        }
-        laneMax = lanes
-        ++indexRevision
-    }
-    function rebuildIndex(): void {
-        rowOfHash = ({})
-        firstParentOf = ({})
-        laneMax = 1
-        if (historyModel && historyModel.count > 0)
-            indexRows(0, historyModel.count - 1)
-        else
-            ++indexRevision
-    }
-    onHistoryModelChanged: rebuildIndex()
-    Component.onCompleted: rebuildIndex()
-    Connections {
-        target: root.historyModel
-        function onRowsInserted(parent, first, last) {
-            if (last + 1 < root.historyModel.count)
-                root.rebuildIndex()
-            else
-                root.indexRows(first, last)
-        }
-        function onRowsRemoved(): void { root.rebuildIndex() }
-        function onRowsMoved(): void { root.rebuildIndex() }
-        function onModelReset(): void { root.rebuildIndex() }
-    }
-
-    property string graphHoverHash: ""
     readonly property string selectedHash: gitRepository ? gitRepository.selectedCommit : ""
-    readonly property string pathHead: graphHoverHash.length > 0 ? graphHoverHash : selectedHash
-    readonly property var pathRows: tracePath(pathHead, indexRevision)
-    readonly property bool pathActive: !filtering && pathRows[pathHead] !== undefined
 
-    function tracePath(head: string, revision: int): var {
-        const path = {}
-        if (!head || rowOfHash[head] === undefined)
-            return path
-        path[head] = -1
-        let hash = head
-        for (;;) {
-            const parent = firstParentOf[hash]
-            if (!parent || path[parent] !== undefined)
-                break
-            path[parent] = rowOfHash[hash]
-            if (rowOfHash[parent] === undefined)
-                break
-            hash = parent
+    onVisibleChanged: {
+        if (visible) {
+            activated = true
+        } else {
+            hoverRow = null
+            tipRow = null
         }
-        return path
     }
-    function segmentOnPath(segment: var, row: int, item: var): bool {
-        const path = pathRows
-        if (segment.kind === "in")
-            return path[item.hash] !== undefined && path[item.hash] >= 0
-        if (segment.kind === "out")
-            return path[item.hash] !== undefined
-                   && (item.parents || [])[0] === segment.target
-        const child = path[segment.target]
-        return child !== undefined && child >= 0 && child < row
+    Component.onCompleted: {
+        if (visible)
+            activated = true
+    }
+
+    GitHistoryFilterModel {
+        id: historyProxy
+        sourceHistory: root.activated ? root.historyModel : null
+        query: root.query
     }
 
     property Item hoverRow: null
@@ -144,16 +65,6 @@ Item {
         onTriggered: root.tipRow = null
     }
 
-    function commitMatches(item: var): bool {
-        const normalized = query.trim().toLowerCase()
-        if (normalized.length === 0)
-            return true
-        return String(item.subject || "").toLowerCase().indexOf(normalized) >= 0
-            || String(item.shortHash || "").toLowerCase().indexOf(normalized) >= 0
-            || String(item.hash || "").toLowerCase().indexOf(normalized) >= 0
-            || String(item.author || "").toLowerCase().indexOf(normalized) >= 0
-    }
-
     function shortDate(value: var): string {
         const date = String(value || "").replace("T", " ")
         return date.length > 16 ? date.substring(0, 16) : date
@@ -165,6 +76,8 @@ Item {
     }
 
     function rowRefs(decorations: var, limit: int): var {
+        if (limit <= 0)
+            return []
         const refs = []
         const locals = {}
         const source = decorations || []
@@ -194,8 +107,6 @@ Item {
             refs.push(ref)
         }
         refs.sort((a, b) => (b.head === true) - (a.head === true))
-        if (limit <= 0)
-            return []
         if (refs.length <= limit)
             return refs
         const shown = refs.slice(0, limit)
@@ -204,6 +115,8 @@ Item {
     }
 
     function isHeadCommit(item: var): bool {
+        if (!item)
+            return false
         const refs = item.decorations || []
         for (let i = 0; i < refs.length; ++i) {
             if (refs[i].head === true)
@@ -213,61 +126,60 @@ Item {
     }
 
     function showCommit(item: var): void {
-        if (!item || !item.hash)
+        if (!item || !item.hash || !gitRepository)
             return
         gitRepository.selectHistoryCommit(item.hash)
     }
 
     function selectRow(row: int): void {
-        if (!historyModel || row < 0 || row >= historyModel.count)
+        if (row < 0 || row >= historyProxy.count)
             return
-        showCommit(historyModel.itemAt(row))
+        showCommit(historyProxy.itemAt(row))
         historyList.positionViewAtIndex(row, ListView.Contain)
     }
 
+    function clearQuery(): void {
+        query = ""
+        if (filterBar.text.length > 0)
+            filterBar.text = ""
+    }
+
     function goToCommit(hash: string): void {
-        const row = rowOfHash[hash]
-        if (row === undefined || !historyModel)
+        const sourceRow = historyProxy.sourceRowOfHash(hash)
+        if (sourceRow < 0)
             return
-        if (!commitMatches(historyModel.itemAt(row)))
-            query = ""
-        Qt.callLater(function() { root.selectRow(row) })
+        const proxyRow = historyProxy.proxyRowForSourceRow(sourceRow)
+        if (proxyRow >= 0) {
+            selectRow(proxyRow)
+            return
+        }
+        clearQuery()
+        Qt.callLater(function() {
+            const nextRow = historyProxy.rowOfHash(hash)
+            if (nextRow >= 0)
+                root.selectRow(nextRow)
+        })
     }
 
     function stepSelection(delta: int): void {
-        const model = historyModel
-        if (!model || model.count === 0 || delta === 0)
+        const count = historyProxy.count
+        if (count === 0 || delta === 0)
             return
-        const dir = delta > 0 ? 1 : -1
-        const current = rowOfHash[selectedHash]
-        let row = current === undefined ? (dir > 0 ? -1 : model.count) : current
-        if (!filtering) {
-            selectRow(Math.max(0, Math.min(model.count - 1, row + delta)))
-            return
-        }
-        let remaining = Math.abs(delta)
-        let target = -1
-        for (let i = row + dir; i >= 0 && i < model.count; i += dir) {
-            if (!commitMatches(model.itemAt(i)))
-                continue
-            target = i
-            if (--remaining === 0)
-                break
-        }
-        if (target >= 0)
-            selectRow(target)
+        const current = historyProxy.rowOfHash(selectedHash)
+        const base = current < 0 ? (delta > 0 ? -1 : count) : current
+        selectRow(Math.max(0, Math.min(count - 1, base + delta)))
     }
 
     function handleListKey(event: KeyEvent): void {
         const pageRows = Math.max(1, Math.floor(historyList.height / Theme.sizeMd) - 1)
-        const allRows = historyModel ? historyModel.count : 0
+        const allRows = historyProxy.count
         if (event.key === Qt.Key_Up) stepSelection(-1)
         else if (event.key === Qt.Key_Down) stepSelection(1)
         else if (event.key === Qt.Key_PageUp) stepSelection(-pageRows)
         else if (event.key === Qt.Key_PageDown) stepSelection(pageRows)
         else if (event.key === Qt.Key_Home) stepSelection(-allRows)
         else if (event.key === Qt.Key_End) stepSelection(allRows)
-        else if (event.key === Qt.Key_Escape && filtering) query = ""
+        else if (event.key === Qt.Key_Escape && filtering) clearQuery()
         else if (Shortcuts.matches("git.copyHash", event.key, event.modifiers)
                  && selectedHash.length > 0)
             Clipboard.copyText(selectedHash)
@@ -295,7 +207,7 @@ Item {
                       ? qsTr("Go to parent %1 (%2)").arg(i + 1).arg(shortParent)
                       : qsTr("Go to parent (%1)").arg(shortParent),
                 icon: "arrow-down",
-                enabled: root.rowOfHash[parent] !== undefined,
+                enabled: historyProxy.sourceRowOfHash(parent) >= 0,
                 action: function() { root.goToCommit(parent) }
             })
         }
@@ -313,22 +225,14 @@ Item {
         visible: Boolean(root.gitRepository) && !root.gitRepository.historyViewLoading
 
         FilterBar {
+            id: filterBar
             Layout.fillWidth: true
             placeholderText: qsTr("Filter commits")
             text: root.query
             onEdited: text => root.query = text
             onAccepted: {
-                const model = root.historyModel
-                const current = root.rowOfHash[root.selectedHash]
-                if (model && (current === undefined
-                              || !root.commitMatches(model.itemAt(current)))) {
-                    for (let i = 0; i < model.count; ++i) {
-                        if (root.commitMatches(model.itemAt(i))) {
-                            root.selectRow(i)
-                            break
-                        }
-                    }
-                }
+                if (historyProxy.count > 0 && historyProxy.rowOfHash(root.selectedHash) < 0)
+                    root.selectRow(0)
                 historyList.forceActiveFocus()
             }
         }
@@ -337,256 +241,146 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-        DesktopListView {
-            id: historyList
-            anchors.fill: parent
-            anchors.rightMargin: -Theme.spaceMd
-            model: root.historyModel
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            reuseItems: true
-            keyNavigationEnabled: false
-            activeFocusOnTab: true
-            // Claim bound chord before macOS menu bar Copy or window shortcuts.
-            Keys.onShortcutOverride: event => {
-                event.accepted = root.selectedHash.length > 0
-                    && Shortcuts.matches("git.copyHash", event.key, event.modifiers)
-            }
-            Keys.onPressed: event => root.handleListKey(event)
-            onAtYEndChanged: {
-                if (atYEnd && count > 0 && root.gitRepository)
-                    root.gitRepository.loadMoreHistory()
-            }
-
-        delegate: Item {
-            id: commitRow
-            required property var item
-            required property int index
-            readonly property bool matches: root.commitMatches(item)
-            readonly property bool selected: Boolean(item && item.hash === root.selectedHash)
-            readonly property int rowH: PixelGrid.snapSize(Theme.sizeMd, root.renderDpr)
-            width: historyList.width - Theme.spaceMd
-            height: (!root.filtering || matches) ? rowH : 0
-            visible: matches
-            clip: true
-            ListView.onReused: graph.requestPaint()
-            ListView.onPooled: {
-                if (root.hoverRow === commitRow)
-                    root.hoverRow = null
-                if (root.tipRow === commitRow)
-                    root.tipRow = null
-                if (root.graphHoverHash === commitRow.item.hash)
-                    root.graphHoverHash = ""
-            }
-            onSelectedChanged: graph.requestPaint()
-
-            ListItem {
+            DesktopListView {
+                id: historyList
                 anchors.fill: parent
-                selected: commitRow.selected
-                cursorShape: Qt.PointingHandCursor
-                onClicked: mouse => {
-                    historyList.forceActiveFocus()
-                    if (mouse.button === Qt.RightButton)
-                        root.openCommitMenu(this, mouse.x, mouse.y, commitRow.item)
-                    else
-                        root.showCommit(commitRow.item)
+                anchors.rightMargin: -Theme.spaceMd
+                model: historyProxy
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                reuseItems: true
+                keyNavigationEnabled: false
+                activeFocusOnTab: true
+                // Claim bound chord before macOS menu bar Copy or window shortcuts.
+                Keys.onShortcutOverride: event => {
+                    event.accepted = root.selectedHash.length > 0
+                        && Shortcuts.matches("git.copyHash", event.key, event.modifiers)
                 }
-                onHoveredChanged: {
-                    if (hovered)
-                        root.hoverRow = commitRow
-                    else if (root.hoverRow === commitRow)
-                        root.hoverRow = null
+                Keys.onPressed: event => root.handleListKey(event)
+                onAtYEndChanged: {
+                    if (atYEnd && count > 0 && root.gitRepository)
+                        root.gitRepository.loadMoreHistory()
+                }
+
+                delegate: Item {
+                    id: commitRow
+                    required property var item
+                    required property int index
+                    readonly property bool selected: Boolean(item && item.hash === root.selectedHash)
+                    width: historyList.width - Theme.spaceMd
+                    height: root.rowHeight
+
+                    ListView.onPooled: {
+                        if (root.hoverRow === commitRow)
+                            root.hoverRow = null
+                        if (root.tipRow === commitRow)
+                            root.tipRow = null
+                    }
+
+                    ListItem {
+                        anchors.fill: parent
+                        selected: commitRow.selected
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: mouse => {
+                            historyList.forceActiveFocus()
+                            if (mouse.button === Qt.RightButton)
+                                root.openCommitMenu(this, mouse.x, mouse.y, commitRow.item)
+                            else
+                                root.showCommit(commitRow.item)
+                        }
+                        onHoveredChanged: {
+                            if (hovered)
+                                root.hoverRow = commitRow
+                            else if (root.hoverRow === commitRow)
+                                root.hoverRow = null
+                        }
+                    }
+
+                    RowLayout {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.spaceSm + commitGraph.graphWidth + Theme.spaceSm
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.rightMargin: Theme.spaceMd
+                        spacing: Theme.spaceMd
+
+                        UiText {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: commitRow.item ? commitRow.item.subject : ""
+                            size: "md"
+                            emphasis: root.isHeadCommit(commitRow.item)
+                            elide: Text.ElideRight
+                        }
+                        Repeater {
+                            model: root.rowRefs(commitRow.item ? commitRow.item.decorations : null, root.refLimit)
+                            delegate: GitRefBadge {
+                                required property var modelData
+                                ref: modelData
+                            }
+                        }
+                        UiText {
+                            visible: root.showAuthor
+                            Layout.preferredWidth: visible ? 92 : 0
+                            Layout.minimumWidth: 0
+                            Layout.maximumWidth: visible ? 92 : 0
+                            text: commitRow.item ? commitRow.item.author : ""
+                            tone: "muted"
+                            size: "sm"
+                            elide: Text.ElideRight
+                        }
+                        UiText {
+                            visible: root.showDate
+                            Layout.preferredWidth: visible ? implicitWidth : 0
+                            Layout.minimumWidth: Layout.preferredWidth
+                            Layout.maximumWidth: Layout.preferredWidth
+                            text: commitRow.item
+                                  ? (root.showLongDate
+                                     ? root.shortDate(commitRow.item.date)
+                                     : root.compactDate(commitRow.item.date))
+                                  : ""
+                            tone: "muted"
+                            size: "sm"
+                            elide: Text.ElideNone
+                        }
+                    }
                 }
             }
 
-            Canvas {
-                id: graph
-                anchors.left: parent.left
-                anchors.leftMargin: Theme.spaceSm
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: root.graphWidth
-
-                readonly property real nodeX: root.filtering
-                    ? root.laneX(0) : root.laneX(commitRow.item.nodeLane || 0)
-                // HoverHandler never grabs, so row hover/click/card keep working.
-                readonly property bool nodeHot: graphHover.hovered
-                    && Math.abs(graphHover.point.position.x - nodeX)
-                       <= root.nodeRadius + root.lanePitchMin
+            GitCommitGraphItem {
+                id: commitGraph
+                x: Theme.spaceSm
+                y: 0
+                width: graphWidth
+                height: historyList.height
+                z: Theme.zRaised
+                model: historyProxy
+                selectedHash: root.selectedHash
+                scrollY: historyList.contentY - historyList.originY
+                rowHeight: root.rowHeight
+                devicePixelRatio: root.renderDpr
+                palette: Theme.gitGraph
+                fadeSegment: Theme.fadeMd
+                fadeNode: Theme.fadeLg
+                graphMaxWidth: root.graphMaxWidth
+                hoverActive: graphHover.hovered
+                hoverPosition: graphHover.point.position
 
                 HoverHandler {
                     id: graphHover
-                    onHoveredChanged: {
-                        if (hovered)
-                            root.graphHoverHash = commitRow.item.hash || ""
-                        else if (root.graphHoverHash === commitRow.item.hash)
-                            root.graphHoverHash = ""
-                    }
-                }
-                onNodeHotChanged: requestPaint()
-
-                function curve(ctx: var, x0: real, y0: real, x1: real, y1: real): void {
-                    ctx.moveTo(x0, y0)
-                    if (x0 === x1) {
-                        ctx.lineTo(x1, y1)
-                        return
-                    }
-                    const dy = (y1 - y0) * 0.5
-                    ctx.bezierCurveTo(x0, y0 + dy, x1, y1 - dy, x1, y1)
-                }
-                function drawSegment(ctx: var, segment: var, middle: real): void {
-                    const fromX = root.laneX(segment.from)
-                    const toX = root.laneX(segment.to)
-                    ctx.strokeStyle = root.graphColor(segment.color)
-                    ctx.beginPath()
-                    if (segment.kind === "in") {
-                        curve(ctx, fromX, 0, toX, middle)
-                    } else if (segment.kind === "out") {
-                        curve(ctx, fromX, middle, toX, height)
-                    } else {
-                        curve(ctx, fromX, 0, fromX, middle)
-                        curve(ctx, fromX, middle, toX, height)
-                    }
-                    ctx.stroke()
-                }
-                function circle(ctx: var, x: real, y: real, r: real): void {
-                    ctx.beginPath()
-                    ctx.arc(x, y, r, 0, Math.PI * 2)
-                }
-
-                onPaint: {
-                    const ctx = getContext("2d")
-                    ctx.reset()
-                    const item = commitRow.item
-                    if (!item)
-                        return
-                    const middle = height * 0.5
-                    const tracing = root.pathActive
-                    ctx.lineCap = "round"
-
-                    if (!root.filtering) {
-                        const segments = item.graphSegments || []
-                        const pathSegments = []
-                        ctx.globalAlpha = tracing ? Theme.fadeMd : 1
-                        ctx.lineWidth = root.lineWidth
-                        for (let i = 0; i < segments.length; ++i) {
-                            if (tracing && root.segmentOnPath(segments[i], commitRow.index, item))
-                                pathSegments.push(segments[i])
-                            else
-                                drawSegment(ctx, segments[i], middle)
-                        }
-                        ctx.globalAlpha = 1
-                        ctx.lineWidth = root.pathLineWidth
-                        for (let i = 0; i < pathSegments.length; ++i)
-                            drawSegment(ctx, pathSegments[i], middle)
-                    }
-
-                    const color = root.graphColor(item.nodeColor || 0)
-                    const merge = (item.parents || []).length > 1
-                    const head = root.isHeadCommit(item)
-                    const onPath = !tracing || root.pathRows[item.hash] !== undefined
-                    const r = root.nodeRadius + ((commitRow.selected || graph.nodeHot) ? 1 : 0)
-                    const ringR = r + root.headRingGap
-                    ctx.globalAlpha = 1
-                    ctx.globalCompositeOperation = "destination-out"
-                    circle(ctx, nodeX, middle,
-                           head ? ringR + root.lineWidth : r + root.nodeGap)
-                    ctx.fill()
-                    ctx.globalCompositeOperation = "source-over"
-                    ctx.globalAlpha = onPath ? 1 : Theme.fadeLg
-                    ctx.fillStyle = color
-                    ctx.strokeStyle = color
-                    ctx.lineWidth = root.lineWidth
-                    if (merge) {
-                        circle(ctx, nodeX, middle, r - root.lineWidth * 0.5)
-                        ctx.stroke()
-                    } else {
-                        circle(ctx, nodeX, middle, r)
-                        ctx.fill()
-                    }
-                    if (head) {
-                        circle(ctx, nodeX, middle, ringR)
-                        ctx.stroke()
-                    }
-                }
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                Connections {
-                    target: commitRow
-                    ignoreUnknownSignals: true
-                    function onItemChanged(): void { graph.requestPaint() }
-                    function onIndexChanged(): void { graph.requestPaint() }
-                }
-                Connections {
-                    target: root
-                    function onRenderDprChanged(): void { graph.requestPaint() }
-                    function onLanePitchChanged(): void { graph.requestPaint() }
-                    function onPathRowsChanged(): void { graph.requestPaint() }
-                    function onPathActiveChanged(): void { graph.requestPaint() }
-                    function onFilteringChanged(): void { graph.requestPaint() }
-                }
-                Connections { target: Theme; function onDarkChanged(): void { graph.requestPaint() } }
-            }
-
-            RowLayout {
-                anchors.left: graph.right
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                anchors.leftMargin: Theme.spaceSm
-                anchors.rightMargin: Theme.spaceMd
-                spacing: Theme.spaceMd
-
-                UiText {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    text: commitRow.item.subject
-                    size: "md"
-                    emphasis: root.isHeadCommit(commitRow.item)
-                    elide: Text.ElideRight
-                }
-                Repeater {
-                    model: root.rowRefs(commitRow.item.decorations,
-                                        root.width >= 600 ? 2 : root.width >= 400 ? 1 : 0)
-                    delegate: GitRefBadge {
-                        required property var modelData
-                        ref: modelData
-                    }
-                }
-                UiText {
-                    visible: root.width >= 660
-                    Layout.preferredWidth: visible ? 92 : 0
-                    Layout.minimumWidth: 0
-                    Layout.maximumWidth: visible ? 92 : 0
-                    text: commitRow.item.author
-                    tone: "muted"
-                    size: "sm"
-                    elide: Text.ElideRight
-                }
-                UiText {
-                    visible: root.width >= 480
-                    Layout.preferredWidth: visible ? implicitWidth : 0
-                    Layout.minimumWidth: Layout.preferredWidth
-                    Layout.maximumWidth: Layout.preferredWidth
-                    text: root.width >= 760
-                          ? root.shortDate(commitRow.item.date)
-                          : root.compactDate(commitRow.item.date)
-                    tone: "muted"
-                    size: "sm"
-                    elide: Text.ElideNone
                 }
             }
-        }
-        }
         }
     }
 
     EmptyState {
         anchors.fill: parent
+        anchors.topMargin: root.filtering ? filterBar.height : 0
         active: Boolean(root.gitRepository)
                 && !root.gitRepository.historyViewLoading
                 && !root.gitRepository.commitViewLoading
-                && (!root.gitRepository.available || historyList.count === 0)
+                && (!root.gitRepository.available || (root.activated && historyProxy.count === 0))
         icon: "git-branch"
         title: (root.gitRepository && root.gitRepository.available)
                ? qsTr("No commits found")

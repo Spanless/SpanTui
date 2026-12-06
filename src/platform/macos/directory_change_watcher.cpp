@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QPointer>
+#include <QSet>
 
 #include <atomic>
 #include <cstdlib>
@@ -16,6 +17,11 @@ namespace {
 constexpr CFTimeInterval kLatencySeconds = 0.05;
 constexpr FSEventStreamEventFlags kOverflowFlags =
     kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped;
+constexpr FSEventStreamEventFlags kNameEventFlags = kFSEventStreamEventFlagItemCreated
+    | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemCloned
+    | kFSEventStreamEventFlagItemIsHardlink | kFSEventStreamEventFlagItemIsLastHardlink;
+constexpr FSEventStreamEventFlags kItemKindFlags =
+    kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemIsSymlink;
 } // namespace
 
 struct WatchContext {
@@ -23,6 +29,7 @@ struct WatchContext {
     QString prefix;
     std::atomic<quint64> *generation = nullptr;
     quint64 watchGeneration = 0;
+    DirectoryChangeWatcher::WatchScope scope = DirectoryChangeWatcher::WatchScope::ContentAndNames;
 };
 
 struct DirectoryChangeWatcher::Impl {
@@ -42,18 +49,31 @@ void streamCallback(ConstFSEventStreamRef, void *info, size_t count, void *event
     const auto *context = static_cast<const WatchContext *>(info);
     const auto *paths = static_cast<char **>(eventPaths);
     QStringList relative;
+    QSet<QString> seen;
+    seen.reserve(qsizetype(count));
     bool overflow = false;
     bool rootGone = false;
     for (size_t i = 0; i < count; ++i) {
         if (flags[i] & kFSEventStreamEventFlagRootChanged) rootGone = true;
         if (flags[i] & kOverflowFlags) overflow = true;
+        if (context->scope == DirectoryChangeWatcher::WatchScope::NamesOnly && (flags[i] & kItemKindFlags) != 0
+            && (flags[i] & kNameEventFlags) == 0) {
+            continue;
+        }
         const QString path = QFile::decodeName(paths[i]);
         if (path.startsWith(context->prefix)) {
             const QString name = path.mid(context->prefix.size());
-            if (!name.isEmpty() && !relative.contains(name)) relative.append(name);
+            if (!name.isEmpty() && !seen.contains(name)) {
+                seen.insert(name);
+                relative.append(name);
+            }
+        } else if ((flags[i] & kItemKindFlags) == 0 && path.size() + 1 == context->prefix.size()
+                   && context->prefix.startsWith(path)) {
+            overflow = true;
         }
     }
     if (overflow) relative.clear();
+    if (!overflow && !rootGone && relative.isEmpty()) return;
     const QPointer<DirectoryChangeWatcher> owner = context->owner;
     if (!owner) return;
     std::atomic<quint64> *generation = context->generation;
@@ -77,7 +97,7 @@ DirectoryChangeWatcher::~DirectoryChangeWatcher()
     stop();
 }
 
-bool DirectoryChangeWatcher::watch(const QString &root)
+bool DirectoryChangeWatcher::watch(const QString &root, WatchScope scope)
 {
     stop();
     if (root.isEmpty()) return false;
@@ -91,6 +111,7 @@ bool DirectoryChangeWatcher::watch(const QString &root)
     context->prefix = canonicalRoot.endsWith(QLatin1Char('/')) ? canonicalRoot : canonicalRoot + QLatin1Char('/');
     context->generation = &m_impl->generation;
     context->watchGeneration = m_impl->generation.load();
+    context->scope = scope;
 
     FSEventStreamContext streamContext{};
     streamContext.info = context;

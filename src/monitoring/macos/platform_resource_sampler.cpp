@@ -3,6 +3,7 @@
 #include <QSet>
 #include <QVector>
 
+#include <utility>
 #include <vector>
 
 #include <libproc.h>
@@ -14,6 +15,7 @@
 namespace {
 
 constexpr int kMaxChildrenPerProcess = 256;
+constexpr qint64 kMinCpuSampleElapsedMs = 200;
 
 struct ProcessUsage {
     qint64 cpuMs = 0;
@@ -84,8 +86,9 @@ public:
         }
         result.gpuCounterStatus = GpuCounterStatus::Unavailable;
 
+        const qint64 nowMs = ResourceSampleProvider::monotonicNowMs();
         for (const SessionTarget &target : targets) {
-            SessionSample session = previousSessions.value(target.id);
+            const SessionSample previous = previousSessions.value(target.id);
             if (target.rootPid == 0 || !target.running) {
                 result.sessions.insert(target.id, SessionSample{});
                 continue;
@@ -104,21 +107,35 @@ public:
                 any = true;
                 totalResident += one.residentBytes;
                 nextCpuByPid.insert(processId, one.cpuMs);
-                const auto previous = session.lastCpuByPid.constFind(processId);
-                if (previous != session.lastCpuByPid.cend() && one.cpuMs >= previous.value()) {
-                    cpuDeltaMs += one.cpuMs - previous.value();
+                const auto prevCpu = previous.lastCpuByPid.constFind(processId);
+                if (prevCpu != previous.lastCpuByPid.cend() && one.cpuMs >= prevCpu.value()) {
+                    cpuDeltaMs += one.cpuMs - prevCpu.value();
                 }
             }
+            SessionSample session;
             // macOS lacks per-process private bytes; report resident memory for both.
             session.privateBytes = totalResident;
             session.workingSetBytes = totalResident;
-            session.lastCpuByPid = nextCpuByPid;
             session.gpuPercent = 0;
-            session.cpuPercent = elapsedMs > 0 && any
-                ? qBound(0.0, 100.0 * double(cpuDeltaMs) / double(elapsedMs) / double(processors), 100.0)
-                : 0.0;
+            const qint64 sessionElapsedMs = previous.sampledAtMs > 0 ? nowMs - previous.sampledAtMs : 0;
+            if (!any) {
+                session.cpuPercent = 0.0;
+                session.lastCpuByPid = std::move(nextCpuByPid);
+                session.sampledAtMs = 0;
+            } else if (previous.sampledAtMs > 0 && sessionElapsedMs < kMinCpuSampleElapsedMs) {
+                // Keep prior CPU% and baseline across sub-quantum refreshes.
+                session.cpuPercent = previous.cpuPercent;
+                session.lastCpuByPid = previous.lastCpuByPid;
+                session.sampledAtMs = previous.sampledAtMs;
+            } else {
+                session.cpuPercent = sessionElapsedMs > 0
+                    ? qBound(0.0, 100.0 * double(cpuDeltaMs) / double(sessionElapsedMs) / double(processors), 100.0)
+                    : 0.0;
+                session.lastCpuByPid = std::move(nextCpuByPid);
+                session.sampledAtMs = nowMs;
+            }
             session.valid = any;
-            result.sessions.insert(target.id, session);
+            result.sessions.insert(target.id, std::move(session));
         }
         return result;
     }

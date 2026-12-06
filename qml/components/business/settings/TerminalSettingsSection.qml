@@ -22,11 +22,15 @@ SettingsSection {
             Layout.alignment: Qt.AlignVCenter
             filterable: false
             model: Shells.launchProfiles
-            itemTextForIndex: (index, modelData) => modelData.name
-            itemProgramIconForIndex: (index, modelData) => modelData.icon
+            itemTextForIndex: (index, modelData) => modelData ? modelData.name : ""
+            itemProgramIconForIndex: (index, modelData) => modelData ? modelData.icon : ""
             currentIndex: model.findIndex(profile => profile.profileId === Shells.defaultProfileId)
-            leadingProgramIcon: currentIndex >= 0 ? model[currentIndex].icon : ""
-            onActivated: index => Shells.setDefaultProfile(model[index].profileId)
+            leadingProgramIcon: model && currentIndex >= 0 && currentIndex < model.length && model[currentIndex]
+                                ? model[currentIndex].icon : ""
+            onActivated: index => {
+                if (model && index >= 0 && index < model.length && model[index])
+                    Shells.setDefaultProfile(model[index].profileId)
+            }
         }
     }
 

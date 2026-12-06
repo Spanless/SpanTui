@@ -8,6 +8,14 @@ add_library(SpanApplication STATIC
     diagnostics/resource_reporter.h
     diagnostics/ui_health_monitor.cpp
     diagnostics/ui_health_monitor.h
+    git_commit_diff_row_model.cpp
+    git_commit_diff_row_model.h
+    git_commit_graph_item.cpp
+    git_commit_graph_item.h
+    git_history_filter_model.cpp
+    git_history_filter_model.h
+    git_refs_list_model.cpp
+    git_refs_list_model.h
     graphics_mode_service.cpp
     graphics_mode_service.h
     gui_application.cpp
@@ -69,6 +77,7 @@ add_library(SpanApplication STATIC
 target_link_libraries(SpanApplication
     PUBLIC
         SpanCore
+        SpanGraphics
         SpanPlatform
         SpanTerminal
         SpanMonitoring

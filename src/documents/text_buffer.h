@@ -2,7 +2,10 @@
 
 #include <QElapsedTimer>
 #include <QString>
+#include <QStringView>
 #include <QVector>
+
+#include <deque>
 
 struct TextPosition {
     int line = 1;
@@ -19,10 +22,12 @@ public:
     void setText(const QString &text);
     void clear();
     QString toText() const;
+    bool equalsText(QStringView text) const;
     QString slice(int startOffset, int endOffset) const;
 
     int totalLength() const { return m_totalLength; }
     int lineCount() const { return int(m_lines.size()); }
+    const QVector<QString> &lines() const { return m_lines; }
     QString lineText(int oneBasedLine) const;
     int lineLength(int oneBasedLine) const;
     int maxColumns(int tabWidth) const;
@@ -39,12 +44,31 @@ public:
     bool indentSelection(int cursorOffset, int anchorOffset, bool outdent, int tabWidth, int *newCursorOut,
                          int *newAnchorOut);
 
-    bool canUndo() const { return !m_undoStack.isEmpty(); }
-    bool canRedo() const { return !m_redoStack.isEmpty(); }
+    bool canUndo() const { return !m_undoStack.empty(); }
+    bool canRedo() const { return !m_redoStack.empty(); }
+    int undoDepth() const { return int(m_undoStack.size()); }
+    qint64 undoBytes() const { return m_undoBytes; }
     bool undo(int *cursorOut, int *anchorOut);
     bool redo(int *cursorOut, int *anchorOut);
     void clearHistory();
 
+    quint64 stateId() const { return m_currentStateId; }
+    quint64 cleanStateId() const { return m_cleanStateId; }
+    bool isAtCleanState() const { return m_cleanStateId != 0 && m_currentStateId == m_cleanStateId; }
+    void breakUndoCoalescing();
+    void markClean()
+    {
+        m_cleanStateId = m_currentStateId;
+        breakUndoCoalescing();
+    }
+    void setCleanStateId(quint64 id)
+    {
+        m_cleanStateId = id;
+        breakUndoCoalescing();
+    }
+    void invalidateCleanState() { m_cleanStateId = 0; }
+
+    static QString normalizeLineEndings(const QString &text);
     static int expandedColumns(const QString &text, int tabWidth);
     static int leadingIndentColumns(const QString &text, int tabWidth);
 
@@ -58,13 +82,17 @@ private:
         int cursorAfter = 0;
         int anchorAfter = 0;
         qint64 timestampMs = 0;
+        quint64 stateBefore = 0;
+        quint64 stateAfter = 0;
         bool coalesceable = false;
     };
 
     void ensureOffsetsThrough(int rowIndex) const;
+    void ensureOffsetsForOffset(int offset) const;
     void applyMutation(int startOffset, int removedLen, const QString &inserted);
     void rebuildColumnCache(int tabWidth) const;
-    static QString normalizeLineEndings(const QString &text);
+    void trimUndoHistory();
+    static qint64 editOpBytes(const EditOp &op);
 
     QVector<QString> m_lines;
     int m_totalLength = 0;
@@ -76,8 +104,13 @@ private:
     mutable QVector<int> m_lineColumns;
     mutable int m_maxColumns = 0;
     mutable bool m_columnsDirty = true;
+    mutable bool m_maxColumnsDirty = false;
 
-    QVector<EditOp> m_undoStack;
-    QVector<EditOp> m_redoStack;
+    std::deque<EditOp> m_undoStack;
+    std::deque<EditOp> m_redoStack;
+    qint64 m_undoBytes = 0;
+    quint64 m_nextStateId = 1;
+    quint64 m_currentStateId = 1;
+    quint64 m_cleanStateId = 1;
     QElapsedTimer m_clock;
 };

@@ -20,14 +20,18 @@
 namespace span::terminal {
 
 namespace {
-constexpr qsizetype kWorkerOutputSliceBytes = 16 * 1024;
-constexpr qsizetype kWorkerOutputBudgetBytes = 64 * 1024;
+constexpr qsizetype kWorkerOutputSliceBytes = 32 * 1024;
+constexpr qsizetype kWorkerOutputBudgetBytes = 512 * 1024;
 constexpr qint64 kWorkerOutputBudgetMs = 2;
 constexpr qint64 kActivitySignalIntervalMs = 250;
 constexpr qsizetype kMaximumObservedCsiBytes = 256;
 constexpr int kAutoscrollIntervalMs = 50;
 constexpr int kCompressIdleMs = 10'000;
 constexpr int kOverscanSettleMs = 150;
+constexpr int kBackgroundPublishIdleMs = 250;
+constexpr int kSelectionSyncDebounceMs = 150;
+constexpr int kSearchThrottleMs = 50;
+constexpr qint64 kMaxPresentDelayMs = 60'000;
 constexpr int kPasteUtf16UnitsPerSlice = 4096;
 constexpr qsizetype kPasteQueueResumeBytes = 768 * 1024;
 constexpr int kMaximumPendingPasteUtf16Units = 16 * 1024 * 1024;
@@ -242,7 +246,7 @@ void TerminalCoreWorker::initialize() {
 
     m_presentTimer = new QTimer(this);
     m_presentTimer->setSingleShot(true);
-    m_presentTimer->setTimerType(Qt::PreciseTimer);
+    m_presentTimer->setTimerType(m_rendererActive ? Qt::PreciseTimer : Qt::CoarseTimer);
     connect(m_presentTimer, &QTimer::timeout, this, [this]() { schedulePresentation(true); });
     m_searchTimer = new QTimer(this);
     m_searchTimer->setSingleShot(true);
@@ -252,15 +256,21 @@ void TerminalCoreWorker::initialize() {
     connect(m_autoscrollTimer, &QTimer::timeout, this, &TerminalCoreWorker::autoscrollTick);
     m_compressTimer = new QTimer(this);
     m_compressTimer->setSingleShot(true);
-    m_compressTimer->setInterval(kCompressIdleMs);
+    m_compressTimer->setTimerType(Qt::CoarseTimer);
     connect(m_compressTimer, &QTimer::timeout, this, [this]() {
-        if (m_engine) m_engine->compressHistory(!m_rendererActive);
+        if (!m_engine) return;
+        const qint64 elapsed = m_lastCompressActivityMs >= 0 ? nowMs() - m_lastCompressActivityMs : kCompressIdleMs;
+        if (elapsed < kCompressIdleMs) {
+            m_compressTimer->start(int(kCompressIdleMs - elapsed));
+            return;
+        }
+        m_engine->compressHistory(!m_rendererActive);
     });
     m_overscanTimer = new QTimer(this);
     m_overscanTimer->setSingleShot(true);
     m_overscanTimer->setInterval(kOverscanSettleMs);
     connect(m_overscanTimer, &QTimer::timeout, this, [this]() {
-        if (!m_engine) return;
+        if (!m_engine || !m_rendererActive) return;
         m_engine->setWideOverscan(true);
         requestPresentation(false);
     });
@@ -270,6 +280,14 @@ void TerminalCoreWorker::initialize() {
     m_engineWriteTimer = new QTimer(this);
     m_engineWriteTimer->setSingleShot(true);
     connect(m_engineWriteTimer, &QTimer::timeout, this, &TerminalCoreWorker::drainEngineWrites);
+    m_selectionSyncTimer = new QTimer(this);
+    m_selectionSyncTimer->setSingleShot(true);
+    m_selectionSyncTimer->setTimerType(Qt::CoarseTimer);
+    connect(m_selectionSyncTimer, &QTimer::timeout, this, [this]() {
+        if (m_selectionTextDirty) {
+            syncSelectedText();
+        }
+    });
     m_scheduler.setFrameIntervalMs(frameIntervalMs());
     markDirty();
     m_initialized = true;
@@ -288,6 +306,7 @@ void TerminalCoreWorker::createEngine() {
     engine->setAnsiPalette(m_ansiPalette);
     engine->setDefaultCursorShape(m_cursorShape);
     engine->setCellPixelSize(m_cellPixelSize);
+    engine->setWideOverscan(m_rendererActive);
     engine->setOutputCallback([this](const QByteArray &bytes) { writeEngineOutput(bytes, m_inputToken); });
     engine->setTitleCallback([this](const QString &title) { emit titleChanged(title, m_inputToken); });
     engine->setClipboardCallback([this](const QString &text) { emit clipboardWriteRequested(text, m_inputToken); });
@@ -332,8 +351,13 @@ void TerminalCoreWorker::setDefaultCursorShape(CursorShape shape)
     requestPresentation(true);
 }
 
-void TerminalCoreWorker::shutdown() {
+void TerminalCoreWorker::shutdown()
+{
     m_shuttingDown = true;
+    m_backgroundImmediateRequested = false;
+    m_lastBackgroundActivityMs.reset();
+    m_lastCompressActivityMs = -1;
+    m_searchMatchesDirty = false;
     m_process.reset();
     cancelQueuedInput(true);
     clearSelectedTextCache();
@@ -385,9 +409,12 @@ void TerminalCoreWorker::finishTransport() {
         // Flush incomplete control bytes and cancel with CAN (0x18).
         m_engine->feed(incompleteControl);
         m_engine->feed(QByteArrayView("\x18", 1));
-        if (m_selectionCacheActive) {
+        if (m_selectionCacheActive || m_selectionTextDirty) {
             m_selectionTextDirty = true;
         }
+    }
+    if (m_selectionTextDirty) {
+        syncSelectedText();
     }
 
     m_scheduler.resetProtocol();
@@ -419,6 +446,11 @@ void TerminalCoreWorker::beginTransportEpoch() {
     m_protocolParser = {};
     m_pasteActive = false;
     m_pasteBracketed = false;
+    m_backgroundImmediateRequested = false;
+    m_lastBackgroundActivityMs.reset();
+    m_lastCompressActivityMs = -1;
+    m_lastSearchStatus = {};
+    m_searchMatchesDirty = false;
     m_scheduler.resetProtocol();
     ++m_liveFullRefreshRevision;
     ++m_viewportJump;
@@ -464,25 +496,32 @@ qsizetype TerminalCoreWorker::consumeOutputSlice()
     if (!m_outputQueue || !m_outputQueue->take(&bytes, kWorkerOutputSliceBytes, &endsWrite)) return 0;
     processOutput(bytes);
     m_scheduler.outputConsumed(nowMs(), endsWrite);
-    schedulePresentation();
     return bytes.size();
 }
 
 void TerminalCoreWorker::finishConsumingOutput(qsizetype processed)
 {
     if (processed == 0) return;
-    scheduleSearchStep();
-    m_compressTimer->start();
+    schedulePresentation();
+    if (!m_searchNeedle.isEmpty()) m_searchMatchesDirty = true;
+    scheduleSearchStep(kSearchThrottleMs);
+    m_lastCompressActivityMs = nowMs();
+    if (m_compressTimer && !m_compressTimer->isActive()) {
+        m_compressTimer->start(kCompressIdleMs);
+    }
 }
 
-void TerminalCoreWorker::processOutput(const QByteArray &bytes) {
+void TerminalCoreWorker::processOutput(const QByteArray &bytes)
+{
     if (!m_engine || bytes.isEmpty()) return;
     m_receivedOutputBytes += quint64(bytes.size());
+    m_lastBackgroundActivityMs = nowMs();
     m_protocolParser.scan(bytes, [this](const SynchronizedUpdateSpan &span) {
         if (!span.bytes.isEmpty()) {
             m_engine->feed(span.bytes);
-            if (m_selectionCacheActive) {
+            if (m_selectionCacheActive || m_selectionTextDirty) {
                 m_selectionTextDirty = true;
+                scheduleSelectionSync(false);
             }
             markDirty();
         }
@@ -496,43 +535,48 @@ void TerminalCoreWorker::processOutput(const QByteArray &bytes) {
     }
 }
 
-void TerminalCoreWorker::handleBoundary(SynchronizedUpdateBoundary boundary) {
+void TerminalCoreWorker::handleBoundary(SynchronizedUpdateBoundary boundary)
+{
     switch (boundary) {
     case SynchronizedUpdateBoundary::None:
         return;
     case SynchronizedUpdateBoundary::RedrawBegin:
         // ED3 starts a whole-transcript reprint (e.g. omp/pi-tui without DEC 2026).
         m_scheduler.redrawBegin(nowMs());
-        break;
-    case SynchronizedUpdateBoundary::Begin:
-        m_scheduler.synchronizedBegin(nowMs());
-        break;
+        return;
+    case SynchronizedUpdateBoundary::Begin: m_scheduler.synchronizedBegin(nowMs()); return;
     case SynchronizedUpdateBoundary::End:
         // Publish inline at 2026 end before parsing subsequent bytes in the same write.
         m_scheduler.synchronizedEnd(nowMs());
         schedulePresentation(true);
         return;
     }
-    schedulePresentation();
 }
 
-int TerminalCoreWorker::frameIntervalMs() const {
+int TerminalCoreWorker::frameIntervalMs() const
+{
     const int interactive = std::max(
-        1, int(std::ceil(1000.0 / std::clamp(m_maximumFramesPerSecond, 30, 360))));
+        1, int(std::ceil(1000.0 / std::clamp(m_maximumFramesPerSecond, kMinimumFrameRate, kMaximumFrameRate))));
     if (!m_rendererActive) {
-        return std::max(interactive, 100);
+        return std::max(interactive, kBackgroundPublishIdleMs);
     }
     return interactive;
 }
 
-void TerminalCoreWorker::requestPresentation(bool immediate) {
+void TerminalCoreWorker::requestPresentation(bool immediate)
+{
     markDirty();
-    if (immediate) m_scheduler.requestImmediate();
+    if (immediate) {
+        m_backgroundImmediateRequested = true;
+        m_scheduler.requestImmediate();
+    } else if (!m_rendererActive) {
+        m_lastBackgroundActivityMs = nowMs();
+    }
     schedulePresentation();
 }
 
-void TerminalCoreWorker::schedulePresentation(bool publishInline) {
-    // Still publish at low rate without a consumer so reattaching views see background output.
+void TerminalCoreWorker::schedulePresentation(bool publishInline)
+{
     if (!m_initialized || m_shuttingDown || !m_presentTimer) return;
     const qint64 now = nowMs();
     const bool outputPending = m_outputQueue && m_outputQueue->size() > 0;
@@ -541,6 +585,17 @@ void TerminalCoreWorker::schedulePresentation(bool publishInline) {
         // Unclosed DEC 2026 must not stall later frames.
         qCWarning(terminalProtocolLog) << "PTY synchronized update received no bytes for" << kSynchronizedStallMs
                                        << "ms before its reset; releasing presentation";
+    }
+    if (decision.publish && !m_rendererActive && !m_backgroundImmediateRequested) {
+        // Pause background snapshot extraction during streaming; publish once after brief idle.
+        if (outputPending) m_lastBackgroundActivityMs = now;
+        const qint64 idleAt = m_lastBackgroundActivityMs ? *m_lastBackgroundActivityMs + kBackgroundPublishIdleMs : now;
+        if (now < idleAt) {
+            if (!m_presentTimer->isActive()) {
+                m_presentTimer->start(int(std::clamp<qint64>(idleAt - now, 1, kBackgroundPublishIdleMs)));
+            }
+            return;
+        }
     }
     if (decision.publish && !publishInline && outputPending) {
         // Defer via zero-timer to coalesce queued writes into one frame.
@@ -558,10 +613,11 @@ void TerminalCoreWorker::schedulePresentation(bool publishInline) {
         m_presentTimer->stop();
         return;
     }
-    m_presentTimer->start(int(std::clamp<qint64>(decision.recheckAtMs - now, 0, 60'000)));
+    m_presentTimer->start(int(std::clamp<qint64>(decision.recheckAtMs - now, 0, kMaxPresentDelayMs)));
 }
 
-void TerminalCoreWorker::publishSnapshot() {
+void TerminalCoreWorker::publishSnapshot()
+{
     if (!ensureInitialized() || !m_scheduler.dirty() || m_scheduler.deferred()) {
         return;
     }
@@ -569,15 +625,14 @@ void TerminalCoreWorker::publishSnapshot() {
     TerminalFrameSnapshot snapshot;
     snapshot.frame = m_engine->frame();
     if (!snapshot.frame.hasSelection) {
-        if (m_selectionCacheActive) {
+        if (m_selectionCacheActive || m_selectionTextDirty) {
             clearSelectedTextCache();
         }
-        m_selectionTextDirty = false;
     } else if (m_selectionTextDirty || !m_selectionCacheActive) {
         syncSelectedText();
-        m_selectionCacheActive = true;
     }
     snapshot.search = m_engine->searchStatus();
+    m_lastSearchStatus = snapshot.search;
     snapshot.graphicsRevision = m_engine->graphicsRevision();
     snapshot.transportEpoch = m_transportEpoch;
     snapshot.viewportEpoch = m_viewportEpoch;
@@ -611,6 +666,8 @@ void TerminalCoreWorker::publishSnapshot() {
     }
     m_lastPublishedFullRefreshRevision = fullRevision;
     m_scheduler.published(nowMs());
+    m_backgroundImmediateRequested = false;
+    m_lastBackgroundActivityMs.reset();
     m_pendingForcedCut = false;
     if (!needsNotification) {
         return;
@@ -626,24 +683,34 @@ void TerminalCoreWorker::publishSnapshot() {
     }
 }
 
-void TerminalCoreWorker::setRenderConsumer(bool active, int maximumFramesPerSecond) {
+void TerminalCoreWorker::setRenderConsumer(bool active, int maximumFramesPerSecond)
+{
     if (active && !ensureInitialized()) return;
     const bool wasActive = m_rendererActive;
     const int previousRate = m_maximumFramesPerSecond;
     m_rendererActive = active;
-    m_maximumFramesPerSecond = std::clamp(maximumFramesPerSecond, 30, 360);
+    m_maximumFramesPerSecond = std::clamp(maximumFramesPerSecond, kMinimumFrameRate, kMaximumFrameRate);
     m_scheduler.setFrameIntervalMs(frameIntervalMs());
+    if (m_presentTimer) {
+        m_presentTimer->setTimerType(active ? Qt::PreciseTimer : Qt::CoarseTimer);
+    }
     TerminalViewportTrace::record(m_sessionId, QStringLiteral("core-consumer"),
         {{QStringLiteral("active"), active}, {QStringLiteral("wasActive"), wasActive},
          {QStringLiteral("snapshotDirty"), m_scheduler.dirty()},
          {QStringLiteral("epoch"), qint64(m_viewportEpoch)},
          {QStringLiteral("sequence"), qint64(m_sequence)}});
     if (!active) {
+        if (m_presentTimer) m_presentTimer->stop();
+        if (m_overscanTimer) m_overscanTimer->stop();
+        if (m_engine) m_engine->setWideOverscan(false);
+        if (wasActive) m_lastBackgroundActivityMs = nowMs();
         if (m_frameStore) m_frameStore->discardNotification();
         schedulePresentation();
         return;
     }
     if (!wasActive) {
+        if (m_overscanTimer) m_overscanTimer->stop();
+        if (m_engine) m_engine->setWideOverscan(true);
         ++m_liveFullRefreshRevision;
         requestPresentation(true);
         return;
@@ -680,8 +747,9 @@ void TerminalCoreWorker::resize(int columns, int rows, quint64 viewportEpoch) {
     }
     // Resize core engine BEFORE requestResize(process) so child repaints parse on the new grid.
     m_engine->resize(columns, rows);
-    if (m_selectionCacheActive) {
-        syncSelectedText();
+    if (m_selectionCacheActive || m_selectionTextDirty) {
+        m_selectionTextDirty = true;
+        scheduleSelectionSync(true);
     }
     ++m_liveFullRefreshRevision;
     ++m_viewportJump;
@@ -690,14 +758,16 @@ void TerminalCoreWorker::resize(int columns, int rows, quint64 viewportEpoch) {
     if (m_process) m_process->requestResize(columns, rows);
 }
 
-void TerminalCoreWorker::clearDisplay() {
+void TerminalCoreWorker::clearDisplay()
+{
     if (!ensureInitialized()) return;
     m_engine->clearDisplay();
-    if (m_selectionCacheActive) {
+    if (m_selectionCacheActive || m_selectionTextDirty) {
         syncSelectedText();
     }
     ++m_viewportJump;
     requestPresentation(true);
+    if (!m_searchNeedle.isEmpty()) m_searchMatchesDirty = true;
     scheduleSearchStep();
     emit displayCleared();
 }
@@ -986,6 +1056,11 @@ void TerminalCoreWorker::scrollViewport(qint64 row, quint64 request)
 
 void TerminalCoreWorker::adaptOverscan(bool jumped)
 {
+    if (!m_rendererActive) {
+        m_overscanTimer->stop();
+        m_engine->setWideOverscan(false);
+        return;
+    }
     if (jumped) {
         m_engine->setWideOverscan(false);
         m_overscanTimer->start();
@@ -1016,10 +1091,15 @@ void TerminalCoreWorker::selectionEvent(const TerminalSelectionEvent &event)
 {
     if (!ensureInitialized()) return;
     const bool autoscroll = m_engine->selectionEvent(event);
-    syncSelectedText();
+    if (event.kind == TerminalSelectionEvent::Kind::Drag) {
+        m_selectionTextDirty = true;
+        scheduleSelectionSync(true);
+    } else {
+        syncSelectedText();
+    }
     if (autoscroll && !m_autoscrollTimer->isActive()) m_autoscrollTimer->start();
     if (!autoscroll) m_autoscrollTimer->stop();
-    requestPresentation(true);
+    requestPresentation(event.kind != TerminalSelectionEvent::Kind::Drag);
 }
 
 void TerminalCoreWorker::autoscrollTick()
@@ -1028,9 +1108,18 @@ void TerminalCoreWorker::autoscrollTick()
         m_autoscrollTimer->stop();
         return;
     }
-    syncSelectedText();
+    m_selectionTextDirty = true;
+    scheduleSelectionSync(false);
     ++m_viewportJump;
     requestPresentation(true);
+}
+
+void TerminalCoreWorker::scheduleSelectionSync(bool restart)
+{
+    if (!m_selectionSyncTimer) return;
+    if (restart || !m_selectionSyncTimer->isActive()) {
+        m_selectionSyncTimer->start(kSelectionSyncDebounceMs);
+    }
 }
 
 void TerminalCoreWorker::selectAll()
@@ -1053,6 +1142,9 @@ void TerminalCoreWorker::clearSelection()
 void TerminalCoreWorker::syncSelectedText()
 {
     m_selectionTextDirty = false;
+    if (m_selectionSyncTimer) {
+        m_selectionSyncTimer->stop();
+    }
     if (!m_frameStore) return;
     QString text = m_initialized && m_engine ? m_engine->selectedText() : QString();
     const bool hasText = !text.isEmpty();
@@ -1065,6 +1157,9 @@ void TerminalCoreWorker::clearSelectedTextCache()
 {
     m_selectionCacheActive = false;
     m_selectionTextDirty = false;
+    if (m_selectionSyncTimer) {
+        m_selectionSyncTimer->stop();
+    }
     if (m_frameStore) {
         m_frameStore->setSelectedText(QString());
     }
@@ -1074,10 +1169,13 @@ void TerminalCoreWorker::setSearchNeedle(const QString &needle)
 {
     m_searchNeedle = needle;
     m_searchRevealPending = !needle.isEmpty();
+    m_searchMatchesDirty = false;
+    m_lastSearchStatus = {};
+    if (needle.isEmpty() && m_searchTimer) m_searchTimer->stop();
     if (!ensureInitialized()) return;
     m_engine->setSearchNeedle(needle);
     requestPresentation(true);
-    scheduleSearchStep();
+    scheduleSearchStep(0);
 }
 
 void TerminalCoreWorker::selectSearchMatch(bool newer)
@@ -1089,31 +1187,44 @@ void TerminalCoreWorker::selectSearchMatch(bool newer)
     syncSelectedText();
     ++m_viewportJump;
     requestPresentation(true);
-    scheduleSearchStep();
+    scheduleSearchStep(0);
 }
 
-void TerminalCoreWorker::scheduleSearchStep()
+void TerminalCoreWorker::scheduleSearchStep(int delayMs)
 {
-    if (m_searchNeedle.isEmpty() || !m_searchTimer || m_searchTimer->isActive()) return;
-    m_searchTimer->start(0);
+    if (m_searchNeedle.isEmpty() || !m_searchTimer) return;
+    if (delayMs == 0) {
+        m_searchTimer->start(0);
+    } else if (!m_searchTimer->isActive()) {
+        m_searchTimer->start(delayMs);
+    }
 }
 
 void TerminalCoreWorker::searchStep()
 {
     if (!m_engine || m_searchNeedle.isEmpty()) return;
     const bool more = m_engine->advanceSearch();
+    bool revealed = false;
+    TerminalSearchStatus status = m_engine->searchStatus();
     if (m_searchRevealPending) {
-        const TerminalSearchStatus status = m_engine->searchStatus();
         if (status.total > 0) {
             m_searchRevealPending = false;
             m_engine->selectSearchMatch(false);
             syncSelectedText();
             ++m_viewportJump;
+            revealed = true;
+            status = m_engine->searchStatus();
         } else if (!more) {
             m_searchRevealPending = false;
         }
     }
-    requestPresentation(false);
+    const bool statusChanged = status.needle != m_lastSearchStatus.needle || status.total != m_lastSearchStatus.total
+        || status.selected != m_lastSearchStatus.selected || status.complete != m_lastSearchStatus.complete;
+    const bool matchesRefreshed = !more && std::exchange(m_searchMatchesDirty, false);
+    if (revealed || statusChanged || matchesRefreshed) {
+        m_lastSearchStatus = std::move(status);
+        requestPresentation(false);
+    }
     if (more) m_searchTimer->start(0);
 }
 

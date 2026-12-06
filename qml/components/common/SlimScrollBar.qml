@@ -20,20 +20,7 @@ ScrollBar {
 
     property bool _scrolling: false
     readonly property bool expanded: hovered || pressed
-    readonly property bool near: {
-        if (!nearSense.hovered)
-            return false
-        const p = nearSense.point.position
-        const along = vertical ? p.y : p.x
-        const start = vertical ? y : x
-        if (along < start || along > start + axisExtent)
-            return false
-        const across = vertical ? p.x : p.y
-        const low = vertical ? x : y
-        const high = low + (vertical ? width : height)
-        const gap = across < low ? low - across : (across > high ? across - high : 0)
-        return gap <= nearDistance
-    }
+    readonly property bool near: nearSense.hovered
     readonly property bool revealed: policy === ScrollBar.AlwaysOn
                                      || _scrolling || expanded || near
 
@@ -76,11 +63,33 @@ ScrollBar {
         function onContentYChanged() { if (control.vertical) control.pulse() }
     }
 
-    HoverHandler {
-        id: nearSense
+    Item {
+        id: nearStrip
         parent: control.parent ? control.parent : control
-        enabled: control.visible
-        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        visible: control.visible
+        z: control.z
+        x: control.vertical
+           ? (control.parent ? Math.max(0, control.x - control.nearDistance) : -control.nearDistance)
+           : control.x
+        y: control.vertical
+           ? control.y
+           : (control.parent ? Math.max(0, control.y - control.nearDistance) : -control.nearDistance)
+        width: control.vertical
+               ? (control.parent
+                  ? Math.max(0, Math.min(control.parent.width, control.x + control.width + control.nearDistance) - x)
+                  : control.width + control.nearDistance * 2)
+               : control.width
+        height: control.vertical
+                ? control.height
+                : (control.parent
+                   ? Math.max(0, Math.min(control.parent.height, control.y + control.height + control.nearDistance) - y)
+                   : control.height + control.nearDistance * 2)
+
+        HoverHandler {
+            id: nearSense
+            enabled: control.visible
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        }
     }
 
     property real _thickness: expanded ? hoverThickness : restThickness

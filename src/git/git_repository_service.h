@@ -37,6 +37,7 @@ public:
     void prepend(QVariantList items);
     void reset(QVariantList items);
     void setItem(int row, const QVariant &item);
+    void setItems(int firstRow, const QVariantList &items);
     void clear();
     int rowOfHash(const QString &hash) const;
 
@@ -145,6 +146,7 @@ public:
     static QVariantList parseHistoryPage(const QByteArray &output, HistoryGraph *graph);
     static QVariantList parseNameStatus(const QByteArray &output);
     static QHash<QString, GitNumstatEntry> parseNumstat(const QByteArray &output);
+    static void parseCommitDetails(const QByteArray &output, QString *bodyOut, QVariantList *filesOut);
     static QList<GitDiffFile> parseUnifiedDiffFiles(const QByteArray &output);
     static QVariantMap parseCommitPreview(const QByteArray &output);
 
@@ -190,7 +192,7 @@ private:
         QString oldPath;
     };
 
-    void refreshDiffStats();
+    void refreshDiffStats(bool hasTrackedChanges, bool shouldRefreshDiffBodies);
     static bool diffScopeFromName(const QString &name, DiffScope *scope);
     static QString diffScopeName(DiffScope scope);
     static QString pinnedDiffKey(const QString &commitHash, const QString &path);
@@ -238,12 +240,12 @@ private:
     void syncSelectionWithHistory(bool reportBusy);
     void resetHistoryPaging();
     void selectCommit(const QString &hash, bool reportBusy);
-    void loadSelectedCommitBody(bool reportBusy = true);
-    void loadSelectedCommitFiles(bool reportBusy = true);
+    void loadSelectedCommitDetails(bool reportBusy = true);
     void finishHistoryParse(span::core::OperationOutcome outcome, bool reportBusy);
     void startPolling();
     void watchWorkTree();
     void noteWorkTreeChanges(const QStringList &relativePaths);
+    bool isIgnoredWorkTreePath(const QString &relativePath) const;
     void watchForRepository();
     void setError(const QString &message);
     void clearRepository();
@@ -253,7 +255,7 @@ private:
     void followOnIfUnblocked(bool includeBranches, const std::function<void()> &startNext);
     bool watcherImpliesBranchRefresh(const QString &path) const;
     QString headIdentity() const;
-    void rebuildCommitChanges(const QVariantList &staged, const QVariantList &working);
+    bool rebuildCommitChanges(const QVariantList &staged, const QVariantList &working);
     bool resolveWorktreePath(const QString &path, QString *absoluteOut, QString *relativeOut = nullptr) const;
     static QString statusName(QChar code);
     static int statusPriority(const QString &status);
@@ -291,6 +293,7 @@ private:
     QFileSystemWatcher m_repositoryAppearWatcher;
     span::platform::DirectoryChangeWatcher m_workTreeWatcher;
     bool m_workTreeDirty = true;
+    bool m_workTreeDiffBodiesDirty = false;
     struct UntrackedFileCache;
     QSharedPointer<UntrackedFileCache> untrackedFileCache();
     QSharedPointer<UntrackedFileCache> m_untrackedFiles;
@@ -299,6 +302,12 @@ private:
     bool m_pendingIncludeBranches = false;
     QString m_lastHeadIdentity;
     QHash<QString, QString> m_statuses;
+    QSet<QString> m_ignoredPaths;
+    quint64 m_statusParseGeneration = 0;
+    bool m_statusParsing = false;
+    bool m_statusParseReportBusy = false;
+    quint64 m_branchesParseGeneration = 0;
+    bool m_branchesParseReportBusy = false;
     quint64 m_refsEpoch = 0;
     bool m_refsBranchesPending = false;
     bool m_refsWorktreesPending = false;

@@ -2,6 +2,7 @@
 
 #include "core/product_identity.h"
 #include "core/product_paths.h"
+#include "platform/instance_lock.h"
 #include "platform/local_endpoint.h"
 
 #include <QCoreApplication>
@@ -15,11 +16,14 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMetaObject>
+#include <QPointer>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
 
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -28,11 +32,10 @@ namespace span::application {
 namespace {
 
 constexpr int kProtocolVersion = 1;
-constexpr int kInitialProbeMs = 100;
 constexpr int kStartupRaceRetryMs = 3000;
 constexpr int kAcknowledgementTimeoutMs = 1500;
 constexpr int kListenStartTimeoutMs = 2000;
-constexpr int kListenStartPollMs = 5;
+constexpr unsigned long kStopWaitMs = 2000;
 constexpr int kConnectAttemptMs = 100;
 constexpr int kConnectRetryPauseMs = 25;
 constexpr qsizetype kMaximumRequestBytes = 64 * 1024;
@@ -61,9 +64,10 @@ QByteArray responsePayload(bool accepted, const QString &error = {})
 }
 
 struct ListenResult final {
-    std::atomic_bool finished{false};
-    std::atomic_bool listening{false};
-    std::mutex errorMutex;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool finished = false;
+    bool listening = false;
     QString error;
 };
 
@@ -73,9 +77,11 @@ class SingleInstanceAcceptWorker final : public QObject {
     Q_OBJECT
 
 public:
-    SingleInstanceAcceptWorker(QString endpoint, std::shared_ptr<ListenResult> result)
+    SingleInstanceAcceptWorker(QString endpoint, std::shared_ptr<ListenResult> result,
+                               std::unique_ptr<span::platform::InstanceLock> primaryLock)
         : m_endpoint(std::move(endpoint)),
           m_result(std::move(result)),
+          m_primaryLock(std::move(primaryLock)),
           m_server(new QLocalServer(this))
     {
         m_server->setSocketOptions(QLocalServer::UserAccessOption);
@@ -83,30 +89,52 @@ public:
                 &SingleInstanceAcceptWorker::acceptConnections);
     }
 
+    void requestStop() { m_stopping.store(true, std::memory_order_release); }
+
     void startListening()
     {
-        QLocalServer::removeServer(m_endpoint);
-        if (m_server->listen(m_endpoint)) {
-            m_ownsEndpoint = true;
-            m_result->listening.store(true, std::memory_order_release);
-        } else {
+        if (m_stopping.load(std::memory_order_acquire)) {
             {
-                const std::lock_guard lock(m_result->errorMutex);
+                const std::lock_guard lock(m_result->mutex);
+                m_result->listening = false;
+                m_result->finished = true;
+            }
+            m_result->cv.notify_one();
+            return;
+        }
+        QLocalServer::removeServer(m_endpoint);
+        const bool ok = m_server->listen(m_endpoint);
+        if (ok) {
+            m_ownsEndpoint = true;
+        }
+        {
+            const std::lock_guard lock(m_result->mutex);
+            m_result->listening = ok;
+            if (!ok) {
                 m_result->error = m_server->errorString();
             }
-            m_result->listening.store(false, std::memory_order_release);
+            m_result->finished = true;
         }
-        m_result->finished.store(true, std::memory_order_release);
+        m_result->cv.notify_one();
     }
 
     void stopListening()
     {
+        m_stopping.store(true, std::memory_order_release);
+        for (QLocalSocket *socket : m_server->findChildren<QLocalSocket *>()) {
+            socket->setProperty("requestProcessed", true);
+            socket->disconnect(this);
+            socket->abort();
+        }
         if (m_server->isListening()) {
             m_server->close();
         }
         if (m_ownsEndpoint) {
             QLocalServer::removeServer(m_endpoint);
             m_ownsEndpoint = false;
+        }
+        if (m_primaryLock) {
+            m_primaryLock->release();
         }
         thread()->quit();
     }
@@ -118,8 +146,20 @@ private:
     void acceptConnections()
     {
         while (QLocalSocket *socket = m_server->nextPendingConnection()) {
+            if (m_stopping.load(std::memory_order_acquire)) {
+                socket->abort();
+                socket->deleteLater();
+                continue;
+            }
             const auto consumeRequest = [this, socket]() {
                 if (socket->property("requestProcessed").toBool()) {
+                    return;
+                }
+                if (m_stopping.load(std::memory_order_acquire)) {
+                    socket->setProperty("requestProcessed", true);
+                    socket->disconnect(this);
+                    socket->abort();
+                    socket->deleteLater();
                     return;
                 }
                 QByteArray payload = socket->property("requestBuffer").toByteArray();
@@ -161,16 +201,22 @@ private:
                 }
                 const QString requested =
                     object.value(QStringLiteral("projectPath")).toString();
+                QString canonicalProject;
                 if (!requested.isEmpty()) {
                     const QFileInfo info(requested);
                     if (!info.isAbsolute() || !info.exists() || !info.isDir()) {
                         respond(false, QStringLiteral("Requested project is not a directory."));
                         return;
                     }
-                    emit activationRequested(QDir::cleanPath(info.canonicalFilePath()));
-                } else {
-                    emit activationRequested(QString());
+                    canonicalProject = QDir::cleanPath(info.canonicalFilePath());
                 }
+                if (m_stopping.load(std::memory_order_acquire)) {
+                    socket->disconnect(this);
+                    socket->abort();
+                    socket->deleteLater();
+                    return;
+                }
+                emit activationRequested(canonicalProject);
                 if (!requestId.isEmpty()) {
                     m_recentRequestIds.append(requestId);
                     if (m_recentRequestIds.size() > kRememberedRequestIds)
@@ -178,20 +224,25 @@ private:
                 }
                 respond(true);
             };
-            connect(socket, &QLocalSocket::readyRead, socket, consumeRequest);
-            connect(socket, &QLocalSocket::disconnected, socket,
-                    [socket, consumeRequest]() {
-                        consumeRequest();
-                        socket->deleteLater();
-                    });
-            QTimer::singleShot(0, socket, consumeRequest);
+            connect(socket, &QLocalSocket::readyRead, this, consumeRequest);
+            connect(socket, &QLocalSocket::disconnected, this, [socket, consumeRequest]() {
+                consumeRequest();
+                socket->deleteLater();
+            });
+            QTimer::singleShot(0, this, [guarded = QPointer<QLocalSocket>(socket), consumeRequest]() {
+                if (guarded) {
+                    consumeRequest();
+                }
+            });
         }
     }
 
     QString m_endpoint;
     std::shared_ptr<ListenResult> m_result;
+    std::unique_ptr<span::platform::InstanceLock> m_primaryLock;
     QLocalServer *m_server = nullptr;
     bool m_ownsEndpoint = false;
+    std::atomic_bool m_stopping{false};
     QStringList m_recentRequestIds;
 };
 
@@ -226,73 +277,78 @@ QString SingleInstanceRouter::endpointName() const
 void SingleInstanceRouter::stopPrimary()
 {
     m_primaryListening.store(false, std::memory_order_release);
-    m_primaryLock.release();
     if (!m_acceptThread) {
         return;
     }
     SingleInstanceAcceptWorker *worker = std::exchange(m_acceptWorker, nullptr);
-    QThread *acceptThread = std::exchange(m_acceptThread, nullptr);
-    disconnect(worker, nullptr, this, nullptr);
-    acceptThread->setParent(nullptr);
-    connect(acceptThread, &QThread::finished, worker, &QObject::deleteLater);
-    connect(acceptThread, &QThread::finished, acceptThread, &QObject::deleteLater);
-    if (!QMetaObject::invokeMethod(worker, &SingleInstanceAcceptWorker::stopListening,
-                                   Qt::QueuedConnection)) {
-        // Never destroy thread-affine server objects from GUI thread after accept thread stops.
+    std::unique_ptr<QThread> acceptThread = std::move(m_acceptThread);
+    if (worker) {
+        worker->requestStop();
+        disconnect(worker, nullptr, this, nullptr);
+        if (!QMetaObject::invokeMethod(worker, &SingleInstanceAcceptWorker::stopListening, Qt::QueuedConnection)) {
+            acceptThread->quit();
+        }
+    } else {
         acceptThread->quit();
+    }
+    if (acceptThread->isRunning() && !acceptThread->wait(kStopWaitMs)) {
+        acceptThread->quit();
+        acceptThread->wait();
     }
 }
 
-bool SingleInstanceRouter::becomePrimary(QString *errorMessage)
+SingleInstanceRouter::PrimaryOutcome SingleInstanceRouter::becomePrimary(QString *errorMessage)
 {
     if (m_acceptThread) {
-        return m_primaryListening.load(std::memory_order_acquire);
+        return m_primaryListening.load(std::memory_order_acquire) ? PrimaryOutcome::Listening
+                                                                  : PrimaryOutcome::ListenFailed;
     }
 
     // Windows QLocalServer::listen lacks FILE_FLAG_FIRST_PIPE_INSTANCE;
     // named lock enforces primary exclusivity and guards stale-endpoint removal.
-    if (!m_primaryLock.tryAcquire(m_endpointName)) {
+    auto primaryLock = std::make_unique<span::platform::InstanceLock>();
+    if (!primaryLock->tryAcquire(m_endpointName)) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Another instance owns the single-instance endpoint.");
         }
-        return false;
+        return PrimaryOutcome::LockHeld;
     }
 
     // Dedicated accept thread handles activations during cold-start before exec().
     const auto result = std::make_shared<ListenResult>();
-    m_acceptThread = new QThread(this);
-    m_acceptWorker = new SingleInstanceAcceptWorker(span::platform::localEndpointAddress(m_endpointName), result);
-    m_acceptWorker->moveToThread(m_acceptThread);
-    connect(m_acceptThread, &QThread::started, m_acceptWorker,
-            &SingleInstanceAcceptWorker::startListening);
+    m_acceptThread = std::make_unique<QThread>();
+    m_acceptWorker = new SingleInstanceAcceptWorker(span::platform::localEndpointAddress(m_endpointName), result,
+                                                    std::move(primaryLock));
+    m_acceptWorker->moveToThread(m_acceptThread.get());
+    connect(m_acceptThread.get(), &QThread::started, m_acceptWorker, &SingleInstanceAcceptWorker::startListening);
+    connect(m_acceptThread.get(), &QThread::finished, m_acceptWorker, &QObject::deleteLater);
     connect(m_acceptWorker, &SingleInstanceAcceptWorker::activationRequested,
             this, &SingleInstanceRouter::activationRequested);
 
     m_acceptThread->start();
 
-    QElapsedTimer wait;
-    wait.start();
-    while (!result->finished.load(std::memory_order_acquire) && wait.elapsed() < kListenStartTimeoutMs) {
-        QThread::msleep(kListenStartPollMs);
-    }
-
-    if (result->listening.load(std::memory_order_acquire)) {
-        m_primaryListening.store(true, std::memory_order_release);
-        return true;
-    }
-
+    bool listening = false;
     QString listenError;
     {
-        const std::lock_guard lock(result->errorMutex);
+        std::unique_lock lock(result->mutex);
+        result->cv.wait_for(lock, std::chrono::milliseconds(kListenStartTimeoutMs),
+                            [&result]() { return result->finished; });
+        listening = result->listening;
         listenError = result->error;
     }
+
+    if (listening) {
+        m_primaryListening.store(true, std::memory_order_release);
+        return PrimaryOutcome::Listening;
+    }
+
     stopPrimary();
     if (errorMessage) {
         *errorMessage = listenError.isEmpty()
                             ? QStringLiteral("Failed to listen for single-instance activations.")
                             : listenError;
     }
-    return false;
+    return PrimaryOutcome::ListenFailed;
 }
 
 SingleInstanceRouter::ForwardOutcome SingleInstanceRouter::forward(
@@ -387,52 +443,43 @@ SingleInstanceRouter::ForwardOutcome SingleInstanceRouter::forward(
 SingleInstanceRouter::StartResult SingleInstanceRouter::startOrForward(
     const QString &projectPath, QString *errorMessage)
 {
-    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    const ForwardOutcome first =
-        forward(projectPath, requestId, kInitialProbeMs, errorMessage);
-    if (first == ForwardOutcome::Accepted) {
-        return StartResult::Forwarded;
-    }
-    if (first == ForwardOutcome::Rejected) {
-        return StartResult::Rejected;
-    }
-    if (first == ForwardOutcome::Unacknowledged) {
-        const ForwardOutcome ackRetry =
-            forward(projectPath, requestId, kStartupRaceRetryMs, errorMessage);
-        if (ackRetry == ForwardOutcome::Accepted) {
-            return StartResult::Forwarded;
-        }
-        if (ackRetry == ForwardOutcome::Rejected) {
-            return StartResult::Rejected;
-        }
+    const PrimaryOutcome primary = becomePrimary(errorMessage);
+    if (primary == PrimaryOutcome::Listening) {
         if (errorMessage) {
-            *errorMessage = QStringLiteral(
-                "Primary instance did not acknowledge the activation request.");
+            errorMessage->clear();
         }
-        return StartResult::Failed;
-    }
-
-    if (becomePrimary(errorMessage)) {
         return StartResult::Primary;
     }
+    if (primary == PrimaryOutcome::ListenFailed) {
+        return StartResult::Failed;
+    }
 
-    const ForwardOutcome retry =
-        forward(projectPath, requestId, kStartupRaceRetryMs, errorMessage);
-    if (retry == ForwardOutcome::Accepted) {
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const ForwardOutcome forwarded = forward(projectPath, requestId, kStartupRaceRetryMs, errorMessage);
+    if (forwarded == ForwardOutcome::Accepted) {
         return StartResult::Forwarded;
     }
-    if (retry == ForwardOutcome::Rejected) {
+    if (forwarded == ForwardOutcome::Rejected) {
         return StartResult::Rejected;
     }
-    if (retry == ForwardOutcome::Unacknowledged) {
+    if (forwarded == ForwardOutcome::Unacknowledged) {
         if (errorMessage) {
             *errorMessage = QStringLiteral(
                 "Primary instance did not acknowledge the activation request.");
         }
         return StartResult::Failed;
     }
+
+    // Handle the race where the previous primary released the lock right after our first tryAcquire.
+    QString retryError;
+    if (becomePrimary(&retryError) == PrimaryOutcome::Listening) {
+        if (errorMessage) {
+            errorMessage->clear();
+        }
+        return StartResult::Primary;
+    }
     if (errorMessage && errorMessage->isEmpty()) {
-        *errorMessage = QStringLiteral("Cannot acquire single-instance endpoint.");
+        *errorMessage = retryError.isEmpty() ? QStringLiteral("Cannot acquire single-instance endpoint.") : retryError;
     }
     return StartResult::Failed;
 }

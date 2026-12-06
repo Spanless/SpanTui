@@ -22,6 +22,12 @@ namespace {
 constexpr size_t kScrollbackMaxBytes = 128 * 1024 * 1024;
 constexpr size_t kClipboardWriteMaxBytes = 8 * 1024 * 1024;
 constexpr int kSearchTicksPerStep = 64;
+constexpr uint16_t kNarrowOverscanRows = 1;
+constexpr int kBottomOverscanRows = 8;
+constexpr int kScrolledOverscanRows = 24;
+constexpr int kAnsiBasePaletteSize = 16;
+constexpr int kRowStyleCacheCapacity = 32;
+constexpr int kHyperlinkInitialBufferBytes = 256;
 
 template <typename Callback> void setCallback(GhosttyTerminal terminal, GhosttyTerminalOption option, Callback callback)
 {
@@ -307,10 +313,25 @@ GhosttyEngine::GhosttyEngine(int columns, int rows)
     m_ready = true;
 }
 
-void GhosttyEngine::applyOverscan()
+void GhosttyEngine::applyOverscan(std::optional<bool> atBottom)
 {
-    const uint16_t rows = m_wideOverscan ? uint16_t(m_rows) : uint16_t(1);
-    const GhosttyRenderStateOverscan overscan{rows, rows};
+    uint16_t above = kNarrowOverscanRows;
+    uint16_t below = kNarrowOverscanRows;
+    if (m_wideOverscan) {
+        const bool bottom = atBottom.value_or(!m_ready || scrollbar().atBottom());
+        if (bottom) {
+            above = uint16_t(std::min(m_rows, kBottomOverscanRows));
+            below = kNarrowOverscanRows;
+        } else {
+            const uint16_t scrolled = uint16_t(std::min(m_rows, kScrolledOverscanRows));
+            above = scrolled;
+            below = scrolled;
+        }
+    }
+    if (above == m_overscanAbove && below == m_overscanBelow) return;
+    m_overscanAbove = above;
+    m_overscanBelow = below;
+    const GhosttyRenderStateOverscan overscan{above, below};
     ghostty_render_state_set(m_renderState, GHOSTTY_RENDER_STATE_OPTION_OVERSCAN, &overscan);
 }
 
@@ -607,6 +628,7 @@ void GhosttyEngine::resize(int columns, int rows)
                             uint32_t(std::max(0, m_cellPixelSize.height())));
     applyOverscan();
     m_lines.clear();
+    m_graphicsInitialized = false;
 }
 
 void GhosttyEngine::clearDisplay()
@@ -1093,16 +1115,76 @@ TerminalSearchStatus GhosttyEngine::searchStatus() const
     return status;
 }
 
-bool GhosttyEngine::resolveColor(const GhosttyStyleColor &color, const GhosttyRenderStateColors &colors,
+struct GhosttyEngine::FrameReadContext {
+    struct StyleEntry {
+        uint16_t id = 0;
+        CellStyle style;
+    };
+
+    const GhosttyRenderStateColors &colors;
+    std::array<GhosttyColorRgb, kAnsiBasePaletteSize> basePalette{};
+    CellStyle defaultStyle;
+    std::array<StyleEntry, kRowStyleCacheCapacity> rowStyles{};
+    int rowStyleCount = 0;
+    QHash<uint16_t, CellStyle> overflowStyles;
+    bool hasLastStyle = false;
+    uint16_t lastStyleId = 0;
+    CellStyle lastStyle;
+
+    // Style IDs are page-local in libghostty; reset per row to avoid cross-page aliasing.
+    void resetRowStyles()
+    {
+        rowStyleCount = 0;
+        hasLastStyle = false;
+        if (!overflowStyles.isEmpty()) overflowStyles.clear();
+    }
+
+    const CellStyle *findStyle(uint16_t styleId)
+    {
+        if (hasLastStyle && styleId == lastStyleId) return &lastStyle;
+        for (int index = 0; index < rowStyleCount; ++index) {
+            if (rowStyles[size_t(index)].id == styleId) {
+                hasLastStyle = true;
+                lastStyleId = styleId;
+                lastStyle = rowStyles[size_t(index)].style;
+                return &lastStyle;
+            }
+        }
+        if (!overflowStyles.isEmpty()) {
+            const auto found = overflowStyles.constFind(styleId);
+            if (found != overflowStyles.cend()) {
+                hasLastStyle = true;
+                lastStyleId = styleId;
+                lastStyle = *found;
+                return &lastStyle;
+            }
+        }
+        return nullptr;
+    }
+
+    void insertStyle(uint16_t styleId, const CellStyle &style)
+    {
+        hasLastStyle = true;
+        lastStyleId = styleId;
+        lastStyle = style;
+        if (rowStyleCount < kRowStyleCacheCapacity) {
+            rowStyles[size_t(rowStyleCount++)] = {styleId, style};
+        } else {
+            overflowStyles.insert(styleId, style);
+        }
+    }
+};
+
+bool GhosttyEngine::resolveColor(const GhosttyStyleColor &color, const FrameReadContext &context,
                                  PackedColor *resolved) const
 {
     switch (color.tag) {
     case GHOSTTY_STYLE_COLOR_PALETTE: {
         const int index = color.value.palette;
-        const GhosttyColorRgb rgb = colors.palette[index];
+        const GhosttyColorRgb rgb = context.colors.palette[index];
         // Keep unmodified ANSI 0-15 slots semantic so theme switches recolor them.
-        if (index < 16) {
-            const GhosttyColorRgb base = basePaletteColor(index);
+        if (index < kAnsiBasePaletteSize) {
+            const GhosttyColorRgb base = context.basePalette[size_t(index)];
             if (rgb.r == base.r && rgb.g == base.g && rgb.b == base.b) {
                 *resolved = PackedColor::palette(index, rgb.r, rgb.g, rgb.b);
                 return true;
@@ -1118,18 +1200,15 @@ bool GhosttyEngine::resolveColor(const GhosttyStyleColor &color, const GhosttyRe
     }
 }
 
-void GhosttyEngine::convertStyle(const GhosttyStyle &style, const GhosttyRenderStateColors &colors,
-                                 CellStyle *cellStyle) const
+void GhosttyEngine::convertStyle(const GhosttyStyle &style, const FrameReadContext &context, CellStyle *cellStyle) const
 {
-    if (!resolveColor(style.fg_color, colors, &cellStyle->foreground) && m_defaultForeground.isValid()
-        && !sameColor(colors.foreground, m_defaultForeground)) {
-        cellStyle->foreground = PackedColor::rgb(colors.foreground.r, colors.foreground.g, colors.foreground.b);
+    if (!resolveColor(style.fg_color, context, &cellStyle->foreground)) {
+        cellStyle->foreground = context.defaultStyle.foreground;
     }
-    if (!resolveColor(style.bg_color, colors, &cellStyle->background) && m_defaultBackground.isValid()
-        && !sameColor(colors.background, m_defaultBackground)) {
-        cellStyle->background = PackedColor::rgb(colors.background.r, colors.background.g, colors.background.b);
+    if (!resolveColor(style.bg_color, context, &cellStyle->background)) {
+        cellStyle->background = context.defaultStyle.background;
     }
-    resolveColor(style.underline_color, colors, &cellStyle->underlineColor);
+    resolveColor(style.underline_color, context, &cellStyle->underlineColor);
     cellStyle->setBold(style.bold);
     cellStyle->setFaint(style.faint);
     cellStyle->setItalic(style.italic);
@@ -1141,115 +1220,209 @@ void GhosttyEngine::convertStyle(const GhosttyStyle &style, const GhosttyRenderS
     cellStyle->setConceal(style.invisible);
 }
 
-void GhosttyEngine::readCell(qint64 screenRow, int column, const GhosttyRenderStateColors &colors, Line *line,
-                             Cell *cell) const
-{
-    GhosttyCell raw = 0;
-    ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
-    GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
-    GhosttyCellContentTag tag = GHOSTTY_CELL_CONTENT_CODEPOINT;
-    bool hasText = false;
-    bool hasStyling = false;
-    bool hasHyperlink = false;
-    const GhosttyCellData keys[] = {GHOSTTY_CELL_DATA_WIDE, GHOSTTY_CELL_DATA_CONTENT_TAG, GHOSTTY_CELL_DATA_HAS_TEXT,
-                                    GHOSTTY_CELL_DATA_HAS_STYLING, GHOSTTY_CELL_DATA_HAS_HYPERLINK};
-    void *values[] = {&wide, &tag, &hasText, &hasStyling, &hasHyperlink};
-    ghostty_cell_get_multi(raw, std::size(keys), keys, values, nullptr);
-
-    *cell = Cell{};
-    if (wide == GHOSTTY_CELL_WIDE_WIDE) {
-        cell->setWidth(2);
-    } else if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) {
-        cell->setWidth(0);
-        cell->setContinuation(true);
-    }
-    if (hasText) {
-        uint32_t length = 0;
-        ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &length);
-        if (length == 1) {
-            uint32_t cp = 0;
-            ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &cp);
-            cell->setCodepoint(char32_t(cp));
-        } else if (length > 1) {
-            QVarLengthArray<uint32_t, 8> codepoints(qsizetype(length), 0u);
-            ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
-                                               codepoints.data());
-            cell->setGraphemeIndex(line->internGrapheme(
-                QString::fromUcs4(reinterpret_cast<const char32_t *>(codepoints.constData()), qsizetype(length))));
-        }
-    }
-    if (hasStyling) {
-        GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
-        if (ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style)
-            == GHOSTTY_SUCCESS) {
-            convertStyle(style, colors, &cell->style);
-        }
-    } else {
-        if (m_defaultForeground.isValid() && !sameColor(colors.foreground, m_defaultForeground)) {
-            cell->style.foreground = PackedColor::rgb(colors.foreground.r, colors.foreground.g, colors.foreground.b);
-        }
-        if (m_defaultBackground.isValid() && !sameColor(colors.background, m_defaultBackground)) {
-            cell->style.background = PackedColor::rgb(colors.background.r, colors.background.g, colors.background.b);
-        }
-    }
-    if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE || tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
-        GhosttyStyleColor background{};
-        if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
-            background.tag = GHOSTTY_STYLE_COLOR_PALETTE;
-            ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_PALETTE, &background.value.palette);
-        } else {
-            background.tag = GHOSTTY_STYLE_COLOR_RGB;
-            ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_RGB, &background.value.rgb);
-        }
-        resolveColor(background, colors, &cell->style.background);
-    }
-    if (hasHyperlink) {
-        if (const std::optional<GhosttyGridRef> ref = screenRef(screenRow, column)) {
-            QByteArray uri(256, Qt::Uninitialized);
-            size_t length = 0;
-            GhosttyResult result = ghostty_grid_ref_hyperlink_uri(&*ref, reinterpret_cast<uint8_t *>(uri.data()),
-                                                                  size_t(uri.size()), &length);
-            if (result == GHOSTTY_OUT_OF_SPACE) {
-                uri.resize(qsizetype(length));
-                result = ghostty_grid_ref_hyperlink_uri(&*ref, reinterpret_cast<uint8_t *>(uri.data()),
-                                                        size_t(uri.size()), &length);
-            }
-            if (result == GHOSTTY_SUCCESS) {
-                cell->style.hyperlinkIndex =
-                    line->internHyperlink(QString::fromUtf8(uri.constData(), qsizetype(length)));
-            }
-        }
-    }
-    if (!cell->continuation() && cell->style.blink()) line->hasBlink = true;
-}
-
-void GhosttyEngine::readLine(qint64 screenRow, const GhosttyRenderStateColors &colors, Line *line) const
+void GhosttyEngine::readLine(qint64 screenRow, FrameReadContext &context, Line *line)
 {
     line->graphemes.resize(0);
     line->hyperlinks.resize(0);
     line->hasBlink = false;
     line->cells.resize(m_columns);
-    int column = 0;
-    bool spacerHead = false;
-    while (column < m_columns && ghostty_render_state_row_cells_next(m_cells)) {
-        readCell(screenRow, column, colors, line, &line->cells[column]);
-        spacerHead = false;
-        if (column == m_columns - 1) {
-            GhosttyCell raw = 0;
-            GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
-            ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
-            ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide);
-            spacerHead = wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+    context.resetRowStyles();
+
+    GhosttyRow rawRow = 0;
+    GhosttyCellsView rawView{nullptr, 0};
+    const GhosttyRenderStateRowData rowDataKeys[] = {GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                                                     GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW};
+    void *rowDataValues[] = {&rawRow, &rawView};
+    const bool gotBulkRow =
+        ghostty_render_state_row_get_multi(m_rowIterator, std::size(rowDataKeys), rowDataKeys, rowDataValues, nullptr)
+        == GHOSTTY_SUCCESS;
+
+    bool wrapped = false;
+    bool rowHasGrapheme = true;
+    bool rowHasStyled = true;
+    bool rowHasHyperlink = true;
+    if (gotBulkRow) {
+        const GhosttyRowData flagKeys[] = {GHOSTTY_ROW_DATA_WRAP, GHOSTTY_ROW_DATA_GRAPHEME, GHOSTTY_ROW_DATA_STYLED,
+                                           GHOSTTY_ROW_DATA_HYPERLINK};
+        void *flagValues[] = {&wrapped, &rowHasGrapheme, &rowHasStyled, &rowHasHyperlink};
+        ghostty_row_get_multi(rawRow, std::size(flagKeys), flagKeys, flagValues, nullptr);
+    } else if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &rawRow)
+               == GHOSTTY_SUCCESS) {
+        const GhosttyRowData flagKeys[] = {GHOSTTY_ROW_DATA_WRAP, GHOSTTY_ROW_DATA_GRAPHEME, GHOSTTY_ROW_DATA_STYLED,
+                                           GHOSTTY_ROW_DATA_HYPERLINK};
+        void *flagValues[] = {&wrapped, &rowHasGrapheme, &rowHasStyled, &rowHasHyperlink};
+        ghostty_row_get_multi(rawRow, std::size(flagKeys), flagKeys, flagValues, nullptr);
+    }
+
+    bool cellsLoaded = false;
+    const auto selectCell = [&](int column) -> bool {
+        if (!cellsLoaded) {
+            if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &m_cells)
+                != GHOSTTY_SUCCESS) {
+                return false;
+            }
+            cellsLoaded = true;
         }
-        ++column;
+        return ghostty_render_state_row_cells_select(m_cells, uint16_t(column)) == GHOSTTY_SUCCESS;
+    };
+
+    const bool useBulkCells = gotBulkRow && rawView.ptr != nullptr;
+    if (!useBulkCells) {
+        if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &m_cells)
+            == GHOSTTY_SUCCESS) {
+            cellsLoaded = true;
+        }
+    }
+
+    bool hasLastRaw = false;
+    bool lastRawReusable = false;
+    GhosttyCell lastRaw = 0;
+    Cell lastCell{};
+    GhosttyCellWide lastWide = GHOSTTY_CELL_WIDE_NARROW;
+    bool spacerHead = false;
+
+    const int count = useBulkCells ? std::min<int>(m_columns, int(rawView.len)) : m_columns;
+    int column = 0;
+    for (; column < count; ++column) {
+        GhosttyCell raw = 0;
+        if (useBulkCells) {
+            raw = rawView.ptr[column];
+        } else {
+            if (!cellsLoaded || !ghostty_render_state_row_cells_next(m_cells)) break;
+            ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
+        }
+
+        Cell &cell = line->cells[column];
+        if (hasLastRaw && lastRawReusable && raw == lastRaw) {
+            cell = lastCell;
+            spacerHead = lastWide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+            continue;
+        }
+
+        GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+        GhosttyCellContentTag tag = GHOSTTY_CELL_CONTENT_CODEPOINT;
+        bool hasText = false;
+        uint32_t codepoint = 0;
+        bool hasStyling = false;
+        uint16_t styleId = 0;
+        bool hasHyperlink = false;
+
+        GhosttyCellData cellKeys[7];
+        void *cellValues[7];
+        size_t keyCount = 0;
+        cellKeys[keyCount] = GHOSTTY_CELL_DATA_WIDE;
+        cellValues[keyCount++] = &wide;
+        cellKeys[keyCount] = GHOSTTY_CELL_DATA_CONTENT_TAG;
+        cellValues[keyCount++] = &tag;
+        cellKeys[keyCount] = GHOSTTY_CELL_DATA_HAS_TEXT;
+        cellValues[keyCount++] = &hasText;
+        cellKeys[keyCount] = GHOSTTY_CELL_DATA_CODEPOINT;
+        cellValues[keyCount++] = &codepoint;
+        if (rowHasStyled) {
+            cellKeys[keyCount] = GHOSTTY_CELL_DATA_HAS_STYLING;
+            cellValues[keyCount++] = &hasStyling;
+            cellKeys[keyCount] = GHOSTTY_CELL_DATA_STYLE_ID;
+            cellValues[keyCount++] = &styleId;
+        }
+        if (rowHasHyperlink) {
+            cellKeys[keyCount] = GHOSTTY_CELL_DATA_HAS_HYPERLINK;
+            cellValues[keyCount++] = &hasHyperlink;
+        }
+        ghostty_cell_get_multi(raw, keyCount, cellKeys, cellValues, nullptr);
+
+        cell = Cell{};
+        if (wide == GHOSTTY_CELL_WIDE_WIDE) {
+            cell.setWidth(2);
+        } else if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) {
+            cell.setWidth(0);
+            cell.setContinuation(true);
+        }
+
+        if (hasText) {
+            if (rowHasGrapheme && tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME) {
+                if (!useBulkCells || selectCell(column)) {
+                    uint32_t length = 0;
+                    ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
+                                                       &length);
+                    if (length == 1) {
+                        uint32_t cp = 0;
+                        ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                                                           &cp);
+                        cell.setCodepoint(char32_t(cp));
+                    } else if (length > 1) {
+                        QVarLengthArray<uint32_t, 8> codepoints(qsizetype(length), 0u);
+                        ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                                                           codepoints.data());
+                        cell.setGraphemeIndex(line->internGrapheme(QString::fromUcs4(
+                            reinterpret_cast<const char32_t *>(codepoints.constData()), qsizetype(length))));
+                    }
+                }
+            } else if (codepoint != 0) {
+                cell.setCodepoint(char32_t(codepoint));
+            }
+        }
+
+        if (hasStyling) {
+            if (const CellStyle *cachedStyle = context.findStyle(styleId)) {
+                cell.style = *cachedStyle;
+            } else if (!useBulkCells || selectCell(column)) {
+                GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
+                if (ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style)
+                    == GHOSTTY_SUCCESS) {
+                    convertStyle(style, context, &cell.style);
+                    context.insertStyle(styleId, cell.style);
+                } else {
+                    cell.style = context.defaultStyle;
+                }
+            } else {
+                cell.style = context.defaultStyle;
+            }
+        } else {
+            cell.style = context.defaultStyle;
+        }
+
+        if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE || tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+            GhosttyStyleColor background{};
+            if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+                background.tag = GHOSTTY_STYLE_COLOR_PALETTE;
+                ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_PALETTE, &background.value.palette);
+            } else {
+                background.tag = GHOSTTY_STYLE_COLOR_RGB;
+                ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_RGB, &background.value.rgb);
+            }
+            resolveColor(background, context, &cell.style.background);
+        }
+
+        if (hasHyperlink) {
+            if (const std::optional<GhosttyGridRef> ref = screenRef(screenRow, column)) {
+                QByteArray uri(kHyperlinkInitialBufferBytes, Qt::Uninitialized);
+                size_t length = 0;
+                GhosttyResult result = ghostty_grid_ref_hyperlink_uri(&*ref, reinterpret_cast<uint8_t *>(uri.data()),
+                                                                      size_t(uri.size()), &length);
+                if (result == GHOSTTY_OUT_OF_SPACE) {
+                    uri.resize(qsizetype(length));
+                    result = ghostty_grid_ref_hyperlink_uri(&*ref, reinterpret_cast<uint8_t *>(uri.data()),
+                                                            size_t(uri.size()), &length);
+                }
+                if (result == GHOSTTY_SUCCESS) {
+                    cell.style.hyperlinkIndex =
+                        line->internHyperlink(QString::fromUtf8(uri.constData(), qsizetype(length)));
+                }
+            }
+        }
+
+        if (!cell.continuation() && cell.style.blink()) line->hasBlink = true;
+        spacerHead = wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+        hasLastRaw = true;
+        lastRaw = raw;
+        lastCell = cell;
+        lastWide = wide;
+        lastRawReusable = !hasHyperlink && tag != GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME;
     }
     for (; column < m_columns; ++column) {
         line->cells[column] = Cell{};
+        spacerHead = false;
     }
-    GhosttyRow raw = 0;
-    bool wrapped = false;
-    if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw) == GHOSTTY_SUCCESS)
-        ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &wrapped);
     line->softWrapped = wrapped;
     // Trailing spacer cell from early wide-glyph wrap is padding, not text.
     line->wrapColumns = wrapped && spacerHead ? m_columns - 1 : -1;
@@ -1259,9 +1432,15 @@ void GhosttyEngine::readCursor(Frame &frame) const
 {
     GhosttyRenderStateCursor cursor = GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
     if (ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor) != GHOSTTY_SUCCESS) return;
-    frame.cursor.row = cursor.viewport_y;
-    frame.cursor.column = cursor.viewport_x;
-    frame.cursor.visible = cursor.visible && cursor.viewport_has_value;
+    if (cursor.viewport_has_value) {
+        frame.cursor.row = cursor.viewport_y;
+        frame.cursor.column = cursor.viewport_x;
+        frame.cursor.visible = cursor.visible;
+    } else {
+        frame.cursor.row = -1;
+        frame.cursor.column = -1;
+        frame.cursor.visible = false;
+    }
     frame.cursor.blink = cursor.blinking;
     switch (cursor.visual_style) {
     case GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR: frame.cursor.shape = CursorShape::Bar; break;
@@ -1310,6 +1489,10 @@ void GhosttyEngine::readGraphics(Frame &frame)
 {
     uint64_t generation = 0;
     ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION, &generation);
+    if (m_graphicsInitialized && generation == m_placementsGeneration) {
+        frame.graphics = m_cachedGraphics;
+        return;
+    }
     if (ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &m_images)
         != GHOSTTY_SUCCESS) {
         return;
@@ -1317,6 +1500,7 @@ void GhosttyEngine::readGraphics(Frame &frame)
     GhosttyKittyGraphics graphics = nullptr;
     ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics);
 
+    QVector<GraphicPlacement> rebuilt;
     bool resourcesChanged = false;
     QSet<QString> live;
     while (ghostty_render_state_image_iterator_next(m_images)) {
@@ -1381,7 +1565,7 @@ void GhosttyEngine::readGraphics(Frame &frame)
         placement.cellOffset = QPoint(int(offsetX), int(offsetY));
         placement.pixelSize = QSize(int(pixelWidth), int(pixelHeight));
         placement.zIndex = z;
-        frame.graphics.push_back(std::move(placement));
+        rebuilt.push_back(std::move(placement));
     }
     for (auto it = m_graphicResources.begin(); it != m_graphicResources.end();) {
         if (live.contains(it.key())) {
@@ -1391,8 +1575,12 @@ void GhosttyEngine::readGraphics(Frame &frame)
             resourcesChanged = true;
         }
     }
-    if (resourcesChanged || generation != m_placementsGeneration) {
-        m_placementsGeneration = generation;
+    const bool placementsChanged = !m_graphicsInitialized || generation != m_placementsGeneration;
+    m_graphicsInitialized = true;
+    m_placementsGeneration = generation;
+    m_cachedGraphics = std::move(rebuilt);
+    frame.graphics = m_cachedGraphics;
+    if (resourcesChanged || placementsChanged) {
         ++m_graphicsRevision;
     }
 }
@@ -1404,29 +1592,46 @@ Frame GhosttyEngine::frame()
     result.rows = m_rows;
     if (!m_ready) return result;
 
+    result.scrollbar = scrollbar();
+    applyOverscan(result.scrollbar.atBottom());
     ghostty_render_state_update(m_renderState, m_terminal);
     GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
     ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors);
-    result.scrollbar = scrollbar();
     GhosttyTerminalScreen screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
     ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
     result.alternateScreen = screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
     result.promptMarks = m_promptMarks && !result.alternateScreen;
+
+    FrameReadContext context{colors};
+    for (int index = 0; index < kAnsiBasePaletteSize; ++index) {
+        context.basePalette[size_t(index)] = basePaletteColor(index);
+    }
+    if (m_defaultForeground.isValid() && !sameColor(colors.foreground, m_defaultForeground)) {
+        context.defaultStyle.foreground =
+            PackedColor::rgb(colors.foreground.r, colors.foreground.g, colors.foreground.b);
+    }
+    if (m_defaultBackground.isValid() && !sameColor(colors.background, m_defaultBackground)) {
+        context.defaultStyle.background =
+            PackedColor::rgb(colors.background.r, colors.background.g, colors.background.b);
+    }
 
     GhosttyRenderStateDirty frameDirty = GHOSTTY_RENDER_STATE_DIRTY_FULL;
     ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_DIRTY, &frameDirty);
     for (CachedLine &cached : m_lines) cached.seen = false;
     if (ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &m_rowIterator)
         == GHOSTTY_SUCCESS) {
-        result.lines.reserve(m_rows * 3);
+        result.lines.reserve(m_rows + int(m_overscanAbove) + int(m_overscanBelow));
         int rowsAbove = 0;
         while (ghostty_render_state_row_iterator_next(m_rowIterator)) {
             GhosttyRenderStateRowId rawId{};
             bool dirty = true;
             int32_t viewportY = 0;
-            ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_ID, &rawId);
-            ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &dirty);
-            ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, &viewportY);
+            const GhosttyRenderStateRowData rowMetaKeys[] = {GHOSTTY_RENDER_STATE_ROW_DATA_ID,
+                                                             GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                                                             GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y};
+            void *rowMetaValues[] = {&rawId, &dirty, &viewportY};
+            ghostty_render_state_row_get_multi(m_rowIterator, std::size(rowMetaKeys), rowMetaKeys, rowMetaValues,
+                                               nullptr);
             if (viewportY < 0) ++rowsAbove;
             const TerminalRowId id{rawId.bits[0], rawId.bits[1]};
             const qint64 screenRow = result.scrollbar.offset + viewportY;
@@ -1449,13 +1654,7 @@ Frame GhosttyEngine::frame()
                 m_scratchLine.softWrapped = false;
                 m_scratchLine.hasBlink = false;
                 m_scratchLine.wrapColumns = -1;
-                if (ghostty_render_state_row_get(m_rowIterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &m_cells)
-                    == GHOSTTY_SUCCESS) {
-                    readLine(screenRow, colors, &m_scratchLine);
-                } else {
-                    m_scratchLine.cells.resize(m_columns);
-                    std::fill(m_scratchLine.cells.begin(), m_scratchLine.cells.end(), Cell{});
-                }
+                readLine(screenRow, context, &m_scratchLine);
                 // libghostty over-marks dirty rows; compare content before bumping row revision.
                 if (cached != m_lines.end() && cached->line.sameContent(m_scratchLine)) {
                     cached->seen = true;

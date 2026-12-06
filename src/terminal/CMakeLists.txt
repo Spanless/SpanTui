@@ -57,9 +57,6 @@ add_library(SpanTerminal STATIC
     render/terminal_drawn_glyphs.h
     render/terminal_row_geometry.cpp
     render/terminal_row_geometry.h
-    render/terminal_triangle_raster.h
-    render/terminal_cell_material.cpp
-    render/terminal_cell_material.h
     render/terminal_frame_preparer.cpp
     render/terminal_frame_preparer.h
     render/terminal_ime_anchor_resolver.cpp
@@ -101,25 +98,7 @@ else()
     )
 endif()
 target_link_libraries(SpanTerminal
-    PUBLIC SpanCore Qt6::Core Qt6::Gui Qt6::Quick
-    PRIVATE SpanGhosttyVt Qt6::GuiPrivate
+    PUBLIC SpanCore SpanGraphics Qt6::Core Qt6::Gui Qt6::Quick
+    PRIVATE SpanGhosttyVt
 )
 qt_extract_metatypes(SpanTerminal)
-
-qt_add_shaders(SpanTerminal "spanterminal_shaders"
-    BATCHABLE
-    PREFIX "/shaders/terminal"
-    BASE "${CMAKE_SOURCE_DIR}/shaders"
-    FILES
-        ${CMAKE_SOURCE_DIR}/shaders/terminal_cell.vert
-        ${CMAKE_SOURCE_DIR}/shaders/terminal_cell.frag
-)
-# Subpixel text requires dual-source blending (Direct3D only).
-qt_add_shaders(SpanTerminal "spanterminal_subpixel_shaders"
-    NOGLSL
-    NOMSL
-    PREFIX "/shaders/terminal"
-    BASE "${CMAKE_SOURCE_DIR}/shaders"
-    FILES
-        ${CMAKE_SOURCE_DIR}/shaders/terminal_cell_subpixel.frag
-)

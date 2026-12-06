@@ -88,6 +88,12 @@ SettingsStore::SettingsStore(QObject *parent) : QObject(parent)
 SettingsStore::~SettingsStore()
 {
     saveNow();
+    closeDatabase();
+}
+
+void SettingsStore::closeDatabase()
+{
+    m_open = false;
     if (QSqlDatabase::contains(m_connectionName)) {
         {
             auto db = QSqlDatabase::database(m_connectionName, false);
@@ -99,22 +105,41 @@ SettingsStore::~SettingsStore()
 
 bool SettingsStore::open(Mode mode)
 {
+    m_saveTimer.stop();
+    closeDatabase();
     m_readOnly = mode == Mode::ReadOnly;
     m_sessionsLoaded = false;
+    m_sessionsDirty = false;
+    m_activeSessionFlagsDirty = false;
+    m_pending.clear();
+    m_cache.clear();
     if (!openDatabase()) {
         return false;
     }
     m_open = true;
     if (m_readOnly) {
+        if (!loadCache()) {
+            closeDatabase();
+            return false;
+        }
         return true;
     }
     QString migrationError;
-    auto db = QSqlDatabase::database(m_connectionName);
-    if (!span::core::migrateWorkspaceDatabase(db, &migrationError)) {
+    bool migrated = false;
+    {
+        auto db = QSqlDatabase::database(m_connectionName);
+        migrated = span::core::migrateWorkspaceDatabase(db, &migrationError);
+    }
+    if (!migrated) {
+        closeDatabase();
         emit errorOccurred(migrationError);
         return false;
     }
-    return loadSessions();
+    if (!loadCache() || !loadSessions()) {
+        closeDatabase();
+        return false;
+    }
+    return true;
 }
 
 bool SettingsStore::openDatabase()
@@ -126,26 +151,51 @@ bool SettingsStore::openDatabase()
         QDir().mkpath(QFileInfo(m_databasePath).absolutePath());
     }
 
-    auto db = QSqlDatabase::addDatabase(span::core::kSqliteDriver, m_connectionName);
-    if (m_readOnly && !QFileInfo::exists(m_databasePath)) {
-        db.setDatabaseName(QStringLiteral(":memory:"));
-    } else {
-        db.setDatabaseName(m_databasePath);
-        if (m_readOnly) {
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+    QString openError;
+    {
+        auto db = QSqlDatabase::addDatabase(span::core::kSqliteDriver, m_connectionName);
+        if (m_readOnly && !QFileInfo::exists(m_databasePath)) {
+            db.setDatabaseName(QStringLiteral(":memory:"));
+        } else {
+            db.setDatabaseName(m_databasePath);
+            if (m_readOnly) {
+                db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+            }
+        }
+        if (!db.open()) {
+            openError = db.lastError().text();
+        } else {
+            QSqlQuery pragma(db);
+            if (!m_readOnly) {
+                pragma.exec(QStringLiteral("pragma journal_mode=WAL"));
+                pragma.exec(QStringLiteral("pragma synchronous=NORMAL"));
+            }
+            pragma.exec(span::core::kSqliteBusyTimeoutPragma);
+            if (m_readOnly) {
+                pragma.exec(QStringLiteral("pragma query_only=ON"));
+            }
+            return true;
         }
     }
-    if (!db.open()) {
-        emit errorOccurred(db.lastError().text());
+    closeDatabase();
+    emit errorOccurred(openError);
+    return false;
+}
+
+bool SettingsStore::loadCache()
+{
+    m_cache.clear();
+    QSqlQuery query(QSqlDatabase::database(m_connectionName));
+    if (!query.exec(QStringLiteral("select key, value from settings"))) {
+        // Read-only mode over an uninitialized :memory: database has no schema yet.
+        if (m_readOnly) {
+            return true;
+        }
+        emit errorOccurred(query.lastError().text());
         return false;
     }
-    QSqlQuery pragma(db);
-    if (!m_readOnly) {
-        pragma.exec(QStringLiteral("pragma journal_mode=WAL"));
-    }
-    pragma.exec(span::core::kSqliteBusyTimeoutPragma);
-    if (m_readOnly) {
-        pragma.exec(QStringLiteral("pragma query_only=ON"));
+    while (query.next()) {
+        m_cache.insert(query.value(0).toString(), query.value(1).toString());
     }
     return true;
 }
@@ -160,13 +210,8 @@ QString SettingsStore::value(const QString &key, const QString &fallback) const
     if (!m_open) {
         return fallback;
     }
-    QSqlQuery query(QSqlDatabase::database(m_connectionName));
-    query.prepare(QStringLiteral("select value from settings where key = ?"));
-    query.addBindValue(key);
-    if (query.exec() && query.next()) {
-        return query.value(0).toString();
-    }
-    return fallback;
+    const auto cached = m_cache.constFind(key);
+    return cached == m_cache.cend() ? fallback : cached.value();
 }
 
 void SettingsStore::setValue(const QString &key, const QString &value)
@@ -202,23 +247,44 @@ bool SettingsStore::writeValue(const QString &key, const QString &value)
 bool SettingsStore::flush()
 {
     m_saveTimer.stop();
-    if (m_pending.isEmpty()) {
-        return true;
-    }
-    Transaction transaction(*this);
-    if (!transaction.active()) {
-        return false;
-    }
-    for (const auto &[key, value] : std::as_const(m_pending)) {
-        if (!writeValue(key, value)) {
-            return false;
+    bool ok = true;
+    if (!m_pending.isEmpty()) {
+        Transaction transaction(*this);
+        if (!transaction.active()) {
+            ok = false;
+        } else {
+            for (const auto &[key, value] : std::as_const(m_pending)) {
+                if (!writeValue(key, value)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && !transaction.commit()) {
+                ok = false;
+            }
+            if (ok) {
+                for (const auto &[key, value] : std::as_const(m_pending)) {
+                    m_cache.insert(key, value.isNull() ? QStringLiteral("") : value);
+                }
+                m_pending.clear();
+            }
         }
     }
-    if (!transaction.commit()) {
-        return false;
+    if (m_sessionsDirty) {
+        if (saveSessions()) {
+            m_sessionsDirty = false;
+            m_activeSessionFlagsDirty = false;
+        } else {
+            ok = false;
+        }
+    } else if (m_activeSessionFlagsDirty) {
+        if (saveActiveSessionFlags()) {
+            m_activeSessionFlagsDirty = false;
+        } else {
+            ok = false;
+        }
     }
-    m_pending.clear();
-    return true;
+    return ok;
 }
 
 void SettingsStore::saveNow()
@@ -227,7 +293,6 @@ void SettingsStore::saveNow()
         return;
     }
     flush();
-    saveSessions();
 }
 
 QString SettingsStore::workspaceLayoutJson() const
@@ -274,15 +339,52 @@ void SettingsStore::setSessionModel(SessionModel *model)
         disconnect(m_sessionModel, nullptr, this, nullptr);
     }
     m_sessionModel = model;
+    m_sessionsDirty = false;
+    m_activeSessionFlagsDirty = false;
     if (m_sessionModel) {
-        connect(m_sessionModel, &SessionModel::sessionsChanged, this, &SettingsStore::saveSessions);
-        connect(m_sessionModel, &SessionModel::activeSessionIdChanged, this, &SettingsStore::saveActiveSessionFlags);
+        connect(m_sessionModel, &SessionModel::sessionsChanged, this, &SettingsStore::scheduleSaveSessions);
+        connect(m_sessionModel, &SessionModel::activeSessionIdChanged, this,
+                &SettingsStore::scheduleSaveActiveSessionFlags);
+        connect(m_sessionModel, &QObject::destroyed, this, [this]() {
+            m_sessionModel = nullptr;
+            m_sessionsDirty = false;
+            m_activeSessionFlagsDirty = false;
+        });
     }
+}
+
+void SettingsStore::scheduleSaveSessions()
+{
+    if (m_readOnly || !m_open || !m_sessionModel || !m_sessionsLoaded) {
+        return;
+    }
+    m_sessionsDirty = true;
+    m_activeSessionFlagsDirty = false;
+    m_saveTimer.start();
+}
+
+void SettingsStore::scheduleSaveActiveSessionFlags()
+{
+    if (m_readOnly || !m_open || !m_sessionModel || !m_sessionsLoaded) {
+        return;
+    }
+    if (!m_sessionsDirty) {
+        m_activeSessionFlagsDirty = true;
+    }
+    m_saveTimer.start();
 }
 
 bool SettingsStore::saveSessionsNow()
 {
-    return m_readOnly || saveSessions();
+    if (m_readOnly) {
+        return true;
+    }
+    const bool saved = saveSessions();
+    if (saved) {
+        m_sessionsDirty = false;
+        m_activeSessionFlagsDirty = false;
+    }
+    return saved;
 }
 
 bool SettingsStore::loadSessions()
@@ -362,7 +464,12 @@ bool SettingsStore::saveSessions()
             return false;
         }
     }
-    return writeValue(kSettingActiveSessionByProject, activeByProjectJson(sessions)) && transaction.commit();
+    const QString activeJson = activeByProjectJson(sessions);
+    if (!writeValue(kSettingActiveSessionByProject, activeJson) || !transaction.commit()) {
+        return false;
+    }
+    m_cache.insert(kSettingActiveSessionByProject, activeJson);
+    return true;
 }
 
 bool SettingsStore::saveActiveSessionFlags()
@@ -399,7 +506,12 @@ bool SettingsStore::saveActiveSessionFlags()
             return false;
         }
     }
-    return writeValue(kSettingActiveSessionByProject, activeByProjectJson(sessions)) && transaction.commit();
+    const QString activeJson = activeByProjectJson(sessions);
+    if (!writeValue(kSettingActiveSessionByProject, activeJson) || !transaction.commit()) {
+        return false;
+    }
+    m_cache.insert(kSettingActiveSessionByProject, activeJson);
+    return true;
 }
 
 }

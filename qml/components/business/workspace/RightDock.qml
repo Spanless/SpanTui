@@ -8,17 +8,24 @@ import SpanTui
 Item {
     id: root
 
+    property bool _gitVisited: false
+    property bool _filesVisited: false
+    property bool _remoteVisited: false
+
     readonly property string page: WorkspaceLayout.rightPage
     readonly property string projectPath: WorkspaceController.boundTerminalProjectPath
-    readonly property ProjectContext projectContext: projectPath.length > 0
+    readonly property ProjectContext projectContext:
+        (root.visible || _gitVisited || _filesVisited) && projectPath.length > 0
         ? WorkspaceController.projectContext(projectPath) : null
     readonly property FileTreeModel projectFileTree: projectContext ? projectContext.fileTree : null
     readonly property GitRepository projectGit: projectContext ? projectContext.gitRepository : null
     readonly property string remoteHostId: WorkspaceController.boundRemoteHostId
     readonly property bool remote: remoteHostId.length > 0
-    readonly property RemoteHostContext remoteContext: remote ? WorkspaceController.remoteContext(remoteHostId)
-                                                              : null
-    readonly property bool gitPages: Tools.gitAvailable
+    readonly property RemoteHostContext remoteContext:
+        (root.visible || _remoteVisited) && remote
+        ? WorkspaceController.remoteContext(remoteHostId) : null
+    readonly property bool gitAvailable: Tools.gitAvailable
+    readonly property bool gitPages: gitAvailable || Tools.checking
     readonly property real renderDpr: PixelGrid.safeDpr(Screen.devicePixelRatio)
     readonly property Window hostWindow: Window.window
     readonly property real topBandHeight: hostWindow && hostWindow.topBarHeight > 0
@@ -26,9 +33,26 @@ Item {
 
     readonly property int layerSeam: 30
 
+    function _latchCurrentPane(): void {
+        if (!root.visible)
+            return
+        if (dockBody.currentIndex === 0) {
+            if (root.gitAvailable)
+                _gitVisited = true
+        } else if (dockBody.currentIndex === 1) {
+            _filesVisited = true
+        } else if (dockBody.currentIndex === 2) {
+            _remoteVisited = true
+        }
+    }
+
+    onVisibleChanged: _latchCurrentPane()
+    onGitAvailableChanged: _latchCurrentPane()
+
     Component.onCompleted: {
         if (WindowChrome && WindowChrome.addInteractiveItem)
             WindowChrome.addInteractiveItem(pageTabs)
+        _latchCurrentPane()
     }
 
     Rectangle {
@@ -111,25 +135,47 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.margins: Theme.spaceMd
-            // Keep bodies alive instead of swapping via Loader: destroying a ListView during
-            // delegate incubation emits "Cannot create delegate" warnings to MessageCenter.
+            // Latch each pane on first visit so hidden panes skip cold-start instantiation
+            // while never destroying an active ListView mid-incubation.
             currentIndex: root.remote ? 2 : (root.page === "files" || !root.gitPages ? 1 : 0)
+            onCurrentIndexChanged: root._latchCurrentPane()
 
-            GitPane {
-                repository: root.projectGit
-                section: root.page
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                active: root._gitVisited
+                sourceComponent: Component {
+                    GitPane {
+                        repository: root.projectGit
+                        section: root.page
+                    }
+                }
             }
 
-            FileTreePane {
-                fileTreeModel: root.projectFileTree
-                projectPath: root.projectPath
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                active: root._filesVisited
+                sourceComponent: Component {
+                    FileTreePane {
+                        fileTreeModel: root.projectFileTree
+                        projectPath: root.projectPath
+                    }
+                }
             }
 
-            RemoteFilePane {
-                fileModel: root.remoteContext ? root.remoteContext.fileModel : null
-                hostName: {
-                    const _ = RemoteHosts.count
-                    return root.remote ? RemoteHosts.hostName(root.remoteHostId) : ""
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                active: root._remoteVisited
+                sourceComponent: Component {
+                    RemoteFilePane {
+                        fileModel: root.remoteContext ? root.remoteContext.fileModel : null
+                        hostName: {
+                            const _ = RemoteHosts.count
+                            return root.remote ? RemoteHosts.hostName(root.remoteHostId) : ""
+                        }
+                    }
                 }
             }
         }

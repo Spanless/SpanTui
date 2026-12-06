@@ -13,7 +13,9 @@
 #include <QUrl>
 
 #include <memory>
+#include <optional>
 
+class QCryptographicHash;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QSaveFile;
@@ -120,8 +122,10 @@ private:
     void reportStepBytes(qint64 done, qint64 total);
     void publishApplyProgress();
     qreal applyFraction() const;
+    InstallerSource::ImageKind resolveImageKind() const;
     QStringList installerArguments() const;
-    static void copyInstaller(QPromise<QString> &promise, const QString &source, const QString &target);
+    static void copyInstaller(QPromise<QString> &promise, const QString &source, const QString &target,
+                              const std::shared_ptr<QString> &computedSha256);
     static void verifyInstaller(QPromise<QString> &promise, const QString &installer, const QString &sha256);
     static void startInstaller(QPromise<QString> &promise, const QString &installer, const QStringList &arguments,
                                const QString &logDirectory);
@@ -136,7 +140,7 @@ private:
     bool m_autoApply = false;
     QUrl m_releaseFeedUrl;
     QString m_imageDirectory;
-    InstallerSource::ImageKind m_imageKind = InstallerSource::ImageKind::Development;
+    mutable std::optional<InstallerSource::ImageKind> m_imageKind;
     bool m_busy = false;
     bool m_applying = false;
     bool m_updateAvailable = false;
@@ -151,6 +155,7 @@ private:
     QNetworkAccessManager *m_network = nullptr;
     QPointer<QNetworkReply> m_reply;
     std::unique_ptr<QSaveFile> m_download;
+    std::unique_ptr<QCryptographicHash> m_downloadHash;
     QList<ApplyStep> m_applySteps;
     int m_applyStep = -1;
     qreal m_applyStepProgress = -1;
@@ -158,6 +163,8 @@ private:
     QString m_applyError;
     QString m_stagedInstaller;
     QString m_stagedSha256;
+    QString m_computedSha256;
+    std::shared_ptr<QString> m_copyComputedSha256;
     QFuture<QString> m_applyJob;
     quint64 m_generation = 0;
     bool m_reportsProgress = false;

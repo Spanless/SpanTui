@@ -10,10 +10,38 @@ AppPopup {
     id: root
 
     property string activeSection: "general"
+    property bool _visitedGeneral: false
+    property bool _visitedInterface: false
+    property bool _visitedTerminal: false
+    property bool _visitedColors: false
+    property bool _visitedShortcuts: false
+    property bool _visitedRemote: false
+    property bool _visitedEnvironment: false
+    property bool _visitedDeveloper: false
+    readonly property bool colorEditorOpen: Boolean(colorSchemesLoader.item && colorSchemesLoader.item.editorOpen)
 
     readonly property int sheetW: 800
     readonly property int sheetH: 720
     readonly property int contentW: 860
+
+    function _latchSection(key: string): void {
+        if (key === "general")
+            _visitedGeneral = true
+        else if (key === "interface")
+            _visitedInterface = true
+        else if (key === "terminal")
+            _visitedTerminal = true
+        else if (key === "colors")
+            _visitedColors = true
+        else if (key === "shortcuts")
+            _visitedShortcuts = true
+        else if (key === "remote")
+            _visitedRemote = true
+        else if (key === "environment")
+            _visitedEnvironment = true
+        else if (key === "developer")
+            _visitedDeveloper = true
+    }
 
     anchors.centerIn: Overlay.overlay
     width: Overlay.overlay
@@ -25,21 +53,20 @@ AppPopup {
     padding: Theme.spaceLg
     modal: true
     dimmed: true
-    closeOnEscape: !colorSchemesPage.editorOpen
+    closeOnEscape: !root.colorEditorOpen
 
     Shortcut {
         sequence: "Escape"
-        enabled: colorSchemesPage.editorOpen
-        onActivated: colorSchemesPage.closeEditor()
+        enabled: root.colorEditorOpen
+        onActivated: if (colorSchemesLoader.item) colorSchemesLoader.item.closeEditor()
     }
 
-    onActiveSectionChanged: sectionView.contentItem.contentY = 0
-    Connections {
-        target: colorSchemesPage
-        function onEditorOpenChanged() {
-            sectionView.contentItem.contentY = 0
-        }
+    Component.onCompleted: _latchSection(activeSection)
+    onActiveSectionChanged: {
+        sectionView.contentItem.contentY = 0
+        _latchSection(activeSection)
     }
+    onColorEditorOpenChanged: sectionView.contentItem.contentY = 0
 
     contentItem: ColumnLayout {
         spacing: Theme.spaceLg
@@ -61,7 +88,7 @@ AppPopup {
 
                 UiText {
                     width: parent.width
-                    text: colorSchemesPage.editorOpen
+                    text: root.colorEditorOpen
                           ? qsTr("Color scheme editor")
                           : root.activeSection === "colors"
                             ? qsTr("Workspace and terminal color schemes")
@@ -87,11 +114,11 @@ AppPopup {
             ChromeButton {
                 kind: "ghost"
                 iconName: "x"
-                tip: colorSchemesPage.editorOpen ? qsTr("Back to settings")
-                                                 : qsTr("Close settings")
+                tip: root.colorEditorOpen ? qsTr("Back to settings")
+                                          : qsTr("Close settings")
                 onClicked: {
-                    if (colorSchemesPage.editorOpen)
-                        colorSchemesPage.closeEditor()
+                    if (root.colorEditorOpen && colorSchemesLoader.item)
+                        colorSchemesLoader.item.closeEditor()
                     else
                         root.close()
                 }
@@ -114,7 +141,7 @@ AppPopup {
                 Layout.preferredWidth: PixelGrid.snapSize(Theme.sizeLg * 5,
                                                         root.renderDpr)
                 Layout.fillHeight: true
-                visible: !colorSchemesPage.editorOpen
+                visible: !root.colorEditorOpen
 
                 DesktopListView {
                     id: sectionList
@@ -148,13 +175,13 @@ AppPopup {
                 Layout.preferredWidth: implicitWidth
                 vertical: true
                 lineColor: Theme.border
-                visible: !colorSchemesPage.editorOpen
+                visible: !root.colorEditorOpen
             }
 
             Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.leftMargin: colorSchemesPage.editorOpen ? 0 : Theme.spaceLg
+                Layout.leftMargin: root.colorEditorOpen ? 0 : Theme.spaceLg
 
                 DesktopScrollView {
                     id: sectionView
@@ -169,38 +196,65 @@ AppPopup {
                                         root.contentW)
                         spacing: Theme.spaceLg
 
-                        TerminalColorSchemeSettings {
-                            id: colorSchemesPage
+                        Loader {
+                            id: colorSchemesLoader
+                            Layout.fillWidth: true
                             visible: root.activeSection === "colors"
+                            active: root._visitedColors
+                            sourceComponent: Component { TerminalColorSchemeSettings {} }
                         }
 
-                        GeneralSettingsSection {
+                        Loader {
+                            Layout.fillWidth: true
                             visible: root.activeSection === "general"
+                            active: root._visitedGeneral
+                            sourceComponent: Component { GeneralSettingsSection {} }
                         }
 
-                        InterfaceSettingsSection {
+                        Loader {
+                            Layout.fillWidth: true
                             visible: root.activeSection === "interface"
+                            active: root._visitedInterface
+                            sourceComponent: Component { InterfaceSettingsSection {} }
                         }
 
-                        TerminalSettingsSection {
+                        Loader {
+                            Layout.fillWidth: true
                             visible: root.activeSection === "terminal"
+                            active: root._visitedTerminal
+                            sourceComponent: Component { TerminalSettingsSection {} }
                         }
 
-                        ShortcutSettingsSection {
+                        Loader {
+                            Layout.fillWidth: true
                             visible: root.activeSection === "shortcuts"
+                            active: root._visitedShortcuts
+                            sourceComponent: Component { ShortcutSettingsSection {} }
                         }
 
-                        RemoteSettingsSection {
+                        Loader {
+                            Layout.fillWidth: true
                             visible: root.activeSection === "remote"
-                            onCloseRequested: root.close()
+                            active: root._visitedRemote
+                            sourceComponent: Component {
+                                RemoteSettingsSection {
+                                    onCloseRequested: root.close()
+                                }
+                            }
                         }
 
-                        EnvironmentSettingsSection {
+                        Loader {
+                            Layout.fillWidth: true
                             visible: root.activeSection === "environment"
+                            active: root._visitedEnvironment
+                            sourceComponent: Component { EnvironmentSettingsSection {} }
                         }
 
-                        DeveloperSettingsSection {
+                        Loader {
+                            Layout.fillWidth: true
                             visible: root.activeSection === "developer"
+                            active: root._visitedDeveloper
+                            sourceComponent: Component { DeveloperSettingsSection {} }
                         }
                     }
                 }

@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -66,7 +68,10 @@ Button {
                                           : kind === "secondary" || kind === "danger"
                                             ? Theme.raisedFillTop
                                           : surfaceColor
-    readonly property color surfaceTopColor: Theme.mix(restTopColor, surfaceColor, engagedMix)
+    readonly property color surfaceTopColor:
+        engagedMix <= 0 ? restTopColor
+        : engagedMix >= 1 ? surfaceColor
+        : Theme.mix(restTopColor, surfaceColor, engagedMix)
     readonly property bool surfaceFillEnabled: surfaceColor.a > 0
 
     property color fg: {
@@ -184,8 +189,8 @@ Button {
         fillBottomColor: control.surfaceColor
     }
 
-    Tip {
+    HoverTip {
+        shown: control.hovered
         text: control.tip
-        visible: control.tip.length > 0 && control.hovered
     }
 }

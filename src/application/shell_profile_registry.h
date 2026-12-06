@@ -3,6 +3,9 @@
 #include "terminal/api/shell_catalog.h"
 
 #include <QAbstractListModel>
+#include <QFuture>
+#include <QFutureWatcher>
+#include <QPointer>
 #include <QString>
 #include <QUrl>
 #include <QVariantList>
@@ -31,6 +34,7 @@ public:
     };
 
     explicit ShellProfileRegistry(TerminalSettings *settings, QObject *parent = nullptr);
+    ~ShellProfileRegistry() override;
 
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
@@ -41,6 +45,7 @@ public:
     QString commandLine(const QString &profileId) const;
 
     Q_INVOKABLE void refresh();
+    void refreshIfGitChanged();
     void retranslate();
     Q_INVOKABLE void setDefaultProfile(const QString &profileId);
     Q_INVOKABLE void setArguments(const QString &profileId, const QString &arguments);
@@ -64,6 +69,14 @@ private:
         bool available = true;
     };
 
+    struct DetectResult {
+        QVector<terminal::ShellCandidate> shells;
+        QString gitExecutable;
+    };
+
+    void startDetect(bool invalidateSearchPath);
+    void applyDetected(quint64 generation, const DetectResult &result);
+    void ensureDetected() const;
     void rebuild();
     QVariantMap stored() const;
     void store(const QVariantMap &value);
@@ -75,6 +88,12 @@ private:
     QVector<terminal::ShellCandidate> m_detected;
     QVector<Profile> m_profiles;
     QString m_defaultProfileId;
+    quint64 m_detectGeneration = 0;
+    bool m_detectedOnce = false;
+    bool m_refreshedOnce = false;
+    QString m_lastGitExecutable;
+    mutable QFuture<DetectResult> m_detectJob;
+    QPointer<QFutureWatcher<DetectResult>> m_detectWatcher;
 };
 
 }

@@ -1,41 +1,39 @@
 #include "terminal/render/terminal_glyph_rasterizer.h"
 
+#include "graphics/triangle_raster.h"
 #include "terminal/render/terminal_drawn_glyphs.h"
-#include "terminal/render/terminal_triangle_raster.h"
 
-#include <QGlyphRun>
+#include <QChar>
 #include <QPainter>
-#include <QPainterPath>
 #include <QTextLayout>
 #include <QTextOption>
-#include <QtGui/private/qdistancefield_p.h>
-#include <QtGui/private/qfontengine_p.h>
-#include <QtGui/private/qrawfont_p.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 
 namespace span::terminal {
 
 namespace {
 
-constexpr int kColorTolerance = 8;
+constexpr char32_t kPrintableAsciiFirst = 0x20u;
+constexpr char32_t kAsciiDelete = 0x7fu;
+constexpr char32_t kAsciiLimit = 0x80u;
+constexpr char32_t kBmpMax = 0xffffu;
 
-bool hasColor(const QImage &pixels)
+bool canBypassLayout(char32_t cp) noexcept
 {
-    for (int y = 0; y < pixels.height(); ++y) {
-        const uchar *line = pixels.constScanLine(y);
-        for (int x = 0; x < pixels.width(); ++x) {
-            const uchar *pixel = line + x * 4;
-            if (std::abs(pixel[0] - pixel[3]) > kColorTolerance || std::abs(pixel[1] - pixel[3]) > kColorTolerance
-                || std::abs(pixel[2] - pixel[3]) > kColorTolerance) {
-                return true;
-            }
-        }
-    }
-    return false;
+    if (cp < kPrintableAsciiFirst || cp == kAsciiDelete) return false;
+    if (cp < kAsciiLimit) return true;
+    const QChar::Category category = QChar::category(cp);
+    return category != QChar::Mark_NonSpacing && category != QChar::Mark_Enclosing && category != QChar::Other_Control
+        && category != QChar::Other_Format && category != QChar::Other_Surrogate && category != QChar::Other_PrivateUse
+        && category != QChar::Other_NotAssigned;
+}
+
+QString codepointToString(char32_t cp)
+{
+    return cp <= kBmpMax ? QString(QChar(char16_t(cp))) : QString::fromUcs4(&cp, 1);
 }
 
 } // namespace
@@ -44,23 +42,114 @@ TerminalGlyphRasterizer::TerminalGlyphRasterizer(const TerminalFontSet &fonts)
     : m_devicePixelRatio(fonts.devicePixelRatio()),
       m_cellHeight(fonts.cellHeight()),
       m_baseline(fonts.baseline())
-{}
+{
+    // Isolate per-thread style QFonts and QRawFonts once instead of per glyph miss.
+    for (int variant = 0; variant < TerminalFontSet::kStyleVariantCount; ++variant) {
+        QFont isolated = TerminalFontSet::isolatedCopy(fonts.styleFont(variant));
+        isolated.setUnderline(false);
+        isolated.setStrikeOut(false);
+        isolated.setStyleStrategy(QFont::StyleStrategy(isolated.styleStrategy() | QFont::NoSubpixelAntialias));
+        m_styleFonts[size_t(variant)] = isolated;
+        m_primaryRawFonts[size_t(variant)] = QRawFont::fromFont(isolated);
+    }
+}
+
+int TerminalGlyphRasterizer::deviceWidth(qreal logicalWidth) const
+{
+    return int(std::lround(logicalWidth * m_devicePixelRatio));
+}
 
 int TerminalGlyphRasterizer::deviceWidth(const TerminalGlyphCell &cell) const
 {
-    return int(std::lround(cell.cell.width() * m_devicePixelRatio));
+    return deviceWidth(cell.cell.width());
 }
 
-TerminalGlyphRaster TerminalGlyphRasterizer::text(const TerminalGlyphCell &cell)
+TerminalGlyphRasterizer::PreparedGlyph TerminalGlyphRasterizer::prepareCodepoint(char32_t cp, int styleVariant,
+                                                                                 int widthPx, int columns)
 {
-    const qreal dpr = m_devicePixelRatio;
-    const int width = deviceWidth(cell);
+    const int variant = std::clamp(styleVariant, 0, TerminalFontSet::kStyleVariantCount - 1);
+    if (canBypassLayout(cp)) {
+        const QRawFont &raw = m_primaryRawFonts[size_t(variant)];
+        if (raw.isValid()) {
+            QChar chars[2];
+            int charCount = 1;
+            if (cp <= kBmpMax) {
+                chars[0] = QChar(char16_t(cp));
+            } else {
+                chars[0] = QChar(QChar::highSurrogate(cp));
+                chars[1] = QChar(QChar::lowSurrogate(cp));
+                charCount = 2;
+            }
+            quint32 glyphIndex = 0;
+            int numGlyphs = 1;
+            if (raw.glyphIndexesForChars(chars, charCount, &glyphIndex, &numGlyphs) && numGlyphs == 1
+                && glyphIndex != 0) {
+                const qreal dpr = m_devicePixelRatio;
+                qreal centre = 0.0;
+                if (columns > 1) {
+                    QPointF advance;
+                    if (raw.advancesForGlyphIndexes(&glyphIndex, &advance, 1)) {
+                        const qreal spanWidth = widthPx / dpr;
+                        const qreal offset = std::max<qreal>(0.0, (spanWidth - advance.x()) / 2.0);
+                        centre = TerminalGlyphGeometry::snap(offset, dpr);
+                    }
+                }
+                const QPointF translation(centre, TerminalGlyphGeometry::snap(m_baseline, dpr));
+                if (std::optional<span::graphics::DistanceFieldOutline> outline =
+                        m_distanceField.extractGlyphOutline(raw, glyphIndex, dpr)) {
+                    outline->translation = translation;
+                    return {std::move(*outline), {}};
+                }
+                span::graphics::GlyphRaster raster =
+                    m_distanceField.rasterizeColorOrBitmap(raw, glyphIndex, std::max<qreal>(1.0, dpr));
+                if (!raster.image.isNull()) {
+                    raster.glyph.quad.translate(translation);
+                }
+                return {{}, std::move(raster)};
+            }
+        }
+    }
+
+    QString text = codepointToString(cp);
+    if (cp >= kAsciiLimit) {
+        text = TerminalFontSet::drawableText(text);
+    }
+    return prepareWithLayout(text, m_styleFonts[size_t(variant)], widthPx, columns);
+}
+
+TerminalGlyphRasterizer::PreparedGlyph TerminalGlyphRasterizer::prepareText(const TerminalGlyphCell &cell)
+{
+    const int widthPx = deviceWidth(cell);
+    if (cell.styleVariant >= 0 && cell.styleVariant < TerminalFontSet::kStyleVariantCount) {
+        return prepareWithLayout(cell.text, m_styleFonts[size_t(cell.styleVariant)], widthPx, cell.columns);
+    }
     // Isolate QFont before shaping on worker thread.
     QFont font = TerminalFontSet::isolatedCopy(cell.font);
     font.setUnderline(false);
     font.setStrikeOut(false);
     font.setStyleStrategy(QFont::StyleStrategy(font.styleStrategy() | QFont::NoSubpixelAntialias));
-    QTextLayout layout(cell.text, font);
+    return prepareWithLayout(cell.text, font, widthPx, cell.columns);
+}
+
+span::graphics::GlyphRaster TerminalGlyphRasterizer::codepoint(char32_t cp, int styleVariant, int widthPx, int columns)
+{
+    PreparedGlyph prepared = prepareCodepoint(cp, styleVariant, widthPx, columns);
+    return prepared.outline.isValid() ? span::graphics::DistanceFieldRasterizer::rasterizeOutline(prepared.outline)
+                                      : std::move(prepared.raster);
+}
+
+span::graphics::GlyphRaster TerminalGlyphRasterizer::text(const TerminalGlyphCell &cell)
+{
+    PreparedGlyph prepared = prepareText(cell);
+    return prepared.outline.isValid() ? span::graphics::DistanceFieldRasterizer::rasterizeOutline(prepared.outline)
+                                      : std::move(prepared.raster);
+}
+
+TerminalGlyphRasterizer::PreparedGlyph
+TerminalGlyphRasterizer::prepareWithLayout(const QString &text, const QFont &font, int widthPx, int columns)
+{
+    const qreal dpr = m_devicePixelRatio;
+    QTextLayout layout(text, font);
     QTextOption option;
     option.setWrapMode(QTextOption::NoWrap);
     layout.setTextOption(option);
@@ -73,17 +162,18 @@ TerminalGlyphRaster TerminalGlyphRasterizer::text(const TerminalGlyphCell &cell)
     layout.endLayout();
     if (!line.isValid()) return {};
 
-    const qreal spanWidth = width / dpr;
-    const qreal centre = cell.columns > 1
+    const qreal spanWidth = widthPx / dpr;
+    const qreal centre = columns > 1
         ? TerminalGlyphGeometry::snap(std::max<qreal>(0.0, (spanWidth - line.naturalTextWidth()) / 2.0), dpr)
         : 0.0;
     const qreal baseline = TerminalGlyphGeometry::snap(m_baseline, dpr);
-    if (std::optional<TerminalGlyphRaster> outlines = field(layout, QPointF(centre, baseline - line.ascent()))) {
-        return *outlines;
+    if (std::optional<span::graphics::DistanceFieldOutline> outline =
+            m_distanceField.extractRunsOutline(layout.glyphRuns(), QPointF(centre, baseline - line.ascent()), dpr)) {
+        return {std::move(*outline), {}};
     }
 
     const int pad = int(std::ceil(m_cellHeight * dpr));
-    const QSize canvas(width + 2 * pad, int(std::ceil(m_cellHeight * dpr)) + 2 * pad);
+    const QSize canvas(widthPx + 2 * pad, int(std::ceil(m_cellHeight * dpr)) + 2 * pad);
     QImage image(canvas, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
     image.setDevicePixelRatio(dpr);
@@ -94,111 +184,12 @@ TerminalGlyphRaster TerminalGlyphRasterizer::text(const TerminalGlyphCell &cell)
         layout.draw(&painter, QPointF(origin + centre, origin + baseline - line.ascent()));
     }
     const QImage pixels = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
-    return inked(pixels, QPoint(-pad, -pad), hasColor(pixels));
+    return {{},
+            span::graphics::DistanceFieldRasterizer::extractInked(
+                pixels, QPoint(-pad, -pad), dpr, span::graphics::DistanceFieldRasterizer::hasColorPixels(pixels))};
 }
 
-std::optional<TerminalGlyphRaster> TerminalGlyphRasterizer::field(const QTextLayout &layout, QPointF origin)
-{
-    const QList<QGlyphRun> runs = layout.glyphRuns();
-    if (runs.isEmpty()) return TerminalGlyphRaster{};
-    bool narrow = true;
-    for (const QGlyphRun &run : runs) {
-        const QFontEngine *engine = QRawFontPrivate::get(run.rawFont())->fontEngine;
-        if (!engine || engine->isColorFont()) return std::nullopt;
-        narrow = narrow && narrowOutlines(run.rawFont());
-    }
-
-    const int scale = QT_DISTANCEFIELD_SCALE(narrow);
-    const qreal unitsPerPixel =
-        qreal(QT_DISTANCEFIELD_BASEFONTSIZE(narrow)) * scale / runs.constFirst().rawFont().pixelSize();
-    QPainterPath outline;
-    for (const QGlyphRun &run : runs) {
-        const QRawFont font = outlineFont(run.rawFont(), run.rawFont().pixelSize() * unitsPerPixel);
-        const QList<quint32> indexes = run.glyphIndexes();
-        const QList<QPointF> positions = run.positions();
-        for (qsizetype glyph = 0; glyph < indexes.size(); ++glyph) {
-            outline.addPath(
-                font.pathForGlyph(indexes.at(glyph)).translated((origin + positions.at(glyph)) * unitsPerPixel));
-        }
-    }
-    if (outline.isEmpty()) return TerminalGlyphRaster{};
-    outline.setFillRule(Qt::WindingFill);
-
-    const QDistanceField distanceField(outline, 0, narrow);
-    const qreal texel = scale / unitsPerPixel;
-    const qreal margin = QT_DISTANCEFIELD_RADIUS(narrow) / qreal(scale) * texel;
-    const QRectF bounds = outline.boundingRect();
-
-    // Pad around field for subpixel shader's 2/3-px neighbor sampling.
-    const int padding = int(std::ceil(0.667 / (texel * m_devicePixelRatio))) + 1;
-    const QImage distances = distanceField.toImage(QImage::Format_Alpha8);
-    TerminalGlyphRaster raster;
-    raster.image = QImage(distances.width() + 2 * padding, distances.height() + 2 * padding, QImage::Format_Alpha8);
-    raster.image.fill(0);
-    for (int y = 0; y < distances.height(); ++y) {
-        std::memcpy(raster.image.scanLine(padding + y) + padding, distances.constScanLine(y),
-                    size_t(distances.width()));
-    }
-    raster.glyph.quad = QRectF(bounds.left() / unitsPerPixel - margin, bounds.top() / unitsPerPixel - margin,
-                               distanceField.width() * texel, distanceField.height() * texel);
-    raster.glyph.texels = QRectF(QPointF(padding, padding), distances.size());
-    raster.glyph.field = true;
-    return raster;
-}
-
-QRawFont TerminalGlyphRasterizer::outlineFont(const QRawFont &font, qreal pixelSize)
-{
-    // Cache resized QRawFont: DirectWrite font engine creation is slow.
-    const std::pair<QRawFont, qreal> key{font, pixelSize};
-    const auto found = m_outlineFonts.constFind(key);
-    if (found != m_outlineFonts.cend()) return *found;
-    QRawFont resized = font;
-    resized.setPixelSize(pixelSize);
-    return *m_outlineFonts.insert(key, resized);
-}
-
-bool TerminalGlyphRasterizer::narrowOutlines(const QRawFont &font)
-{
-    const auto found = m_narrowOutlines.constFind(font);
-    if (found != m_narrowOutlines.cend()) return *found;
-    const QFontEngine *engine = QRawFontPrivate::get(font)->fontEngine;
-    const bool narrow = qt_fontHasNarrowOutlines(font) && engine->glyphCount() < QT_DISTANCEFIELD_HIGHGLYPHCOUNT();
-    return *m_narrowOutlines.insert(font, narrow);
-}
-
-TerminalGlyphRaster TerminalGlyphRasterizer::inked(const QImage &canvas, QPoint origin, bool color) const
-{
-    const QImage pixels =
-        color || canvas.format() == QImage::Format_Alpha8 ? canvas : canvas.convertToFormat(QImage::Format_Alpha8);
-    const int depth = pixels.depth() / 8;
-    int left = pixels.width();
-    int top = pixels.height();
-    int right = -1;
-    int bottom = -1;
-    for (int y = 0; y < pixels.height(); ++y) {
-        const uchar *line = pixels.constScanLine(y);
-        for (int x = 0; x < pixels.width(); ++x) {
-            const uchar *pixel = line + x * depth;
-            if (std::all_of(pixel, pixel + depth, [](uchar byte) { return byte == 0; })) continue;
-            left = std::min(left, x);
-            right = std::max(right, x);
-            top = std::min(top, y);
-            bottom = std::max(bottom, y);
-        }
-    }
-    TerminalGlyphRaster raster;
-    if (right < 0) return raster;
-    const qreal dpr = m_devicePixelRatio;
-    const QRect inked(QPoint(left, top), QPoint(right, bottom));
-    raster.image = pixels.copy(inked);
-    raster.glyph.quad =
-        QRectF((left + origin.x()) / dpr, (top + origin.y()) / dpr, inked.width() / dpr, inked.height() / dpr);
-    raster.glyph.texels = QRectF(QPointF(), inked.size());
-    raster.glyph.color = color;
-    return raster;
-}
-
-TerminalGlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &glyph) const
+span::graphics::GlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &glyph) const
 {
     const qreal dpr = m_devicePixelRatio;
     const QRectF cell(0, 0, glyph.cell.width(), glyph.cell.height());
@@ -255,11 +246,12 @@ TerminalGlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &g
                 x[k] = float(corner[k]->position.x() * dpr - origin.x());
                 y[k] = float(corner[k]->position.y() * dpr - origin.y());
             }
-            rasterizeTriangle(x, y, size.width(), size.height(), [&](int px, int py, const float (&weights)[3]) {
-                cover(px, py,
-                      weights[0] * corner[0]->coverage + weights[1] * corner[1]->coverage
-                          + weights[2] * corner[2]->coverage);
-            });
+            span::graphics::rasterizeTriangle(
+                x, y, size.width(), size.height(), [&](int px, int py, const float (&weights)[3]) {
+                    cover(px, py,
+                          weights[0] * corner[0]->coverage + weights[1] * corner[1]->coverage
+                              + weights[2] * corner[2]->coverage);
+                });
         }
     }
     for (const QRectF &rect : rects) {
@@ -273,7 +265,7 @@ TerminalGlyphRaster TerminalGlyphRasterizer::chrome(const TerminalCustomGlyph &g
             for (int px = firstX; px < endX; ++px) cover(px, py, 255.0f);
         }
     }
-    return inked(canvas, origin, false);
+    return span::graphics::DistanceFieldRasterizer::extractInked(canvas, origin, dpr, false);
 }
 
 } // namespace span::terminal

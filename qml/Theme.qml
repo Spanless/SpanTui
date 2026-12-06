@@ -1,6 +1,7 @@
 pragma Singleton
 
 import QtQuick
+import SpanTui
 
 QtObject {
     id: theme
@@ -56,6 +57,7 @@ QtObject {
     }
 
     function luminance(c) {
+        c = slotColor(c)
         return 0.2126 * _lin(c.r) + 0.7152 * _lin(c.g) + 0.0722 * _lin(c.b)
     }
 
@@ -68,7 +70,8 @@ QtObject {
     // Keep in sync with ensureMinimumContrast() in terminal_color.cpp.
     function readable(fg, bg, minimumRatio) {
         fg = slotColor(fg)
-        if (!bg || fg.a <= 0 || minimumRatio <= 1.0)
+        bg = slotColor(bg)
+        if (fg.a <= 0 || bg.a <= 0 || minimumRatio <= 1.0)
             return fg
         if (contrastRatio(fg, bg) >= minimumRatio)
             return fg
@@ -92,8 +95,8 @@ QtObject {
         return best
     }
 
-    property bool dark: true
-    // Off until Main applies the persisted theme so cold start does not animate.
+    property bool dark: Appearance ? Appearance.effectiveDark : true
+    // Off until Main arms color animations after cold start.
     property bool animateColors: false
 
     readonly property int durFast: 140
@@ -162,28 +165,51 @@ QtObject {
 
     readonly property int treeDepthStep: 14
 
-    property int uiFontSize: 14
-    property int uiAuxFontSize: 12
-    property int formHintFontSize: 10
-    property int editorFontSize: 13
+    property int uiFontSize: Appearance ? Appearance.uiFontSize : 14
+    property int uiAuxFontSize: Appearance ? Appearance.uiAuxFontSize : 12
+    property int formHintFontSize: Appearance ? Appearance.formHintFontSize : 10
+    property int editorFontSize: Appearance ? Appearance.editorFontSize : 13
 
     readonly property int uiSm: uiAuxFontSize
     readonly property int uiMd: uiFontSize
     readonly property int uiHint: formHintFontSize
 
-    property color paper: dark ? "#131211" : "#f5f3ef"
-    property color plate: dark ? "#1b1a18" : "#fbfaf8"
-    property color ink: dark ? "#ebe7df" : "#26231e"
-    property color accent: dark ? "#93a5d8" : "#4661b3"
-    property color stateHover: dark ? "#1aebe7df" : "#0f26231e"
-    property color stateSelected: dark ? "#3d93a5d8" : "#244661b3"
-    property color statePressed: dark ? "#29ebe7df" : "#1c26231e"
+    readonly property bool _appearanceMatchesDark:
+        !Appearance || dark === Appearance.effectiveDark
+    readonly property var _boundScheme: (TerminalSettings && _appearanceMatchesDark)
+        ? _resolveScheme(TerminalSettings.surfaceColors, dark)
+        : null
+    property var _overrideScheme: null
+    readonly property var _activeScheme:
+        (_overrideScheme && _overrideScheme.dark === dark) ? _overrideScheme
+        : (_boundScheme && _boundScheme.dark === dark ? _boundScheme : null)
 
-    property color terminalForeground: dark ? "#ebe7df" : "#26231e"
-    property color terminalBackdrop: dark ? "#131211" : "#f5f3ef"
-    property color terminalCursor: "#d86575"
-    property color terminalSelection: dark ? "#3d93a5d8" : "#2e4661b3"
-    property var terminalAnsi: dark ? [
+    property color paper: _activeScheme ? _activeScheme.paper
+                                        : (dark ? "#131211" : "#f5f3ef")
+    property color plate: _activeScheme ? _activeScheme.plate
+                                        : (dark ? "#1b1a18" : "#fbfaf8")
+    property color ink: _activeScheme ? _activeScheme.ink
+                                      : (dark ? "#ebe7df" : "#26231e")
+    property color accent: _activeScheme ? _activeScheme.accent
+                                         : (dark ? "#93a5d8" : "#4661b3")
+    property color stateHover: _activeScheme ? _activeScheme.stateHover
+                                             : (dark ? "#1aebe7df" : "#0f26231e")
+    property color stateSelected: _activeScheme ? _activeScheme.stateSelected
+                                                : (dark ? "#3d93a5d8" : "#244661b3")
+    property color statePressed: _activeScheme ? _activeScheme.statePressed
+                                               : (dark ? "#29ebe7df" : "#1c26231e")
+
+    property color terminalForeground: _activeScheme ? _activeScheme.terminalForeground
+                                                     : (dark ? "#ebe7df" : "#26231e")
+    property color terminalBackdrop: _activeScheme ? _activeScheme.terminalBackdrop
+                                                   : (dark ? "#131211" : "#f5f3ef")
+    property color terminalCursor: _activeScheme ? _activeScheme.terminalCursor
+                                                 : "#d86575"
+    property color terminalSelection: _activeScheme ? _activeScheme.terminalSelection
+                                                    : (dark ? "#3d93a5d8" : "#2e4661b3")
+    property var terminalAnsi: _activeScheme && _activeScheme.terminalAnsi
+                               ? _activeScheme.terminalAnsi
+                               : (dark ? [
         "#2b2926", "#f06b7a", "#5ed4a0", "#f4c36a",
         "#75a7ff", "#c596ff", "#58cbd4", "#e4e0d9",
         "#76716a", "#ff8d99", "#78e2b4", "#ffd37d",
@@ -193,7 +219,7 @@ QtObject {
         "#285eab", "#6d3fa3", "#0f6f7a", "#625d55",
         "#56514a", "#d03a4c", "#168a5b", "#8a5a00",
         "#1e5fc0", "#7b45ba", "#0c7d89", "#211e1a"
-    ]
+    ])
 
     readonly property color surfaceBase: paper
     readonly property color surfaceRaised: plate
@@ -203,8 +229,10 @@ QtObject {
                                                  : mix(plate, "#ffffff", 0.5)
 
     // Keep aligned with defaultSurfaceForeground() in terminal_color.cpp.
-    property color text: dark ? "#ebe7df" : "#26231e"
-    property color muted: dark ? "#a29d94" : "#716b62"
+    property color text: _activeScheme ? _activeScheme.text
+                                       : (dark ? "#ebe7df" : "#26231e")
+    property color muted: _activeScheme ? _activeScheme.muted
+                                        : (dark ? "#a29d94" : "#716b62")
 
     readonly property color border: withAlpha(ink, dark ? 0.22 : 0.17)
     readonly property color separator: withAlpha(ink, dark ? 0.24 : 0.18)
@@ -260,23 +288,30 @@ QtObject {
     readonly property color selectionHover: stateFill(plate, "selectedHover")
     readonly property color selectionPressed: stateFill(plate, "selectedPressed")
 
-    property color danger: dark ? "#f0808e" : "#b52d43"
+    property color danger: _activeScheme ? _activeScheme.danger
+                                         : (dark ? "#f0808e" : "#b52d43")
     readonly property color dangerSoft: mix(plate, danger, dark ? 0.26 : 0.20)
     readonly property color dangerPressed: solidFill(danger, "pressed")
     readonly property color warningSoft: mix(plate, warning, dark ? 0.26 : 0.20)
     readonly property color terminalSearchMatch: withAlpha(warning, dark ? 0.30 : 0.22)
     readonly property color terminalSearchCurrent: withAlpha(warning, dark ? 0.62 : 0.48)
-    property color dangerText: "#fffafb"
-    property color success: dark ? "#69c798" : "#247650"
-    property color warning: dark ? "#dca45e" : "#8a581f"
+    property color dangerText: _activeScheme ? _activeScheme.dangerText : "#fffafb"
+    property color success: _activeScheme ? _activeScheme.success
+                                          : (dark ? "#69c798" : "#247650")
+    property color warning: _activeScheme ? _activeScheme.warning
+                                          : (dark ? "#dca45e" : "#8a581f")
     readonly property color statusSuccess: "#67c23a"
     readonly property color statusError: "#f56c6c"
     readonly property color statusWarning: "#e6a23c"
     readonly property color statusInfo: dark ? "#a6a9ad" : "#909399"
-    property color gitAdded: dark ? "#70c79a" : "#1f7a50"
-    property color gitModified: dark ? "#78a9e6" : "#2867a8"
-    property color gitDeleted: dark ? "#f0838f" : "#b3263e"
-    property color gitRenamed: dark ? "#b79ae8" : "#7050a0"
+    property color gitAdded: _activeScheme ? _activeScheme.gitAdded
+                                           : (dark ? "#70c79a" : "#1f7a50")
+    property color gitModified: _activeScheme ? _activeScheme.gitModified
+                                              : (dark ? "#78a9e6" : "#2867a8")
+    property color gitDeleted: _activeScheme ? _activeScheme.gitDeleted
+                                             : (dark ? "#f0838f" : "#b3263e")
+    property color gitRenamed: _activeScheme ? _activeScheme.gitRenamed
+                                             : (dark ? "#b79ae8" : "#7050a0")
     readonly property color gitIgnored: muted
     function gitStatusColor(status) {
         if (!status) return text
@@ -286,13 +321,13 @@ QtObject {
         if (status === "renamed" || status === "copied") return gitRenamed
         return gitModified
     }
-    property var gitGraph: dark ? [
+    property var gitGraph: _activeScheme ? _activeScheme.gitGraph : (dark ? [
         "#78a9e6", "#70c79a", "#f0838f", "#b79ae8",
         "#58cbd4", "#e892c0", "#4cc3a8", "#93a5c4"
     ] : [
         "#2867a8", "#1f7a50", "#b3263e", "#7050a0",
         "#0f6f7a", "#8a2f6e", "#177a64", "#5a6b8c"
-    ]
+    ])
 
     readonly property color editorGutterText: mix(ink, surfaceBase, 0.52)
     readonly property color editorCurrentLine: mix(surfaceBase, ink, dark ? 0.08 : 0.05)
@@ -341,67 +376,89 @@ QtObject {
     readonly property real floatingShadowOffsetY: 2
     readonly property color scrim: dark ? "#a0000000" : "#281f1a2a"
 
-    function applyScheme(colors) {
-        terminalForeground = colors.foreground
-        terminalBackdrop = colors.background
-        terminalCursor = colors.cursor
-        terminalSelection = colors.selection
-        terminalAnsi = colors.ansi
-        if (colors.uiBackground)
-            paper = colors.uiBackground
-        if (colors.uiPlate)
-            plate = colors.uiPlate
-        if (colors.uiAccent)
-            accent = colors.uiAccent
-        if (colors.uiHover)
-            stateHover = colors.uiHover
-        if (colors.uiSelection)
-            stateSelected = colors.uiSelection
-        if (colors.uiPressed)
-            statePressed = colors.uiPressed
-        ink = colors.foreground
-
+    function _resolveScheme(colors, isDark) {
+        if (!colors || !colors.foreground)
+            return null
         // Derive from target colors: reading animated palette properties mid-flight bakes the old scheme.
         const targetInk = slotColor(colors.foreground)
-        const targetRaised = colors.uiPlate ? slotColor(colors.uiPlate)
-                                            : slotColor(plate)
-        const targetAccent = colors.uiAccent ? slotColor(colors.uiAccent)
-                                             : slotColor(accent)
-        const ansi = terminalAnsi
+        const targetPaper = colors.uiBackground
+                            ? slotColor(colors.uiBackground)
+                            : slotColor(isDark ? "#131211" : "#f5f3ef")
+        const targetRaised = colors.uiPlate
+                             ? slotColor(colors.uiPlate)
+                             : slotColor(isDark ? "#1b1a18" : "#fbfaf8")
+        const targetAccent = colors.uiAccent
+                             ? slotColor(colors.uiAccent)
+                             : slotColor(isDark ? "#93a5d8" : "#4661b3")
+        const targetHover = colors.uiHover
+                            ? slotColor(colors.uiHover)
+                            : slotColor(isDark ? "#1aebe7df" : "#0f26231e")
+        const targetSelected = colors.uiSelection
+                               ? slotColor(colors.uiSelection)
+                               : slotColor(isDark ? "#3d93a5d8" : "#244661b3")
+        const targetPressed = colors.uiPressed
+                              ? slotColor(colors.uiPressed)
+                              : slotColor(isDark ? "#29ebe7df" : "#1c26231e")
+        const ansi = colors.ansi
         const pick = (index, fallback) =>
             (ansi && ansi.length === 16 && ansi[index])
             ? slotColor(ansi[index]) : slotColor(fallback)
-        const lo = dark ? 0 : 8
+        const lo = isDark ? 0 : 8
         const guard = c => readable(c, targetRaised, 2.5)
 
         const newText = readable(targetInk, targetRaised, 4.5)
         const newMuted = readable(pick(8, mix(targetInk, targetRaised, 0.5)),
                                   targetRaised, 4.5)
-        const newDanger = guard(pick(9 - lo, danger))
-        const newSuccess = guard(pick(10 - lo, success))
-        const newWarning = guard(pick(11 - lo, warning))
-        const newGitModified = guard(pick(12 - lo, gitModified))
-        const newGitRenamed = guard(pick(13 - lo, gitRenamed))
+        const newDanger = guard(pick(9 - lo, isDark ? "#f0808e" : "#b52d43"))
+        const newSuccess = guard(pick(10 - lo, isDark ? "#69c798" : "#247650"))
+        const newWarning = guard(pick(11 - lo, isDark ? "#dca45e" : "#8a581f"))
+        const newGitModified = guard(pick(12 - lo, isDark ? "#78a9e6" : "#2867a8"))
+        const newGitRenamed = guard(pick(13 - lo, isDark ? "#b79ae8" : "#7050a0"))
         const newAccentLane = guard(pick(14 - lo, targetAccent))
         const newTextLane = guard(pick(15 - lo, newText))
 
-        text = newText
-        muted = newMuted
-        danger = newDanger
-        success = newSuccess
-        warning = newWarning
-        gitAdded = newSuccess
-        gitModified = newGitModified
-        gitDeleted = newDanger
-        gitRenamed = newGitRenamed
-        // CSS hex strings: Canvas consumes these directly.
-        gitGraph = [
-            hexOf(newGitModified), hexOf(newSuccess), hexOf(newDanger),
-            hexOf(newGitRenamed), hexOf(newAccentLane),
-            hexOf(newWarning), hexOf(newTextLane), hexOf(newMuted)
-        ]
-        dangerText = contrastRatio("#10131a", newDanger)
-                   >= contrastRatio("#ffffff", newDanger) ? "#10131a" : "#ffffff"
+        return {
+            dark: isDark,
+            terminalForeground: colors.foreground,
+            terminalBackdrop: colors.background,
+            terminalCursor: colors.cursor,
+            terminalSelection: colors.selection,
+            terminalAnsi: ansi,
+            paper: targetPaper,
+            plate: targetRaised,
+            ink: targetInk,
+            accent: targetAccent,
+            stateHover: targetHover,
+            stateSelected: targetSelected,
+            statePressed: targetPressed,
+            text: newText,
+            muted: newMuted,
+            danger: newDanger,
+            success: newSuccess,
+            warning: newWarning,
+            gitAdded: newSuccess,
+            gitModified: newGitModified,
+            gitDeleted: newDanger,
+            gitRenamed: newGitRenamed,
+            // CSS hex strings: Canvas/graph items consume these directly.
+            gitGraph: [
+                hexOf(newGitModified), hexOf(newSuccess), hexOf(newDanger),
+                hexOf(newGitRenamed), hexOf(newAccentLane),
+                hexOf(newWarning), hexOf(newTextLane), hexOf(newMuted)
+            ],
+            dangerText: contrastRatio("#10131a", newDanger)
+                        >= contrastRatio("#ffffff", newDanger) ? "#10131a" : "#ffffff"
+        }
+    }
+
+    function applyScheme(colors) {
+        if (!colors) {
+            _overrideScheme = null
+            return
+        }
+        const next = _resolveScheme(colors, dark)
+        if (next)
+            _overrideScheme = next
     }
 
     Behavior on paper { ColorAnimation { duration: theme.colorAnimMs } }

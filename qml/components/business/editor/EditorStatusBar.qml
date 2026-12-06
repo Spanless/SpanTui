@@ -145,8 +145,8 @@ Item {
                 size: "sm"
                 color: posHover.hovered ? Theme.text : Theme.muted
             }
-            Tip {
-                visible: posHover.hovered
+            HoverTip {
+                shown: posHover.hovered
                 text: qsTr("Go to line")
             }
         }
@@ -192,8 +192,8 @@ Item {
                 size: "sm"
                 color: tabHover.hovered ? Theme.text : Theme.muted
             }
-            Tip {
-                visible: tabHover.hovered
+            HoverTip {
+                shown: tabHover.hovered
                 text: qsTr("Toggle tab width")
             }
         }

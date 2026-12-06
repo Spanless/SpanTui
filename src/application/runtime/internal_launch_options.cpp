@@ -72,6 +72,9 @@ InternalLaunchOptions parseInternalLaunchOptions(const QStringList &arguments)
         } else if (argument == QLatin1String("--workspace-shot-terminal")) {
             options.workspaceShot = true;
             options.workspaceShotTerminal = true;
+        } else if (argument == QLatin1String("--workspace-shot-ui-audit")) {
+            options.workspaceShot = true;
+            options.workspaceUiAudit = true;
         } else {
             value(QLatin1String("--resource-report="), &options.resourceReportPath);
         }

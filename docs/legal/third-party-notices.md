@@ -103,4 +103,4 @@ SpanTui 本身以 MIT License 发布（见仓库根目录 `LICENSE`，发行包�
 
 ## 9. 应用图标与着色器
 
-`assets/icons/`、`assets/brand/` 中的 SVG/ICO 图标与 `shaders/` 中的着色器为 SpanTui 自绘或自写，随项目以 MIT License 发布。唯一的第三方来源：终端文字的距离场着色（`shaders/terminal_cell.frag` 的灰度阈值、`shaders/terminal_cell_subpixel.frag` 的子像素采样与合成）及其阈值函数（`src/terminal/render/terminal_cell_material.cpp` 的 `TerminalFieldText`）按 Qt Quick 距离场文字的着色器（`distancefieldtext.frag`、`hiqsubpixeldistancefieldtext.frag`）与 `QT_DF_*` 默认参数改写，版权归 The Qt Company Ltd.，许可证同 §3（LGPL-3.0）。
+`assets/icons/`、`assets/brand/` 中的 SVG/ICO 图标与 `shaders/` 中的着色器为 SpanTui 自绘或自写，随项目以 MIT License 发布。唯一的第三方来源：共享文字的距离场着色（`shaders/glyph_quad.frag` 的灰度阈值、`shaders/glyph_quad_subpixel.frag` 的子像素采样与合成）及其阈值函数（`src/graphics/glyph_material.cpp` 的 `FieldText`）按 Qt Quick 距离场文字的着色器（`distancefieldtext.frag`、`hiqsubpixeldistancefieldtext.frag`）与 `QT_DF_*` 默认参数改写，版权归 The Qt Company Ltd.，许可证同 §3（LGPL-3.0）。

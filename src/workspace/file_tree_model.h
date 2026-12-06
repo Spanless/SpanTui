@@ -4,6 +4,7 @@
 #include "platform/directory_change_watcher.h"
 
 #include <QAbstractListModel>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QSet>
 #include <QStringList>
@@ -48,6 +49,8 @@ public:
     bool canUndo() const;
     bool busy() const;
     int nodeCount() const;
+    void setWatchActive(bool active);
+    bool watchActive() const;
     void setTrashRootForTesting(const QString &path);
     void setCopyMovesForTesting(bool enabled);
     void setWatchCoalesceIntervalForTesting(int milliseconds);
@@ -92,6 +95,9 @@ private:
         QString name;
         QString path;
         QString category;
+        QString relRepoPath;
+        QString gitStatus;
+        QString aggregateGitStatus;
         bool isDir = false;
         bool expanded = false;
         bool loaded = false;
@@ -108,6 +114,12 @@ private:
         QString trashPath;
     };
 
+    struct SelfMutation {
+        QString path;
+        qint64 expiresMs = 0;
+        bool subtree = false;
+    };
+
     static QVector<Node> readChildrenForRoot(const QString &path, int depth,
                                              const QString &rootPath);
     int descendantEnd(int row) const;
@@ -122,6 +134,13 @@ private:
     void movePathAsync(const QString &from, const QString &to,
                        std::function<void(bool)> completion);
     void refreshPreservingExpansion(bool reportBusy = true);
+    void refreshDirtyDirectories(QSet<QString> dirtyDirs, bool reportBusy = false);
+    void clearQueuedDirtyRefresh();
+    void applyDirtyDirectories(const QHash<QString, QVector<Node>> &childrenByDir);
+    void recordSelfMutation(const QString &path, bool subtree = false);
+    void beginSelfMove(const QString &path, bool subtree);
+    void endSelfMove(const QString &path, bool ok, bool subtree);
+    bool consumeSelfMutation(const QString &normalizedFullPath);
     QSet<QString> mountedDirectoryPaths() const;
     void updateDescendantReveal(int parentRow);
     static void computeReveal(QVector<Node> &nodes, int parentRow, int end);
@@ -138,9 +157,10 @@ private:
     void flushWatchedRefresh();
     void onWatchedPathsChanged(const QStringList &relativePaths);
     QString relativeRepositoryPath(const QString &path) const;
-    QString aggregateGitStatus(const QString &path) const;
+    QString gitStatusForRelative(const QString &relative) const;
+    QString aggregateGitStatusForRelative(const QString &relative, const QString &directStatus) const;
+    void populateNodeGitStatus(Node &node) const;
     void rebuildAggregateGitStatuses();
-    static QString categoryForPath(const QString &path, bool directory);
     static int gitStatusPriority(const QString &status);
 
     QVector<Node> m_nodes;
@@ -153,12 +173,24 @@ private:
     QString m_trashRootForTesting;
     bool m_copyMovesForTesting = false;
     QString m_repositoryRoot;
+    QString m_repositoryRootPrefix;
     QHash<QString, QString> m_gitStatuses;
     QHash<QString, QString> m_aggregateStatuses;
     quint64 m_loadGeneration = 0;
     quint64 m_watchGeneration = 0;
+    quint64 m_dirtyRefreshGeneration = 0;
     int m_pendingAsyncLoads = 0;
-    bool m_silentRebuild = false;
+    int m_pendingSilentRebuilds = 0;
+    bool m_dirtyRefreshInFlight = false;
+    bool m_queuedDirtyReportBusy = false;
+    QSet<QString> m_queuedDirtyDirs;
+    bool m_watchActive = true;
+    bool m_dirtyWhilePaused = false;
+    bool m_watchFullRebuild = false;
+    QSet<QString> m_dirtyWatchDirs;
+    QElapsedTimer m_selfMutationClock;
+    QVector<SelfMutation> m_selfMutations;
+    QVector<SelfMutation> m_activeMoveMutations;
     span::platform::DirectoryChangeWatcher m_watcher;
     QTimer m_watchCoalesce;
 };

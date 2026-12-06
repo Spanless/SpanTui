@@ -28,6 +28,8 @@ public:
     RemoteSystemMonitor *systemMonitor() const { return m_systemMonitor; }
 
     void reconfigure(const SshEndpoint &endpoint, const QHash<QString, QString> &environment, bool keyChanged);
+    void setIdle(bool idle);
+    void setPaused(bool paused);
 
 private:
     QString m_hostId;

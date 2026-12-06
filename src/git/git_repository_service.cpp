@@ -105,9 +105,9 @@ int GitItemModel::rowOfHash(const QString &hash) const
 void GitItemModel::reset(QVariantList items)
 {
     const qsizetype previousCount = m_items.size();
-    invalidateHashRows();
     beginResetModel();
     m_items = std::move(items);
+    invalidateHashRows();
     endResetModel();
     if (previousCount != m_items.size()) {
         emit countChanged();
@@ -123,6 +123,7 @@ bool GitItemModel::replace(QVariantList items) {
     if (previousCount == 0) {
         beginInsertRows({}, 0, int(items.size() - 1));
         m_items = std::move(items);
+        invalidateHashRows();
         endInsertRows();
         emit countChanged();
         return true;
@@ -130,6 +131,7 @@ bool GitItemModel::replace(QVariantList items) {
     if (items.isEmpty()) {
         beginRemoveRows({}, 0, int(previousCount - 1));
         m_items.clear();
+        invalidateHashRows();
         endRemoveRows();
         emit countChanged();
         return true;
@@ -192,27 +194,50 @@ bool GitItemModel::replace(QVariantList items) {
     }
 
     int i = 0;
+    int oldIdx = 0;
     int j = 0;
+    int changeStart = -1;
+    const auto flushChanges = [this, &changeStart](int lastRow) {
+        if (changeStart >= 0) {
+            emit dataChanged(index(changeStart, 0), index(lastRow, 0), {ItemRole});
+            changeStart = -1;
+        }
+    };
     while (i < m_items.size() || j < items.size()) {
-        if (i < m_items.size() && !newIdSet.contains(identityKey(m_items.at(i).toMap()))) {
-            beginRemoveRows({}, i, i);
-            m_items.removeAt(i);
+        if (i < m_items.size() && !newIdSet.contains(oldIds.at(oldIdx))) {
+            flushChanges(i - 1);
+            int run = 1;
+            while (oldIdx + run < oldIds.size() && !newIdSet.contains(oldIds.at(oldIdx + run))) ++run;
+            beginRemoveRows({}, i, i + run - 1);
+            m_items.remove(i, run);
+            invalidateHashRows();
             endRemoveRows();
-        } else if (j < items.size() && !oldIdSet.contains(identityKey(items.at(j).toMap()))) {
-            beginInsertRows({}, i, i);
-            m_items.insert(i, items.at(j));
+            oldIdx += run;
+        } else if (j < items.size() && !oldIdSet.contains(newIds.at(j))) {
+            flushChanges(i - 1);
+            int run = 1;
+            while (j + run < items.size() && !oldIdSet.contains(newIds.at(j + run))) ++run;
+            beginInsertRows({}, i, i + run - 1);
+            m_items.insert(i, run, QVariant());
+            for (int k = 0; k < run; ++k) m_items[i + k] = items.at(j + k);
+            invalidateHashRows();
             endInsertRows();
-            ++i;
-            ++j;
+            i += run;
+            j += run;
         } else {
             if (m_items.at(i) != items.at(j)) {
                 m_items[i] = items.at(j);
-                emit dataChanged(index(i, 0), index(i, 0), {ItemRole});
+                if (changeStart < 0) changeStart = i;
+            } else {
+                flushChanges(i - 1);
             }
             ++i;
+            ++oldIdx;
             ++j;
         }
     }
+    invalidateHashRows();
+    flushChanges(i - 1);
 
     if (m_items.size() != previousCount) {
         emit countChanged();
@@ -223,14 +248,14 @@ bool GitItemModel::replace(QVariantList items) {
 void GitItemModel::append(QVariantList items) {
     if (items.isEmpty()) return;
     const int first = m_items.size();
+    beginInsertRows({}, first, first + items.size() - 1);
+    m_items.append(items);
     if (m_hashRowsValid) {
         for (int i = 0; i < items.size(); ++i) {
             const QString key = items.at(i).toMap().value(QStringLiteral("hash")).toString();
             if (!key.isEmpty()) m_hashRows.insert(key, first + i);
         }
     }
-    beginInsertRows({}, first, first + items.size() - 1);
-    m_items.append(items);
     endInsertRows();
     emit countChanged();
 }
@@ -238,10 +263,10 @@ void GitItemModel::append(QVariantList items) {
 void GitItemModel::prepend(QVariantList items)
 {
     if (items.isEmpty()) return;
-    invalidateHashRows();
     beginInsertRows({}, 0, int(items.size() - 1));
     items.append(std::move(m_items));
     m_items = std::move(items);
+    invalidateHashRows();
     endInsertRows();
     emit countChanged();
 }
@@ -253,6 +278,30 @@ void GitItemModel::setItem(int row, const QVariant &item)
     if (m_items.at(row).toMap().value(hashKey) != item.toMap().value(hashKey)) invalidateHashRows();
     m_items[row] = item;
     emit dataChanged(index(row, 0), index(row, 0), {ItemRole});
+}
+
+void GitItemModel::setItems(int firstRow, const QVariantList &items)
+{
+    if (firstRow < 0 || items.isEmpty() || firstRow >= m_items.size()) return;
+    const int end = int(std::min<qsizetype>(m_items.size(), qsizetype(firstRow) + items.size()));
+    const QString hashKey = QStringLiteral("hash");
+    int rangeStart = -1;
+    for (int row = firstRow; row < end; ++row) {
+        const QVariant &next = items.at(row - firstRow);
+        if (m_items.at(row) != next) {
+            if (m_hashRowsValid && m_items.at(row).toMap().value(hashKey) != next.toMap().value(hashKey)) {
+                invalidateHashRows();
+            }
+            m_items[row] = next;
+            if (rangeStart < 0) rangeStart = row;
+        } else if (rangeStart >= 0) {
+            emit dataChanged(index(rangeStart, 0), index(row - 1, 0), {ItemRole});
+            rangeStart = -1;
+        }
+    }
+    if (rangeStart >= 0) {
+        emit dataChanged(index(rangeStart, 0), index(end - 1, 0), {ItemRole});
+    }
 }
 
 void GitItemModel::clear() { replace({}); }
@@ -330,7 +379,10 @@ bool GitRepositoryService::available() const { return m_available; }
 QString GitRepositoryService::projectPath() const { return m_projectPath; }
 QString GitRepositoryService::repositoryRoot() const { return m_repositoryRoot; }
 QString GitRepositoryService::currentBranch() const { return m_currentBranch; }
-bool GitRepositoryService::busy() const { return m_git.busy(); }
+bool GitRepositoryService::busy() const
+{
+    return m_git.busy() || m_statusParseReportBusy || m_branchesParseReportBusy;
+}
 
 bool GitRepositoryService::historyViewLoading() const
 {
@@ -345,8 +397,9 @@ bool GitRepositoryService::commitViewLoading() const
 bool GitRepositoryService::changesViewLoading() const
 {
     const QString operation = m_git.laneOperation(GitLane::Status);
-    return m_git.laneBusy(GitLane::Status)
-        && (operation == QLatin1String("refresh") || operation == QLatin1String("discover"));
+    return m_statusParseReportBusy
+        || (m_git.laneBusy(GitLane::Status)
+            && (operation == QLatin1String("refresh") || operation == QLatin1String("discover")));
 }
 
 QString GitRepositoryService::errorMessage() const { return m_errorMessage; }
@@ -443,13 +496,31 @@ void GitRepositoryService::setPollIntervalForTesting(int milliseconds)
 void GitRepositoryService::watchWorkTree()
 {
     m_workTreeDirty = true;
+    m_workTreeDiffBodiesDirty = true;
     m_workTreeWatcher.watch(m_repositoryRoot);
+}
+
+bool GitRepositoryService::isIgnoredWorkTreePath(const QString &relativePath) const
+{
+    if (m_ignoredPaths.isEmpty()) return false;
+    QString clean = QDir::cleanPath(QDir::fromNativeSeparators(relativePath));
+    while (clean.endsWith(QLatin1Char('/'))) clean.chop(1);
+    if (clean.isEmpty() || clean == QLatin1String(".")) return false;
+    if (m_ignoredPaths.contains(clean)) return true;
+    while (true) {
+        const qsizetype slash = clean.lastIndexOf(QLatin1Char('/'));
+        if (slash < 0) return false;
+        clean.truncate(slash);
+        if (m_ignoredPaths.contains(clean)) return true;
+    }
 }
 
 void GitRepositoryService::noteWorkTreeChanges(const QStringList &relativePaths)
 {
+    if (m_workTreeDirty && m_workTreeDiffBodiesDirty) return;
     if (relativePaths.isEmpty()) {
         m_workTreeDirty = true;
+        m_workTreeDiffBodiesDirty = true;
         return;
     }
     const auto insideGitDirectory = [this](const QString &absolute) {
@@ -463,8 +534,10 @@ void GitRepositoryService::noteWorkTreeChanges(const QStringList &relativePaths)
     };
     const QDir root(m_repositoryRoot);
     for (const QString &path : relativePaths) {
+        if (isIgnoredWorkTreePath(path)) continue;
         if (!insideGitDirectory(QDir::cleanPath(root.filePath(path)))) {
             m_workTreeDirty = true;
+            m_workTreeDiffBodiesDirty = true;
             return;
         }
     }
@@ -499,8 +572,8 @@ void GitRepositoryService::setDiffStats(int additions, int deletions,
         m_commitChanges.replace(std::move(items));
 }
 
-void GitRepositoryService::rebuildCommitChanges(const QVariantList &staged,
-                                                const QVariantList &working) {
+bool GitRepositoryService::rebuildCommitChanges(const QVariantList &staged, const QVariantList &working)
+{
     QHash<QString, QPair<int, int>> previousStats;
     for (const QVariant &itemVal : m_commitChanges.items()) {
         const QVariantMap map = itemVal.toMap();
@@ -545,10 +618,8 @@ void GitRepositoryService::rebuildCommitChanges(const QVariantList &staged,
     combined.reserve(byPath.size());
     for (auto it = byPath.cbegin(); it != byPath.cend(); ++it)
         combined.push_back(it.value());
-    m_commitChanges.replace(std::move(combined));
+    return m_commitChanges.replace(std::move(combined));
 }
-
-
 
 void GitRepositoryService::setProjectPath(const QString &path) {
     const QString normalized = path.trimmed().isEmpty()

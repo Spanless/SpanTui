@@ -3,6 +3,8 @@
 #include "core/external_tools.h"
 
 #include <QAbstractListModel>
+#include <QFuture>
+#include <QFutureWatcher>
 #include <QPointer>
 #include <QString>
 #include <QUrl>
@@ -79,7 +81,13 @@ private:
         bool publishedOnce = false;
     };
 
-    void resolve(Entry &entry);
+    struct ResolvedTool {
+        span::core::ExternalTool tool;
+        Status status = Status::Missing;
+        QString path;
+    };
+
+    void applyResolved(quint64 generation, const QVector<ResolvedTool> &resolved);
     void startProbe(Entry &entry);
     void finishProbe(span::core::ExternalTool tool, QProcess *probe, bool ran);
     void publish(Entry &entry);
@@ -91,6 +99,11 @@ private:
 
     WorkspaceSettings *m_settings = nullptr;
     QVector<Entry> m_entries;
+    quint64 m_resolveGeneration = 0;
+    bool m_resolving = false;
+    bool m_refreshedOnce = false;
+    QFuture<QVector<ResolvedTool>> m_resolveJob;
+    QPointer<QFutureWatcher<QVector<ResolvedTool>>> m_resolveWatcher;
 };
 
 }

@@ -66,8 +66,8 @@ ListItem {
         }
     }
 
-    Tip {
-        visible: root.hovered && pathText.truncated
+    HoverTip {
+        shown: root.hovered && pathText.truncated
         text: root.path
     }
 }

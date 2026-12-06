@@ -17,9 +17,7 @@ layout(std140, binding = 0) uniform buf {
 layout(binding = 1) uniform sampler2D mask;
 layout(binding = 2) uniform sampler2D colors;
 
-// Qt Quick's distance-field thresholds for a field drawn `scale` device
-// pixels per texel (TerminalFieldText::alphaRange; the same in
-// terminal_cell_subpixel.frag).
+// Qt Quick distance-field thresholds (FieldText::alphaRange; matches glyph_quad_subpixel.frag).
 vec2 alphaRange(float scale)
 {
     float threshold = 0.5 - 0.065 * (1.0 - (clamp(scale, 0.15, 0.3) - 0.15) / 0.15);
@@ -27,9 +25,6 @@ vec2 alphaRange(float scale)
     return vec2(max(0.0, threshold - spread), min(threshold + spread, 1.0));
 }
 
-// Premultiplied throughout: a colour texel (emoji) is scaled by the ink; a
-// mask texel is the ink's coverage, once a text glyph's field has become
-// greyscale coverage as in Qt Quick's distancefieldtext.frag.
 void main()
 {
     float texelsPerPixel = dFdx(atlasCoord.x) * maskSize;
