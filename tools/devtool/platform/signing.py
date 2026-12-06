@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
-from devtool.context import DevContext, DevError, run_cmd
+from devtool.context import DevContext, DevError, ps_single_quote, run_cmd, run_windows_powershell
 
 _SDK_VER_RE = re.compile(r"^\d+(\.\d+){3}$")
 
@@ -95,7 +95,7 @@ class SelfSignedMsixSigning(SigningStrategy):
         self._signtool = find_windows_tool("signtool.exe", [b / "signtool.exe" for b in sdk_bins])
         thumbprint = ctx.config.msix_cert_thumbprint
         ps_filter = (
-            f"$_.Thumbprint -eq '{thumbprint}'"
+            f"$_.Thumbprint -eq {ps_single_quote(thumbprint)}"
             if thumbprint
             else "$_.FriendlyName -eq 'SpanTui Shell Identity Signing'"
         )
@@ -103,20 +103,22 @@ class SelfSignedMsixSigning(SigningStrategy):
             "$certs = @(Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object { "
             f"$_.Subject -eq 'CN=Span' -and $_.HasPrivateKey -and $_.NotAfter -gt [DateTime]::Now.AddDays(30) -and ({ps_filter}) "
             "}); "
-            "if ($certs.Count -ne 1) { Write-Error ('FOUND=' + $certs.Count); exit 2 }; "
+            "if ($certs.Count -ne 1) { "
+            "[Console]::Error.WriteLine(('Matched ' + $certs.Count + ' certificate(s) in Cert:\\CurrentUser\\My.')); "
+            "exit 2 }; "
             "$c = $certs[0]; "
             "[pscustomobject]@{ thumbprint = $c.Thumbprint; selfSigned = ($c.Subject -eq $c.Issuer) } | ConvertTo-Json -Compress"
         )
-        proc = run_cmd(
-            ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", script],
-            check=False,
-            capture=True,
-        )
+        proc = run_windows_powershell(script, check=False, capture=True)
         if proc.returncode != 0 or not proc.stdout.strip():
-            raise DevError(
+            detail = (proc.stderr or proc.stdout or "").strip()
+            msg = (
                 "Exactly one usable CN=Span code-signing certificate is required for the shell identity package. "
                 "Run `python dev.py vendor cert --backup-dir <folder>` once, or set SPANTUI_MSIX_CERT_THUMBPRINT."
             )
+            if detail:
+                msg = f"{msg}\n{detail}"
+            raise DevError(msg)
         info = json.loads(proc.stdout.strip())
         self._thumbprint = str(info["thumbprint"])
         self._self_signed = bool(info["selfSigned"])
@@ -129,10 +131,10 @@ class SelfSignedMsixSigning(SigningStrategy):
         cert_out: Optional[Path] = kwargs.get("cert_out")
         if cert_out is not None:
             script = (
-                f"$c = Get-Item -LiteralPath 'Cert:\\CurrentUser\\My\\{self._thumbprint}'; "
-                f"Export-Certificate -Cert $c -FilePath '{cert_out}' -Force | Out-Null"
+                f"$c = Get-Item -LiteralPath {ps_single_quote(f'Cert:\\CurrentUser\\My\\{self._thumbprint}')}; "
+                f"Export-Certificate -Cert $c -FilePath {ps_single_quote(cert_out)} -Force | Out-Null"
             )
-            run_cmd(["powershell.exe", "-NoLogo", "-NoProfile", "-Command", script])
+            run_windows_powershell(script)
         return cert_out
 
 

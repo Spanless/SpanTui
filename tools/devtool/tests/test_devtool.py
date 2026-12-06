@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from devtool.checks import RepoIndex
 from devtool.checks.qml import run_qml_check
@@ -12,7 +15,7 @@ from devtool.checks.repo import run_repo_check
 from devtool.cmake_ops import parse_ninja_log
 from devtool.commands.ci import affected_test_regex, touches_packaging_paths
 from devtool.config import ConfigError, load_config, parse_dotenv
-from devtool.context import DevError
+from devtool.context import DevError, ps_single_quote, windows_powershell_env
 from devtool.platform.macos_bundle import (
     compute_dependency_closure,
     dependency_bundle_name,
@@ -89,6 +92,49 @@ class SigningFactoryTests(unittest.TestCase):
         self.assertIsInstance(create_signer("macos", "none"), NoSigning)
         with self.assertRaises(DevError):
             create_signer("windows", "ad-hoc")
+
+    def test_windows_powershell_env_strips_psmodulepath_case_insensitively(self) -> None:
+        original = {
+            "PATH": r"C:\Windows\System32",
+            "PSModulePath": r"C:\Program Files\PowerShell\7\Modules",
+            "PSMODULEPATH": r"C:\Program Files\PowerShell\7\Modules",
+            "SPANTUI_MSIX_CERT_THUMBPRINT": "ABCD",
+        }
+        cleaned = windows_powershell_env(original)
+        self.assertNotIn("PSModulePath", cleaned)
+        self.assertNotIn("PSMODULEPATH", cleaned)
+        self.assertEqual(cleaned["PATH"], original["PATH"])
+        self.assertEqual(cleaned["SPANTUI_MSIX_CERT_THUMBPRINT"], "ABCD")
+        self.assertIn("PSModulePath", original)
+
+    def test_ps_single_quote_escapes_apostrophes(self) -> None:
+        self.assertEqual(ps_single_quote("plain"), "'plain'")
+        self.assertEqual(ps_single_quote(r"C:\O'Brien\cert.cer"), r"'C:\O''Brien\cert.cer'")
+
+    def test_self_signed_msix_validates_and_surfaces_powershell_diagnostics(self) -> None:
+        ctx = SimpleNamespace(config=SimpleNamespace(msix_cert_thumbprint="AABBCC"))
+        signer = SelfSignedMsixSigning()
+        ok_proc = subprocess.CompletedProcess(
+            ["powershell.exe"], 0, stdout='{"thumbprint":"AABBCC","selfSigned":false}\n', stderr=""
+        )
+        with (
+            mock.patch("devtool.platform.signing.find_windows_tool", return_value=Path("signtool.exe")),
+            mock.patch("devtool.platform.signing.run_windows_powershell", return_value=ok_proc) as run_ps,
+        ):
+            signer.validate_prerequisites(ctx)  # type: ignore[arg-type]
+        self.assertFalse(signer.is_self_signed)
+        self.assertIn("$_.Thumbprint -eq 'AABBCC'", run_ps.call_args.args[0])
+
+        fail_proc = subprocess.CompletedProcess(
+            ["powershell.exe"], 2, stdout="", stderr="Matched 0 certificate(s) in Cert:\\CurrentUser\\My.\n"
+        )
+        with (
+            mock.patch("devtool.platform.signing.find_windows_tool", return_value=Path("signtool.exe")),
+            mock.patch("devtool.platform.signing.run_windows_powershell", return_value=fail_proc),
+        ):
+            with self.assertRaises(DevError) as raised:
+                signer.validate_prerequisites(ctx)  # type: ignore[arg-type]
+        self.assertIn("Matched 0 certificate(s)", str(raised.exception))
 
 
 class CiRoutingTests(unittest.TestCase):

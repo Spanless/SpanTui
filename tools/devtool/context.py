@@ -267,6 +267,51 @@ def run_cmd(
     return proc
 
 
+def ps_single_quote(value: object) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def windows_powershell_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Strip PSModulePath so Windows PowerShell 5.1 does not inherit pwsh 7 modules."""
+    source = os.environ if env is None else env
+    return {k: v for k, v in source.items() if k.upper() != "PSMODULEPATH"}
+
+
+def windows_powershell_exe(env: Optional[Mapping[str, str]] = None) -> str:
+    source = os.environ if env is None else env
+    sys_root = next((v for k, v in source.items() if k.upper() == "SYSTEMROOT" and v), r"C:\Windows")
+    candidate = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(candidate) if candidate.is_file() else "powershell.exe"
+
+
+def run_windows_powershell(
+    script: str,
+    *,
+    cwd: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    check: bool = True,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    prelude = (
+        "$ErrorActionPreference = 'Stop'; "
+        "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {};\n"
+    )
+    return run_cmd(
+        [
+            windows_powershell_exe(env),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            prelude + script,
+        ],
+        cwd=cwd,
+        env=windows_powershell_env(env),
+        check=check,
+        capture=capture,
+    )
+
+
 def git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return run_cmd(["git", "-C", str(root), *args], check=check, capture=True)
 
